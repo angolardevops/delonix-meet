@@ -64,7 +64,9 @@ impl Provider {
     pub fn serves(self, platform: Platform) -> bool {
         matches!(
             (self, platform),
-            (Self::Fcm, Platform::Android) | (Self::ApnsVoip, Platform::Ios) | (Self::Lab | Self::Delonix, _)
+            (Self::Fcm, Platform::Android)
+                | (Self::ApnsVoip, Platform::Ios)
+                | (Self::Lab | Self::Delonix, _)
         )
     }
 }

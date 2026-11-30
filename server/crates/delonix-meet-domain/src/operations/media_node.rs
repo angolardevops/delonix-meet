@@ -127,7 +127,10 @@ mod tests {
         assert!(accepts_new_rooms(8, Some(10)));
         assert!(!accepts_new_rooms(9, Some(10)));
         assert!(!accepts_new_rooms(10, Some(10)));
-        assert!(!accepts_new_rooms(500, Some(10)), "acima da capacidade, recusa");
+        assert!(
+            !accepts_new_rooms(500, Some(10)),
+            "acima da capacidade, recusa"
+        );
         // Capacidade grande: 85% de 200 = 170.
         assert!(accepts_new_rooms(169, Some(200)));
         assert!(!accepts_new_rooms(170, Some(200)));
@@ -137,7 +140,10 @@ mod tests {
     fn without_a_declared_capacity_nothing_is_refused() {
         assert!(accepts_new_rooms(10_000, None));
         assert!(accepts_new_rooms(10_000, Some(0)));
-        assert!(accepts_new_rooms(-5, Some(10)), "contagem negativa não recusa");
+        assert!(
+            accepts_new_rooms(-5, Some(10)),
+            "contagem negativa não recusa"
+        );
     }
 
     #[test]
@@ -172,8 +178,14 @@ mod tests {
     #[test]
     fn below_the_soft_limit_everyone_is_admitted() {
         // Capacidade 100, limite mole 85.
-        assert_eq!(admit_new_room(occ(84, 80, 2), Some(100)), NewRoomAdmission::Admit);
-        assert_eq!(admit_new_room(occ(0, 0, 1), Some(100)), NewRoomAdmission::Admit);
+        assert_eq!(
+            admit_new_room(occ(84, 80, 2), Some(100)),
+            NewRoomAdmission::Admit
+        );
+        assert_eq!(
+            admit_new_room(occ(0, 0, 1), Some(100)),
+            NewRoomAdmission::Admit
+        );
     }
 
     #[test]
@@ -190,34 +202,67 @@ mod tests {
             "B tem 10 < 50: continua a poder abrir salas"
         );
         // Um inquilino novo, ainda sem ninguém, entra.
-        assert_eq!(admit_new_room(occ(90, 0, 3), Some(100)), NewRoomAdmission::Admit);
+        assert_eq!(
+            admit_new_room(occ(90, 0, 3), Some(100)),
+            NewRoomAdmission::Admit
+        );
     }
 
     #[test]
     fn a_tenant_alone_on_the_node_is_not_penalised_before_the_capacity() {
-        assert_eq!(admit_new_room(occ(95, 95, 1), Some(100)), NewRoomAdmission::Admit);
-        assert_eq!(admit_new_room(occ(100, 100, 1), Some(100)), NewRoomAdmission::NodeFull);
+        assert_eq!(
+            admit_new_room(occ(95, 95, 1), Some(100)),
+            NewRoomAdmission::Admit
+        );
+        assert_eq!(
+            admit_new_room(occ(100, 100, 1), Some(100)),
+            NewRoomAdmission::NodeFull
+        );
     }
 
     #[test]
     fn at_the_capacity_nobody_gets_a_new_room() {
-        assert_eq!(admit_new_room(occ(100, 0, 5), Some(100)), NewRoomAdmission::NodeFull);
-        assert_eq!(admit_new_room(occ(500, 0, 5), Some(100)), NewRoomAdmission::NodeFull);
+        assert_eq!(
+            admit_new_room(occ(100, 0, 5), Some(100)),
+            NewRoomAdmission::NodeFull
+        );
+        assert_eq!(
+            admit_new_room(occ(500, 0, 5), Some(100)),
+            NewRoomAdmission::NodeFull
+        );
     }
 
     #[test]
     fn the_fair_share_boundary_is_exact() {
         // Capacidade 100, 2 inquilinos: parte justa 50. 49 passa, 50 não.
-        assert_eq!(admit_new_room(occ(90, 49, 2), Some(100)), NewRoomAdmission::Admit);
-        assert_eq!(admit_new_room(occ(90, 50, 2), Some(100)), NewRoomAdmission::OverFairShare);
+        assert_eq!(
+            admit_new_room(occ(90, 49, 2), Some(100)),
+            NewRoomAdmission::Admit
+        );
+        assert_eq!(
+            admit_new_room(occ(90, 50, 2), Some(100)),
+            NewRoomAdmission::OverFairShare
+        );
         // Capacidade ímpar (7), 2 inquilinos: 7/2 = 3,5 → 3 passa (6 < 7), 4 não (8 ≥ 7).
-        assert_eq!(admit_new_room(occ(6, 3, 2), Some(7)), NewRoomAdmission::Admit);
-        assert_eq!(admit_new_room(occ(6, 4, 2), Some(7)), NewRoomAdmission::OverFairShare);
+        assert_eq!(
+            admit_new_room(occ(6, 3, 2), Some(7)),
+            NewRoomAdmission::Admit
+        );
+        assert_eq!(
+            admit_new_room(occ(6, 4, 2), Some(7)),
+            NewRoomAdmission::OverFairShare
+        );
     }
 
     #[test]
     fn without_a_declared_capacity_nothing_is_refused_by_admit_new_room() {
-        assert_eq!(admit_new_room(occ(10_000, 9_000, 3), None), NewRoomAdmission::Admit);
-        assert_eq!(admit_new_room(occ(10_000, 9_000, 3), Some(0)), NewRoomAdmission::Admit);
+        assert_eq!(
+            admit_new_room(occ(10_000, 9_000, 3), None),
+            NewRoomAdmission::Admit
+        );
+        assert_eq!(
+            admit_new_room(occ(10_000, 9_000, 3), Some(0)),
+            NewRoomAdmission::Admit
+        );
     }
 }
