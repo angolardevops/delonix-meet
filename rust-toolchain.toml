@@ -1,0 +1,27 @@
+# Toolchain de Rust do repositório — PINADA de propósito.
+#
+# Porque existe: o `.github/workflows/ci.yml` instala `dtolnay/rust-toolchain@stable`
+# em quatro sítios. Sem este ficheiro, o alvo do `cargo fmt` e o conjunto de lints do
+# clippy MOVIAM-SE a cada release do stable, e o primeiro PR aberto depois de uma
+# subida apanhava a dívida de formatação de ficheiros que não tocou. Foi o que
+# aconteceu a 2026-11-30 (PR #392): oito ficheiros intactos desde 2026-10-18 passaram
+# o `cargo fmt --check` no commit `7cf89460` (corrida 39959670723, 2026-10-23, com o
+# stable de então) e falharam-no hoje com o 1.100.1. Mesma fonte, mesmo passo,
+# resultado diferente — a única variável que mexeu foi a versão do rustfmt.
+#
+# O rustup honra este ficheiro mesmo quando a acção corre `rustup default stable`:
+# um ficheiro de toolchain tem precedência sobre o default (e a acção não põe
+# `RUSTUP_TOOLCHAIN` nem `rustup override` — verificado nos registos da corrida
+# 46433770409). Por isso o workflow não precisa de saber a versão.
+#
+# Está na RAIZ, não em `server/`, para apanhar qualquer cargo corrido da raiz —
+# é o caso do portão de formatação, que corre
+# `cargo fmt --manifest-path server/Cargo.toml --check` com a raiz como cwd.
+#
+# Para subir: muda a linha `channel`, corre `cd server && cargo fmt` e
+# `bash scripts/check-clippy-ratchet.sh` no MESMO commit em que a subas. A subida
+# passa a ser uma decisão com diff, não um acidente de calendário.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"
