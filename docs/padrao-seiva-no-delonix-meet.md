@@ -304,12 +304,29 @@ infra-estrutura que a máquina da medição não tem (não há Docker, logo não
 |---|---|
 | `tests/seat_redis.rs` (5) | **não há Redis** no porto 6379 |
 | `tests/recording_compose_retoma.rs::os_segmentos_orfaos_…` | **não há `ffmpeg`** |
-| `sfu_e2e::ponte_telefone_sala_tom_nos_dois_sentidos` | `UdpSocket::bind("127.0.0.1:0")` → `AddrNotAvailable`, antes de qualquer código HTTP |
+| `sfu_e2e::ponte_telefone_sala_tom_nos_dois_sentidos` | o macOS não tem `127.0.0.2` no `lo0` (ver abaixo) |
 
 A terceira foi **atribuída**, não suposta: corrida no commit-base `7cf89460`
-(sem nada desta mudança) falha exactamente igual, no mesmo `bind` e com o mesmo
-erro. Quem repetir isto com o `make dev` a correr deve ver as três verdes.
-**Nenhuma passa pelo contexto migrado.**
+(sem nada desta mudança) falha exactamente igual. E a causa está medida — o
+teste liga um «intruso» de `127.0.0.2` (`sfu_e2e.rs:2964`) para provar que a
+ponte recusa pacotes de outra origem, e **o macOS só põe o `127.0.0.1` no
+`lo0`**, ao contrário do Linux, onde o `127/8` inteiro é local. Reproduz-se
+fora do Rust:
+
+```console
+$ python3 -c "import socket; socket.socket(socket.AF_INET, socket.SOCK_DGRAM).bind(('127.0.0.2',0))"
+OSError: [Errno 49] Can't assign requested address
+```
+
+Resolve-se numa linha, e só é preciso em macOS (o CI corre em Linux e nunca
+viu isto):
+
+```bash
+sudo ifconfig lo0 alias 127.0.0.2 up
+```
+
+Quem repetir isto com o `make dev` a correr, o Redis de pé e esse alias deve
+ver as três verdes. **Nenhuma passa pelo contexto migrado.**
 
 O portão do OpenAPI é o que interessa: **o Seiva entrou sem o contrato mudar.**
 
