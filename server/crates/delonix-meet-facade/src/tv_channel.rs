@@ -121,11 +121,7 @@ impl From<ListQuery> for PageRequest {
 pub trait TvChannels {
     /// Canais da organização, paginados por data de criação.
     #[requires("broadcast.manage_channels")]
-    async fn list(
-        &self,
-        caller: &Caller,
-        page: PageRequest,
-    ) -> Result<TvChannelPage, DomainError>;
+    async fn list(&self, caller: &Caller, page: PageRequest) -> Result<TvChannelPage, DomainError>;
 
     /// Cria um canal (em `draft`).
     #[requires("broadcast.manage_channels")]

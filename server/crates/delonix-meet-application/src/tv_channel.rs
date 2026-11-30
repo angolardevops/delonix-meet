@@ -81,13 +81,11 @@ where
         if self.timezones.knows(tz).await.map_err(boom)? {
             return Ok(());
         }
-        Err(
-            DomainError::invalid(
-                "tv.channel.unknown_timezone",
-                format!("o fuso «{tz}» não existe na base IANA"),
-            )
-            .with_field("timezone", "nome IANA, por exemplo Africa/Luanda"),
+        Err(DomainError::invalid(
+            "tv.channel.unknown_timezone",
+            format!("o fuso «{tz}» não existe na base IANA"),
         )
+        .with_field("timezone", "nome IANA, por exemplo Africa/Luanda"))
     }
 
     /// Regista na trilha imutável. Uma trilha que falha não desfaz o que já foi
@@ -116,11 +114,7 @@ where
     A: AuditSink,
     G: IdGenerator,
 {
-    async fn list(
-        &self,
-        caller: &Caller,
-        page: PageRequest,
-    ) -> Result<TvChannelPage, DomainError> {
+    async fn list(&self, caller: &Caller, page: PageRequest) -> Result<TvChannelPage, DomainError> {
         let size = page.size();
         let cursor: Option<Cursor> = page.cursor()?;
         // Lê uma linha a mais do que cabe na página: é assim que se sabe se há
@@ -391,10 +385,7 @@ mod tests {
                 return Ok(rules::DeleteOutcome::Refused);
             }
             let mut canais = self.canais.lock().unwrap();
-            let Some(i) = canais
-                .iter()
-                .position(|c| c.id == id && c.org_id == org_id)
-            else {
+            let Some(i) = canais.iter().position(|c| c.id == id && c.org_id == org_id) else {
                 return Ok(rules::DeleteOutcome::Refused);
             };
             Ok(rules::DeleteOutcome::Deleted {
@@ -464,7 +455,10 @@ mod tests {
         req.timezone = Some("Africa/Lisboa".into());
         let e = s.create(&quem(Uuid::from_u128(1)), req).await.unwrap_err();
         assert_eq!(e.code, "tv.channel.unknown_timezone");
-        assert!(s.audit.entries().is_empty(), "o que não grava não se audita");
+        assert!(
+            s.audit.entries().is_empty(),
+            "o que não grava não se audita"
+        );
     }
 
     #[tokio::test]
@@ -531,7 +525,10 @@ mod tests {
 
         s.repository.no_ar.lock().unwrap().clear();
         s.delete(&quem(org), id).await.unwrap();
-        assert_eq!(s.audit.entries().last().unwrap().operation, "tv.channel.deleted");
+        assert_eq!(
+            s.audit.entries().last().unwrap().operation,
+            "tv.channel.deleted"
+        );
         assert_eq!(s.delete(&quem(org), id).await.unwrap_err().code, NOT_FOUND);
     }
 }

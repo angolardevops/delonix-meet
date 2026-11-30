@@ -100,9 +100,7 @@ fn declared_capability(method: &str) -> Result<Capability, ApiError> {
     let requires = <TvChannelsFacade as Facade>::DESCRIPTOR
         .method(method)
         .map(|m| m.requires)
-        .ok_or_else(|| {
-            ApiError::internal(format!("a facade TvChannels não declara «{method}»"))
-        })?;
+        .ok_or_else(|| ApiError::internal(format!("a facade TvChannels não declara «{method}»")))?;
     Capability::parse(requires).map_err(ApiError::from)
 }
 
