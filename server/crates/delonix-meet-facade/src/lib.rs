@@ -1,0 +1,18 @@
+//! Camada `facade` — o contrato público de cada contexto (modelo de cinco
+//! camadas do Seiva; ver `docs/padrao-seiva-no-delonix-meet.md`).
+//!
+//! Um `#[seiva::facade]` é um trait anotado: cada método declara, no código, a
+//! permissão que exige (`#[requires("…")]`), e o macro gera um DESCRITOR que o
+//! bordo HTTP lê em vez de repetir a cadeia à mão. Uma permissão esquecida é
+//! erro de compilação, não um buraco.
+//!
+//! O que esta camada NÃO faz: não fala HTTP (não conhece axum), não fala
+//! Postgres, e não conhece o domínio — os DTOs aqui são de FIO, o que entra e
+//! sai pela rede, e é por isso que levam `serde` e `utoipa`.
+
+#![forbid(unsafe_code)]
+
+pub mod caller;
+pub mod tv_channel;
+
+pub use caller::Caller;

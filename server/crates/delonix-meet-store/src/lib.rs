@@ -14,4 +14,5 @@
 /// propósito: as sete filas que junta atravessam cinco dos oito.
 pub mod jobs;
 
+pub mod content;
 pub mod identity;
