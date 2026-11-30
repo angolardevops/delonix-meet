@@ -1,7 +1,10 @@
 # Avisos RustSec aceites conscientemente, com a razão e a data.
 # Formato: <ID>  # razão
 # REVER a cada release. Só entra aqui o que tem razão escrita.
-# Estado a 2026-08-25 (cargo-audit 0.22.2, 424 crates).
+# Estado a 2026-11-30 (cargo-audit 0.23.0, 613 crates). Nesta revisão subiram
+# 11 crates com correcção publicada (lettre, ctutils, url, rustix,
+# pulldown-cmark, yoke-derive, tokio, quinn-proto, quinn-udp e o que vinha
+# atrás deles); só o que NÃO tem correcção alcançável está aqui em baixo.
 
 RUSTSEC-2023-0071  # `rsa` 0.9.10 — Marvin Attack (5.9 médio). Entra por
                    # `openidconnect` 4.0.1 e NÃO tem versão corrigida. O ataque
@@ -40,3 +43,127 @@ RUSTSEC-2026-0381  # `webpki-roots` 0.26.11 — o pacote de raízes confia em
                    # `sslmode=verify-ca` ou `verify-full` na DATABASE_URL: aí o
                    # pacote passa a decidir confiança e esta linha tem de sair.
                    # Sai também quando o sqlx subir a dep (0.9 já usa a linha 1.0).
+
+# ------------------------------------------------------------------
+# Acrescentados a 2026-11-30. Os três de cima são de 2026-08-25.
+# ------------------------------------------------------------------
+
+RUSTSEC-2026-0387  # `crypto-bigint` 0.5.5 — ramos dependentes do SEGREDO em
+                   # operações que deviam ser de tempo constante (subtracção,
+                   # contagem de zeros, divisão, multiplicação de Montgomery).
+                   # Entra por `elliptic-curve` 0.13.8, que pede `^0.5`, três
+                   # níveis abaixo de nós — e a versão corrigida, a 0.7.6, está
+                   # YANKED pelo autor. Subir exige `elliptic-curve` 0.14 →
+                   # `k256`/`p256`/`p384` 0.14 → `openidconnect` 5, e ainda o
+                   # `dtls` do `webrtc` que temos em `server/vendor/`.
+                   #
+                   # Os três caminhos que o trazem, e o que cada um expõe:
+                   #  - `dtls` (vendor/webrtc): p256/p384 no aperto de mão
+                   #    DTLS-SRTP. A chave é EFÉMERA por ligação, e um ataque
+                   #    de temporização precisa de muitas medições sobre a
+                   #    MESMA chave secreta. Aqui cada chave serve uma vez.
+                   #  - `openidconnect`: p256/p384 só VERIFICAM os tokens do
+                   #    IdP, com a chave PÚBLICA. Não há segredo no caminho —
+                   #    é o mesmo argumento do RUSTSEC-2023-0071 acima.
+                   #  - `jwt-simple` ← `web-push-native`: assinatura VAPID com
+                   #    o escalar P-256 de `WEB_PUSH_VAPID_PRIVATE_KEY`
+                   #    (config.rs:188), que é LONGEVO. É aqui que a exposição
+                   #    é real, e não se finge o contrário.
+                   #
+                   # O que limita esse terceiro caminho: a assinatura é feita
+                   # por NÓS ao enviar um aviso, e o JWT vai para o serviço de
+                   # push (Google/Mozilla), não para quem a quisesse
+                   # cronometrar — não há aqui um oráculo que um terceiro
+                   # chame à vontade. E a chave VAPID só autoriza enviar avisos
+                   # a quem já subscreveu ESTE servidor: não autentica
+                   # ninguém, não abre salas, não decifra media e não toca no
+                   # E2EE. Risco residual pequeno e de consequência limitada,
+                   # contra um portão que ficaria vermelho para sempre.
+                   #
+                   # Sai daqui quando o `openidconnect` 5 / `elliptic-curve`
+                   # 0.14 entrarem, ou quando o `crypto-bigint` republicar a
+                   # correcção numa versão não-yanked.
+
+RUSTSEC-2026-0620  # `curve25519-dalek` 4.1.3 — bug de aritmética na
+                   # multiplicação escalar do backend AVX-512 (só x86_64).
+                   # NÃO É EXERCIDO AQUI, e a razão está escrita no próprio
+                   # aviso: na linha 4.0.0–4.1.3 o backend AVX-512 só entra se
+                   # o crate for compilado em NIGHTLY e a CPU tiver
+                   # `avx512ifma`+`avx512vl`; o remédio que o aviso dá para
+                   # esta linha é, literalmente, «compile on stable».
+                   #
+                   # Medido neste repo: o CI usa
+                   # `dtolnay/rust-toolchain@stable` (as quatro ocorrências em
+                   # .github/workflows/ci.yml), as imagens partem de
+                   # `rust:1-bookworm` (Dockerfile.server, .slim, .lab), não
+                   # existe `rust-toolchain.toml`, e não há `RUSTFLAGS`,
+                   # `-C target-feature` nem `target-cpu=native` em sítio
+                   # nenhum. Os backends `serial`, `fiat` e `simd` (AVX2) não
+                   # são afectados pelo aviso.
+                   #
+                   # Dos dois caminhos que o trazem, um está excluído pelo
+                   # próprio aviso: o `x25519-dalek` do `dtls` usa
+                   # multiplicação x-only, que o aviso diz ser «unaffected». O
+                   # outro é o `ed25519-dalek` do `openidconnect`, onde o pior
+                   # caso descrito é uma assinatura VÁLIDA, sob uma chave
+                   # pública escolhida pelo atacante, aparecer como inválida —
+                   # falha fechada, não aceitação indevida.
+                   #
+                   # ISTO DEIXA DE VALER no dia em que alguém puser nightly,
+                   # `-C target-cpu=native` ou `+avx512ifma` no build: aí o
+                   # backend passa a ser escolhido e esta linha tem de sair. A
+                   # correcção está na 5.1.0, OUTRA linha semver, presa pelo
+                   # `ed25519-dalek` 2.2.0 (`^4`) e pelo `x25519-dalek` 2.0.1.
+
+RUSTSEC-2026-0459  # `libsqlite3-sys` 0.30.1 — CVE-2026-119375 no SQLite em C.
+                   # NÃO É COMPILADO. Entra só por `sqlx-sqlite`, que o `sqlx`
+                   # activa com a feature `sqlite`, e nós pedimos apenas
+                   # `postgres` (server/Cargo.toml:53 e
+                   # crates/delonix-meet-store/Cargo.toml:10). Medido:
+                   # `cargo tree -i libsqlite3-sys --target all --all-features`
+                   # não imprime nada — o crate está no Cargo.lock como
+                   # resíduo de uma dependência OPCIONAL do sqlx, e não no
+                   # grafo de compilação. Não há SQLite neste produto: a base
+                   # de dados é Postgres, e nenhum binário nosso liga a
+                   # libsqlite3. Subir para >=0.39.0 é impossível sem sair do
+                   # sqlx 0.8 (`sqlx-sqlite` 0.8.6 pede `^0.30.1`), e não há
+                   # motivo para arrastar essa mudança por um crate que não
+                   # entra no binário. Sai quando o sqlx 0.9 entrar.
+
+RUSTSEC-2026-0543  # `chrono` 0.4.45 — unmaintained. Não é vulnerabilidade: não
+                   # há exploit, há o risco de um CVE FUTURO não ter quem o
+                   # corrija. É dependência directa e espalhada (timestamps em
+                   # todo o backend, com `serde` na fronteira HTTP), por isso a
+                   # pergunta que importa é onde é que input de TERCEIROS lhe
+                   # chega. Medido: `DateTime::parse_from_rfc3339` em
+                   # crates/delonix-meet-core/src/query/mod.rs:421 e :843 —
+                   # parser de formato fixo que devolve `Result` e recusa o que
+                   # não encaixa. O resto dos usos é `Utc::now()`, aritmética e
+                   # formatação sobre valores nossos ou vindos da base. Hoje
+                   # não há nenhum CVE aberto no chrono.
+                   # Sai daqui com a migração para `jiff`, que é trabalho com
+                   # dono e não um `cargo update` — e que ainda não começou.
+
+RUSTSEC-2026-0555  # `chrono-tz` 0.10.4 — unmaintained, com a mesma leitura do
+                   # RUSTSEC-2026-0543. Entra por `delonix-meet-domain` e serve
+                   # uma coisa só: validar e resolver o nome do fuso horário do
+                   # perfil do utilizador
+                   # (crates/delonix-meet-domain/src/identity/profile.rs:61 e
+                   # :76, `name.parse::<chrono_tz::Tz>()`). É uma consulta a
+                   # uma tabela ESTÁTICA compilada no binário, que devolve
+                   # `Result`/`Option`: um nome inválido é recusado e fica-se
+                   # por aí. Não se lê zoneinfo do disco em runtime, e o input
+                   # do utilizador não chega a I/O nenhum.
+                   # Sai com o chrono, na mesma migração.
+
+RUSTSEC-2026-0441  # `pin-utils` 0.1.0 — unmaintained. É um crate de duas
+                   # macros de projecção de `Pin` (`pin_mut!`,
+                   # `unsafe_pinned!`), congelado desde 2018: sem I/O, sem
+                   # parsing, sem estado, sem superfície que input de
+                   # terceiros possa tocar. «Unmaintained» num crate deste
+                   # tamanho não é a mesma dívida que num parser — não há aqui
+                   # código que precise de manutenção. Entra pelo SDK da AWS
+                   # (`aws-smithy-http`, `-runtime`, `-types`), usado no
+                   # `storage.rs` para S3, e não há forma de o tirar sem que a
+                   # AWS o deixe de usar: não é escolha nossa.
+                   # Sai quando o `aws-smithy-*` o largar.
