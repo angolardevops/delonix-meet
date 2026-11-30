@@ -306,8 +306,10 @@ infra-estrutura que a máquina da medição não tem (não há Docker, logo não
 | `tests/recording_compose_retoma.rs::os_segmentos_orfaos_…` | **não há `ffmpeg`** |
 | `sfu_e2e::ponte_telefone_sala_tom_nos_dois_sentidos` | `UdpSocket::bind("127.0.0.1:0")` → `AddrNotAvailable`, antes de qualquer código HTTP |
 
-Quem repetir isto com o `make dev` a correr deve vê-las verdes. **Nenhuma passa
-pelo contexto migrado.**
+A terceira foi **atribuída**, não suposta: corrida no commit-base `7cf89460`
+(sem nada desta mudança) falha exactamente igual, no mesmo `bind` e com o mesmo
+erro. Quem repetir isto com o `make dev` a correr deve ver as três verdes.
+**Nenhuma passa pelo contexto migrado.**
 
 O portão do OpenAPI é o que interessa: **o Seiva entrou sem o contrato mudar.**
 
