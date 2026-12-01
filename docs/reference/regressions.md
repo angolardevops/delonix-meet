@@ -3767,3 +3767,28 @@ A cadeia nova é `RNNoise → gate de voz`: sem compressores, com um gate que at
 - **«Há áudio nos dois sentidos» não diz como soa.** A prova de sala não substitui uma medição do sinal.
 
 **Não validado:** ninguém ouviu a cadeia nova numa chamada; a fala do ensaio são oito frases curtas de uma voz; o eco é fala atenuada posta no sinal, não o que um altifalante devolve a um microfone.
+
+---
+
+### R312 — Três portões davam vermelho fora do Linux, sobre um repositório que estava bom
+
+**2026-12-01.** Medido em `develop` @ 277c4ae4. Alguém a correr a bateria nesta máquina (macOS) via o `check-docs-drift.sh` e o `check-repo-hygiene.sh` a falhar, e concluiu que o job `fitness` estava vermelho no ramo principal. Não estava: no CI (run 46511495623) o `fitness` estava **verde**, e o único job vermelho era outro, o de isolamento. Os dois portões acusavam defeitos que não existiam.
+
+As três avarias são a mesma classe — o portão presumia o ambiente do runner:
+
+| Portão | O que presumia | O que acusava |
+|---|---|---|
+| `check-docs-drift.sh` | `grep -E` com `[–-]`, uma classe com um travessão U+2013 (3 bytes) | «o `HARNESS.md` não refere o range `0001–0128`» — e o `HARNESS.md:178` tinha-o, com o travessão certo |
+| `check-repo-hygiene.sh` (symlinks) | `realpath -m --relative-to=`, duas opções que só o GNU coreutils tem | as 13 ligações do chart Helm «a SAIR da árvore» — as que o comentário ao lado dá por legítimas |
+| `check-repo-hygiene.sh` (e2e) | `grep -E` com `.` a casar o separador `·` (U+00B7, 2 bytes) | 26 testes «sem razão escrita» que têm a razão escrita no `e2e-fora-do-ci.txt` |
+
+Sob `LC_CTYPE=C` — o que o macOS traz por omissão — uma classe ou um `.` de `grep -E` conta **bytes**, não caracteres: casa o primeiro byte do travessão e o resto do padrão já não encaixa. E o `realpath` do BSD não tem `-m` nem `--relative-to`, pelo que a chamada falhava sempre e o `|| echo ".."` lhe dava o veredicto pior.
+
+**Porque passou.** Os três portões correm no CI, em Ubuntu com UTF-8 e GNU coreutils, onde dão o veredicto certo. Ninguém os corria noutro sítio. O custo não foi um merge mau — foi pior: duas sessões gastaram tempo a «corrigir» um `HARNESS.md` que estava correcto e a ponderar um ficheiro de aceitações para 13 symlinks que o portão já aceitava de propósito.
+
+**Regra.**
+- **Um portão que só dá o veredicto certo num sistema operativo não é um portão — é ruído, e ruído acaba desligado.** Vale para quem o escreve: nenhuma decisão de portão depende de `LC_CTYPE` nem do GNU coreutils.
+- **Separador ou travessão multibyte num padrão: `grep -F`** (literal byte a byte, igual em qualquer locale) **ou uma comparação exacta de campo em `awk`** — nunca uma classe `[…]` nem um `.` de `grep -E`.
+- **Nada de `realpath -m`, `--relative-to`, `readlink -f`, `sed -r`, `grep -P` nem `date -d` num portão.** Resolve-se por texto (ver `normaliza_caminho` no `check-repo-hygiene.sh`, em expansão de parâmetros e bash 3.2).
+- **Um `|| <valor por omissão>` a cobrir um comando que pode não existir escolhe o veredicto quando o comando falta.** Se o valor por omissão faz o portão acusar, uma ferramenta em falta passa a defeito do repositório.
+- **Antes de dar um portão por vermelho no ramo principal, lê o CI.** `gh run list --branch develop` e o job, não a corrida local: o ramo pode estar vermelho por outra razão, e a máquina pode estar a mentir.
