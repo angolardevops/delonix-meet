@@ -3812,20 +3812,46 @@ tempos medidos: {"join_ms":null,"ws_ms":45,"ice_gathering_ms":39951,
 === 4 FALHARAM ===
 ```
 
-**Que o produto está bom, medido e não suposto.** O job está verde em **55 das
-56** corridas que o têm (varrimento das 60 últimas, todos os ramos); a única
-falha é esta. A corrida irmã do mesmo dia — 46511425528, arrancada **vinte e
-cinco segundos antes** — mediu `join_ms=73`, `ice_gathering_ms=27`; e a corrida
-de 2026-12-01 na cabeça da `develop` mediu `join_ms=221`,
-`ice_gathering_ms=185`. Nas quatro corridas verdes inspeccionadas a leitura ficou
-pronta na **primeira** sondagem de 1500 ms, com a recolha de ICE entre 21 e
-185 ms. A da falha deu 39 951 ms — 200× a pior delas.
+**Que o produto está bom, medido e não suposto.** Varrimento das 200 corridas
+mais recentes (todos os ramos), pelo `conclusion` **do job** e não da corrida:
+193 têm o job, 175 `success`, 12 `cancelled`, 2 a correr e **4 `failure`**. E as
+quatro falhas têm quatro causas DIFERENTES — só uma é esta medição:
+
+| corrida | data | passo que falhou |
+|---|---|---|
+| 38561847578 | 2026-10-14 | `Arrancar o servidor (migrações incluídas)` |
+| 38617929019 | 2026-10-14 | `Build do servidor` |
+| **46511495623** | **2026-11-30** | **`Interface do MFA (Chromium real)`** ← o `tempos.mjs` |
+| 46739821691 | 2026-12-01 | `Run npm ci` (PR a subir um lockfile) |
+
+Ou seja: **o `tempos.mjs` falhou UMA vez em 193 corridas**, e não há segunda
+ocorrência em dois meses. Contar o vermelho da CORRIDA em vez do do JOB é o que
+faz um job parecer instável — a armadilha do R312, aqui outra vez.
+
+A corrida irmã do mesmo dia — 46511425528, arrancada **vinte e cinco segundos
+antes** — mediu `join_ms=73`, `ice_gathering_ms=27`; e a de 2026-12-01 na cabeça
+da `develop` mediu `join_ms=221`, `ice_gathering_ms=185`. Nas quatro corridas
+verdes inspeccionadas a leitura ficou pronta na **primeira** sondagem de 1500 ms,
+com a recolha de ICE entre 21 e 185 ms. A da falha deu 39 951 ms — 200× a pior
+delas.
 
 **A causa do esfomeamento, com o número que a mostra.** As duas corridas de
 2026-11-30 arrancaram em simultâneo (20:56:38 e 20:57:03) e o job levou ~18 min
 em ambas, contra ~10 min (2026-10-23) e ~12,5 min (2026-12-01) quando correu
 sozinho. É o R65/R118 outra vez: o runner de 2 vCPU esfomeia o agente de ICE do
 Chromium.
+
+**A leitura errada que o sintoma convida, e porque está errada.** «`ws_ms (45)`
+medido e ANTERIOR ao join» mais «`join_ms: null`» lê-se naturalmente como *o
+teste leu os tempos antes de o servidor os ter escrito* — uma corrida entre o
+teste e a escrita. Não é, e a forma do teste exclui-o: o `join_ms` e o `ws_ms`
+vêm do BROWSER (`window.__dlx.tempos.resumo()`, marcos do `callTimings.ts`), não
+do servidor; o Postgres só entra na asserção do `call_timings`, oito linhas
+abaixo. A asserção falha porque `45 <= null` é falso, não porque alguém leu
+cedo. E o teste **já** espera pela condição em vez de um prazo fixo — sonda de
+1500 em 1500 ms à procura de `join_ms !== null` até aos 360 s; o defeito estava
+no que ele fazia DEPOIS de desistir. Trocar o prazo por uma espera não corrigia
+nada, porque a espera já lá estava.
 
 **Mas o defeito que esta entrada guarda não é o esfomeamento — é o portão.** São
 três coisas, e nenhuma é o produto:
