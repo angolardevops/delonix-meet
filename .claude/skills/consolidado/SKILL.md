@@ -113,9 +113,12 @@ Nada disto é opcional: sem isto, mede-se o ambiente em vez do código.
 2. **A bateria de testes precisa de `DATABASE_URL` e `TEST_REDIS_URL`**, corre
    com `--no-fail-fast`, e leva 25–50 min. As bases de teste sobem **no
    `delonix`** (`scripts/motor.sh`), **não no docker**.
-3. **`cargo fmt` sem `--manifest-path server/Cargo.toml`** mexe em ficheiros
-   alheios e o `make fitness` morre aí. O `make fitness` **não corre** dois
-   portões que o CI corre (isolamento-cobertura, browser-antes-do-e2e).
+3. **A forma canónica é `cargo fmt --all --manifest-path server/Cargo.toml`.**
+   Sem o `--manifest-path` mexe em ficheiros alheios e o `make fitness` morre
+   aí; sem o `--all`, um cargo antigo cobre só o pacote da raiz e salta os
+   membros do workspace em `server/crates/` — o portão passa em silêncio. O
+   `make fitness` **não corre** dois portões que o CI corre
+   (isolamento-cobertura, browser-antes-do-e2e).
 4. **`--test <alvo>` não corre os unitários** (`mod tests` em `server/src` fica
    de fora): corre também `--lib` e os crates antes de empurrar.
 5. **Worktrees em `<workspace>/.worktrees/<repo>/<tarefa>`, nunca em `/tmp`** —

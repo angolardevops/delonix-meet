@@ -16,7 +16,7 @@
 #
 # Está na RAIZ, não em `server/`, para apanhar qualquer cargo corrido da raiz —
 # é o caso do portão de formatação, que corre
-# `cargo fmt --manifest-path server/Cargo.toml --check` com a raiz como cwd.
+# `cargo fmt --all --manifest-path server/Cargo.toml --check` com a raiz como cwd.
 #
 # Para subir: muda a linha `channel`, corre `cd server && cargo fmt` e
 # `bash scripts/check-clippy-ratchet.sh` no MESMO commit em que a subas. A subida
