@@ -93,7 +93,7 @@ próprio e reparte-se por três.
 | Área | Portão |
 |---|---|
 | Qualquer mudança | `make fitness` — `cargo fmt --check` mais os `scripts/check-*.sh`. **Medido a 2026-10-08: 27 scripts**, todos no `make fitness` menos dois, que só correm no CI: `check-isolamento-cobertura.sh` e `check-browser-antes-do-e2e.sh` |
-| Backend | **o que o CI corre, por esta ordem** (`ci.yml:57-86`): `cargo fmt --manifest-path server/Cargo.toml --check` · `bash scripts/check-clippy-ratchet.sh` · `cargo test --manifest-path server/Cargo.toml --release --workspace -- --test-threads=4` · `cargo build --release` · `bash scripts/check-openapi.sh`. O `fmt` é o primeiro e é o que mais vezes trava um push apressado |
+| Backend | **o que o CI corre, por esta ordem** (`ci.yml:69-121`): `cargo fmt --all --manifest-path server/Cargo.toml --check` · `bash scripts/check-clippy-ratchet.sh` · `cargo test --manifest-path server/Cargo.toml --release --workspace -- --test-threads=4` · `cargo build --release` · `bash scripts/check-openapi.sh`. O `fmt` é o primeiro e é o que mais vezes trava um push apressado |
 | Rota nova ou alterada | `delonix-meet-api` §Portões |
 | Frontend | `cd web && npx tsc --noEmit && npx vitest run` + o e2e do ecrã |
 | Media | `cargo test --release sfu_e2e` + `node web/e2e/reuniao.mjs` |
