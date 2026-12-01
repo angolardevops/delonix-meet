@@ -28,9 +28,20 @@ for f in server/src/*.rs; do
 done
 
 # 2) O range de migrações na doc tem de cobrir a última migração real.
+#
+#    Dois `grep -F` e NÃO uma classe `[–-]` de `grep -E`: o travessão do range é
+#    U+2013, três bytes em UTF-8. Dentro de uma classe, sob `LC_CTYPE=C`, cada
+#    BYTE dele conta como alternativa — a classe casa com o primeiro byte, o
+#    resto do range deixa de encaixar, e o portão acusa drift que não existe.
+#    O `HARNESS.md` tinha o range certo e este portão dizia que não: falhava em
+#    toda a gente que mede numa máquina sem locale UTF-8 (o macOS traz
+#    `LC_CTYPE=C` por omissão), e dava verde no runner Ubuntu. Medido a
+#    2026-12-01. Ver R312 — um portão que só dá verde num sistema operativo é
+#    um portão que quem desenvolve aprende a ignorar.
+#    `-F` é literal byte a byte: o mesmo veredicto em qualquer locale.
 last_mig=$(ls server/migrations/*.sql 2>/dev/null | sed -E 's/.*\/([0-9]+)_.*/\1/' | sort -n | tail -1)
 if [ -n "${last_mig:-}" ]; then
-  if ! grep -qE "0001[–-]$last_mig" "$DOC"; then
+  if ! grep -qF "0001–$last_mig" "$DOC" && ! grep -qF "0001-$last_mig" "$DOC"; then
     echo "✗ drift: a última migração é '$last_mig' mas $DOC não refere o range '0001–$last_mig'"
     fail=1
   fi
