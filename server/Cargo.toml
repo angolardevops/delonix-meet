@@ -190,6 +190,13 @@ lettre = { version = "0.11.24", default-features = false, features = ["builder",
 hickory-resolver = { version = "0.26.3", default-features = false, features = ["system-config", "tokio"] }
 
 [dev-dependencies]
+# Sonda do bordo HTTP do Seiva (`tests/seiva_controller.rs`): fixa o caminho e o
+# envelope que o `#[seiva::controller]` gera hoje, para o teste falhar no dia em
+# que mudarem e a decisão do §3 de `docs/padrao-seiva-no-delonix-meet.md` possa
+# ser revista. SÓ de teste — o `seiva-http` traz o axum do Seiva e não entra em
+# nenhum binário nosso.
+seiva-http = "=0.2.3"
+seiva-contract = "=0.2.3"
 tokio-tungstenite = "0.24"
 # Testes de integração em tests/: `#[sqlx::test]` dá a cada teste uma base
 # própria, migrada, no Postgres de DATABASE_URL.
