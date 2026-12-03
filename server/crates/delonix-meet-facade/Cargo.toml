@@ -1,0 +1,21 @@
+[package]
+name = "delonix-meet-facade"
+description = "Camada `facade` do Seiva no Delonix Meet: o contrato público de cada contexto — o trait `#[seiva::facade]` com a permissão de cada método, e os DTOs de fio. Sem IO, sem transporte."
+version.workspace = true
+edition.workspace = true
+
+# Regra (ADR-0006 §1 + `docs/padrao-seiva-no-delonix-meet.md`): a facade é
+# CONTRATO. Conhece o `seiva` (o descritor), o `core` (o erro de domínio com
+# código estável) e o `utoipa` (o esquema OpenAPI, que é parte do contrato).
+# Não conhece axum, sqlx, nem o domínio: um DTO de fio não é uma entidade.
+[dependencies]
+delonix-meet-core = { path = "../delonix-meet-core" }
+# O framework, SEM camada de dados: `default-features = false` desliga o
+# `dorm`, que este produto não usa (fala Postgres por sqlx no `store`).
+seiva = { version = "=0.2.3", default-features = false }
+serde.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+# O esquema OpenAPI dos DTOs. Mesma versão do monólito, para haver UMA cópia do
+# registo de esquemas no binário.
+utoipa = { version = "5", features = ["uuid", "chrono"] }

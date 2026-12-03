@@ -1,18 +1,27 @@
-//! Canais de TV pela Internet por organização (RFC-0001, Fase 1) — adaptador
-//! HTTP + Postgres. As regras de forma estão em
-//! `delonix_meet_domain::content::tv_channel`.
+//! Camada `interface` dos canais de TV (RFC-0001, Fase 1) — o bordo HTTP.
 //!
-//! Contrato (ADR-0004 §4):
+//! **Este módulo é o piloto do padrão Seiva neste repositório**
+//! (`docs/padrao-seiva-no-delonix-meet.md`). Aqui ficou só o que é do
+//! transporte; tudo o resto saiu para as outras quatro camadas:
+//!
+//! | Camada | Onde |
+//! |---|---|
+//! | `domain` | `delonix_meet_domain::content::tv_channel` — entidade, regras, portos |
+//! | `facade` | `delonix_meet_facade::tv_channel` — o contrato e as permissões |
+//! | `application` | `delonix_meet_application::tv_channel` — os casos de uso |
+//! | `infrastructure` | `delonix_meet_store::content::tv_channel` — o Postgres |
+//! | `interface` | este ficheiro |
+//!
+//! Contrato (ADR-0004 §4) — inalterado por esta migração:
 //! - `GET    /api/orgs/{org_id}/tv/channels`               lista paginada
 //! - `POST   /api/orgs/{org_id}/tv/channels`               `201` + `Location`
 //! - `GET    /api/orgs/{org_id}/tv/channels/{channel_id}`  um canal
 //! - `PATCH  /api/orgs/{org_id}/tv/channels/{channel_id}`  exige `version`; `409` se estiver velha
 //! - `DELETE /api/orgs/{org_id}/tv/channels/{channel_id}`  `204`
 //!
-//! Só quem tem `broadcast.manage_channels`. Um id de outra org e um id
-//! inexistente dão a MESMA resposta (`404`). Isto é a capacidade de PREPARAR um
-//! canal; pô-lo no ar é outra capacidade, a vir com o motor de emissão.
-//! `status` é só leitura: um canal fica em `draft` até o motor existir.
+//! A permissão NÃO está escrita aqui: lê-se do descritor da facade, para
+//! haver um só sítio onde ela se decide. Um id de outra org e um id
+//! inexistente dão a MESMA resposta (`404`).
 
 use axum::{
     extract::{Path, Query, State},
@@ -20,144 +29,111 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, Utc};
-use delonix_meet_core::{
-    page::{Page, PageRequest},
-    DomainError,
-};
-use delonix_meet_domain::content::tv_channel as rules;
-use serde::{Deserialize, Deserializer, Serialize};
+use delonix_meet_core::{DomainError, ErrorKind};
+use delonix_meet_domain::identity::authorization::{Capability, ResourceScope};
+use seiva::contract::Facade;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use delonix_meet_application::tv_channel::TvChannelService;
+use delonix_meet_facade::tv_channel::{
+    CreateTvChannelReq, ListQuery, TvChannel, TvChannelPage, TvChannels, TvChannelsFacade,
+    UpdateTvChannelReq, NOT_FOUND,
+};
+use delonix_meet_facade::Caller;
+use delonix_meet_store::content::tv_channel::{PgTimezones, PgTvChannels};
+
 use crate::{auth::AuthUser, error::ApiError, AppState};
 
-#[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct TvChannel {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    /// Endereço público (único na organização).
-    pub slug: String,
-    pub name: String,
-    pub description: String,
-    /// Nome IANA, p. ex. `Africa/Luanda`.
-    pub timezone: String,
-    /// `public` | `private` | `restricted`.
-    pub visibility: String,
-    /// Só leitura: `draft` até haver motor de emissão.
-    pub status: String,
-    /// Dias de retenção das gravações do canal; ausente = a política da organização.
-    pub recording_retention_days: Option<i32>,
-    /// Sobe a cada alteração; o PATCH tem de a trazer (concorrência optimista).
-    pub version: i32,
-    pub created_by: Uuid,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
+/// Gerador de ids da composição real: aleatório (UUID v4), como sempre foi. O
+/// caso de uso recebe-o por porto só para um teste poder prever a sequência.
+struct Uuids;
 
-const COLUMNS: &str = "id, org_id, slug, name, description, timezone, visibility, status, \
-                       recording_retention_days, version, created_by, created_at, updated_at";
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct TvChannelPage {
-    pub items: Vec<TvChannel>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateTvChannelReq {
-    pub slug: String,
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    /// Omissão `Africa/Luanda`.
-    #[serde(default)]
-    pub timezone: Option<String>,
-    /// Omissão `private`.
-    #[serde(default)]
-    pub visibility: Option<String>,
-    #[serde(default)]
-    pub recording_retention_days: Option<i32>,
-}
-
-/// `null` explícito limpa o campo; ausente deixa-o como está.
-fn some_nullable<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Some(Option::deserialize(d)?))
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct UpdateTvChannelReq {
-    /// A versão que o cliente viu. Se já não for a actual, `409`.
-    pub version: i32,
-    pub name: Option<String>,
-    pub description: Option<String>,
-    pub timezone: Option<String>,
-    pub visibility: Option<String>,
-    /// Um número define; `null` limpa (volta à política da organização).
-    #[serde(default, deserialize_with = "some_nullable")]
-    #[schema(value_type = Option<i32>)]
-    pub recording_retention_days: Option<Option<i32>>,
-}
-
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct ListQuery {
-    /// 1-100, omissão 50.
-    pub page_size: Option<u32>,
-    pub page_token: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Cursor {
-    at: DateTime<Utc>,
-    id: Uuid,
-}
-
-/// `broadcast.manage_channels` (ADR-0008 §4): o `admin` de sistema tem-na.
-async fn require_manage(state: &AppState, org_id: Uuid, user: Uuid) -> Result<(), ApiError> {
-    crate::org::require_capability(
-        state,
-        org_id,
-        user,
-        delonix_meet_domain::identity::authorization::Capability::BroadcastManageChannels,
-        delonix_meet_domain::identity::authorization::ResourceScope::Organization,
-    )
-    .await
-    .map(|_| ())
-}
-
-/// O fuso tem de existir na base de fusos IANA do Postgres — a mesma que a
-/// grelha de programação vai usar para converter horários (RF-14).
-async fn require_known_timezone(state: &AppState, tz: &str) -> Result<(), ApiError> {
-    let known: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pg_timezone_names WHERE name = $1)")
-            .bind(tz)
-            .fetch_one(&state.db)
-            .await?;
-    if known {
-        Ok(())
-    } else {
-        Err(DomainError::invalid(
-            "tv.channel.unknown_timezone",
-            format!("o fuso «{tz}» não existe na base IANA"),
-        )
-        .with_field("timezone", "nome IANA, por exemplo Africa/Luanda")
-        .into())
+impl seiva::ports::IdGenerator for Uuids {
+    fn new_id(&self) -> seiva::ports::Id {
+        seiva::ports::Id(*Uuid::new_v4().as_bytes())
     }
 }
 
-fn slug_taken() -> ApiError {
-    DomainError::conflict(
-        "tv.channel.slug_taken",
-        "já existe um canal com este endereço nesta organização",
+/// A trilha imutável que já existe (`audit_logs`), vista pelo porto do
+/// framework. O `summary` é a descrição legível que o caso de uso escreveu; é
+/// ele que vai para a coluna `detail`, com o formato de sempre.
+struct Trilha {
+    db: sqlx::PgPool,
+}
+
+#[async_trait::async_trait]
+impl seiva::ports::AuditSink for Trilha {
+    async fn record(&self, entry: &seiva::ports::AuditEntry) -> seiva::ports::PortResult<()> {
+        let org = entry.tenant.as_deref().and_then(|t| t.parse().ok());
+        let actor: Uuid = entry.actor.parse()?;
+        let detail = entry
+            .details
+            .iter()
+            .find(|(k, _)| k == "summary")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        crate::audit::log(&self.db, org, actor, &entry.operation, &detail).await;
+        Ok(())
+    }
+}
+
+/// A composição deste contexto. Fica aqui enquanto o bordo HTTP for o
+/// monólito; muda-se de sítio (para `delonix-meet-server`) sem tocar numa
+/// linha das outras camadas, que é o ponto de as ter separado.
+fn service(state: &AppState) -> TvChannelService<PgTvChannels, PgTimezones, Trilha, Uuids> {
+    TvChannelService {
+        repository: PgTvChannels::new(state.db.clone()),
+        timezones: PgTimezones::new(state.db.clone()),
+        audit: Trilha {
+            db: state.db.clone(),
+        },
+        ids: Uuids,
+    }
+}
+
+/// A permissão que o método `name` da facade exige, lida do DESCRITOR — nunca
+/// uma cadeia escrita outra vez aqui. Se o `#[requires(..)]` mudar na facade,
+/// muda aqui sem ninguém se lembrar do segundo sítio; e um nome de método que
+/// não exista no descritor faz o pedido falhar fechado, nunca abrir.
+fn declared_capability(method: &str) -> Result<Capability, ApiError> {
+    let requires = <TvChannelsFacade as Facade>::DESCRIPTOR
+        .method(method)
+        .map(|m| m.requires)
+        .ok_or_else(|| ApiError::internal(format!("a facade TvChannels não declara «{method}»")))?;
+    Capability::parse(requires).map_err(ApiError::from)
+}
+
+/// Autentica, autoriza e devolve o contexto que a facade exige. O `org_id` vem
+/// do CAMINHO e a pertença decide-se em `org.rs` (invariante 2 do
+/// `AGENTS.md`): nenhuma das outras camadas pode construir um [`Caller`] sem
+/// isto ter corrido.
+async fn caller(
+    state: &AppState,
+    org_id: Uuid,
+    auth: &AuthUser,
+    method: &str,
+) -> Result<Caller, ApiError> {
+    crate::org::require_capability(
+        state,
+        org_id,
+        auth.user_id,
+        declared_capability(method)?,
+        ResourceScope::Organization,
     )
-    .with_field("slug", "já em uso")
-    .into()
+    .await?;
+    Ok(Caller::verified(auth.user_id, org_id))
+}
+
+/// Traduz o erro do domínio para a resposta HTTP. «Não existe» continua a dar
+/// o envelope genérico que o cliente web já lê (`code: "not_found"`), e não um
+/// código novo: esta migração não muda o contrato.
+fn to_api(e: DomainError) -> ApiError {
+    if e.kind == ErrorKind::NotFound && e.code == NOT_FOUND {
+        ApiError::NotFound
+    } else {
+        ApiError::Domain(e)
+    }
 }
 
 #[derive(utoipa::OpenApi)]
@@ -185,34 +161,12 @@ pub async fn list(
     Path(org_id): Path<Uuid>,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<TvChannelPage>, ApiError> {
-    require_manage(&state, org_id, auth.user_id).await?;
-    let page = PageRequest {
-        page_size: q.page_size,
-        page_token: q.page_token,
-    };
-    let size = page.size();
-    let cursor: Option<Cursor> = page.cursor()?;
-    let rows: Vec<TvChannel> = sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM tv_channels
-          WHERE org_id = $1
-            AND ($2::timestamptz IS NULL OR (created_at, id) > ($2, $3))
-          ORDER BY created_at, id
-          LIMIT $4"
-    ))
-    .bind(org_id)
-    .bind(cursor.as_ref().map(|c| c.at))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let p = Page::from_overfetch(rows, size, |c| Cursor {
-        at: c.created_at,
-        id: c.id,
-    });
-    Ok(Json(TvChannelPage {
-        items: p.items,
-        next_page_token: p.next_page_token,
-    }))
+    let who = caller(&state, org_id, &auth, "list").await?;
+    service(&state)
+        .list(&who, q.into())
+        .await
+        .map(Json)
+        .map_err(to_api)
 }
 
 /// Cria um canal (em `draft`).
@@ -235,70 +189,10 @@ pub async fn create(
     Path(org_id): Path<Uuid>,
     Json(req): Json<CreateTvChannelReq>,
 ) -> Result<Response, ApiError> {
-    require_manage(&state, org_id, auth.user_id).await?;
-    // Valida tudo ANTES de escrever.
-    let slug = rules::validate_slug(&req.slug)?;
-    let name = rules::validate_name(&req.name)?;
-    let description = rules::validate_description(req.description.as_deref().unwrap_or(""))?;
-    let timezone =
-        rules::validate_timezone_shape(req.timezone.as_deref().unwrap_or(rules::DEFAULT_TIMEZONE))?;
-    let visibility = rules::Visibility::parse(req.visibility.as_deref().unwrap_or("private"))?;
-    let retention = req
-        .recording_retention_days
-        .map(rules::validate_retention_days)
-        .transpose()?;
-    require_known_timezone(&state, &timezone).await?;
-
-    let id = Uuid::new_v4();
-    let inserted: Result<TvChannel, sqlx::Error> = sqlx::query_as(&format!(
-        "INSERT INTO tv_channels
-            (id, org_id, slug, name, description, timezone, visibility,
-             recording_retention_days, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING {COLUMNS}"
-    ))
-    .bind(id)
-    .bind(org_id)
-    .bind(&slug)
-    .bind(&name)
-    .bind(&description)
-    .bind(&timezone)
-    .bind(visibility.as_str())
-    .bind(retention)
-    .bind(auth.user_id)
-    .fetch_one(&state.db)
-    .await;
-    let channel = match inserted {
-        Ok(c) => c,
-        Err(e)
-            if e.as_database_error()
-                .and_then(|d| d.constraint())
-                .is_some_and(|c| c == "tv_channels_org_slug_key") =>
-        {
-            return Err(slug_taken())
-        }
-        Err(e) => return Err(e.into()),
-    };
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "tv.channel.created",
-        &format!("{id} ({slug})"),
-    )
-    .await;
-    let location = format!("/api/orgs/{org_id}/tv/channels/{id}");
+    let who = caller(&state, org_id, &auth, "create").await?;
+    let channel = service(&state).create(&who, req).await.map_err(to_api)?;
+    let location = format!("/api/orgs/{org_id}/tv/channels/{}", channel.id);
     Ok((StatusCode::CREATED, [(LOCATION, location)], Json(channel)).into_response())
-}
-
-async fn fetch(state: &AppState, org_id: Uuid, id: Uuid) -> Result<TvChannel, ApiError> {
-    sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM tv_channels WHERE id = $1 AND org_id = $2"
-    ))
-    .bind(id)
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)
 }
 
 /// Um canal.
@@ -317,8 +211,12 @@ pub async fn get_one(
     auth: AuthUser,
     Path((org_id, channel_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<TvChannel>, ApiError> {
-    require_manage(&state, org_id, auth.user_id).await?;
-    Ok(Json(fetch(&state, org_id, channel_id).await?))
+    let who = caller(&state, org_id, &auth, "get").await?;
+    service(&state)
+        .get(&who, channel_id)
+        .await
+        .map(Json)
+        .map_err(to_api)
 }
 
 /// Altera um canal. O corpo traz a `version` que o cliente viu; se entretanto
@@ -343,74 +241,12 @@ pub async fn update(
     Path((org_id, channel_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateTvChannelReq>,
 ) -> Result<Json<TvChannel>, ApiError> {
-    require_manage(&state, org_id, auth.user_id).await?;
-    let name = req.name.as_deref().map(rules::validate_name).transpose()?;
-    let description = req
-        .description
-        .as_deref()
-        .map(rules::validate_description)
-        .transpose()?;
-    let timezone = req
-        .timezone
-        .as_deref()
-        .map(rules::validate_timezone_shape)
-        .transpose()?;
-    let visibility = req
-        .visibility
-        .as_deref()
-        .map(rules::Visibility::parse)
-        .transpose()?;
-    let (set_retention, retention) = match req.recording_retention_days {
-        None => (false, None),
-        Some(None) => (true, None),
-        Some(Some(d)) => (true, Some(rules::validate_retention_days(d)?)),
-    };
-    if let Some(tz) = timezone.as_deref() {
-        require_known_timezone(&state, tz).await?;
-    }
-    let updated: Option<TvChannel> = sqlx::query_as(&format!(
-        "UPDATE tv_channels SET
-            name = COALESCE($4, name),
-            description = COALESCE($5, description),
-            timezone = COALESCE($6, timezone),
-            visibility = COALESCE($7, visibility),
-            recording_retention_days = CASE WHEN $8 THEN $9 ELSE recording_retention_days END,
-            version = version + 1, updated_at = now()
-          WHERE id = $1 AND org_id = $2 AND version = $3
-          RETURNING {COLUMNS}"
-    ))
-    .bind(channel_id)
-    .bind(org_id)
-    .bind(req.version)
-    .bind(name)
-    .bind(description)
-    .bind(timezone)
-    .bind(visibility.map(rules::Visibility::as_str))
-    .bind(set_retention)
-    .bind(retention)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some(channel) = updated else {
-        // Nenhuma linha: ou não existe (404), ou a versão está velha (409).
-        let actual = fetch(&state, org_id, channel_id).await?;
-        return Err(DomainError::conflict(
-            "tv.channel.version_conflict",
-            format!(
-                "o canal foi alterado por outra pessoa (versão {} em vez de {}) — releia e volte a tentar",
-                actual.version, req.version
-            ),
-        )
-        .into());
-    };
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "tv.channel.updated",
-        &format!("{channel_id} v{}", channel.version),
-    )
-    .await;
-    Ok(Json(channel))
+    let who = caller(&state, org_id, &auth, "update").await?;
+    service(&state)
+        .update(&who, channel_id, req)
+        .await
+        .map(Json)
+        .map_err(to_api)
 }
 
 /// Apaga um canal.
@@ -430,37 +266,33 @@ pub async fn delete(
     auth: AuthUser,
     Path((org_id, channel_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    require_manage(&state, org_id, auth.user_id).await?;
-    // Um canal com uma emissão por terminar não se apaga: o `ON DELETE CASCADE`
-    // levava a sessão e o executor ficava a emitir para um canal que já não existe.
-    let deleted: Option<String> = sqlx::query_scalar(
-        "DELETE FROM tv_channels c WHERE c.id = $1 AND c.org_id = $2
-            AND NOT EXISTS (SELECT 1 FROM tv_broadcast_sessions s
-                             WHERE s.channel_id = c.id AND s.ended_at IS NULL)
-            AND NOT EXISTS (SELECT 1 FROM live_sessions l
-                             WHERE l.channel_id = c.id AND l.ended_at IS NULL)
-          RETURNING c.slug",
-    )
-    .bind(channel_id)
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some(slug) = deleted else {
-        // Nenhuma linha: não existe (404) ou está em emissão (409).
-        fetch(&state, org_id, channel_id).await?;
-        return Err(DomainError::conflict(
-            "tv.channel.on_air",
-            "o canal tem uma emissão por terminar — pare-a antes de o apagar",
-        )
-        .into());
-    };
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "tv.channel.deleted",
-        &format!("{channel_id} ({slug})"),
-    )
-    .await;
+    let who = caller(&state, org_id, &auth, "delete").await?;
+    service(&state)
+        .delete(&who, channel_id)
+        .await
+        .map_err(to_api)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// O guarda do bordo lê a permissão do descritor da facade. Se alguém
+    /// acrescentar um método sem `#[requires(..)]`, nem compila; se mudar a
+    /// cadeia, este teste muda com ela — e o handler não precisa de saber.
+    #[test]
+    fn a_permissao_vem_do_descritor_e_nao_de_uma_cadeia_repetida() {
+        for metodo in ["list", "create", "get", "update", "delete"] {
+            assert_eq!(
+                declared_capability(metodo).unwrap(),
+                Capability::BroadcastManageChannels,
+                "método «{metodo}»"
+            );
+        }
+        assert!(
+            declared_capability("inexistente").is_err(),
+            "um método que a facade não declara falha fechado"
+        );
+    }
 }

@@ -1,0 +1,12 @@
+//! Camada `application` — os casos de uso (modelo de cinco camadas do Seiva;
+//! ver `docs/padrao-seiva-no-delonix-meet.md`).
+//!
+//! Um serviço daqui implementa o trait da `facade` e orquestra o domínio
+//! através de portos: valida pelas regras de `delonix-meet-domain`, pede ao
+//! repositório, regista na auditoria. Não sabe o que é um `StatusCode` nem o
+//! que é uma tabela — e é por isso que os seus testes correm em microssegundos,
+//! sem Postgres.
+
+#![forbid(unsafe_code)]
+
+pub mod tv_channel;
