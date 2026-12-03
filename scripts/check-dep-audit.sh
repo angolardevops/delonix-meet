@@ -21,36 +21,92 @@ ACCEPTED="scripts/dep-audit-accepted.txt"
 fail=0
 
 # ---------- npm ----------
-if [ -d web/node_modules ] || npm --version >/dev/null 2>&1; then
-  current=$(cd web && npm audit --json 2>/dev/null \
-    | python3 -c '
-import json,sys
-try: d=json.load(sys.stdin)
-except Exception: sys.exit(0)
-for n,v in sorted(d.get("vulnerabilities",{}).items()):
-    if v.get("severity") in ("high","critical"):
-        print(n)
-' || true)
+# Esta metade falhava ABERTA, e o portão aplaudia: `npm audit --json
+# 2>/dev/null` calava o erro, um `except: sys.exit(0)` no parser transformava
+# «não consegui ler o relatório» em «lista vazia», e `comm` de uma lista vazia
+# contra os aceites dava vazio — ou seja ✓. Medido a 2026-12-03: a corrida do
+# #392 imprimiu «✓ npm: sem avisos altos/críticos novos» sobre um lock com o
+# `ws` 8.21.3 vulnerável, que NÃO estava nos aceites. É a mesma lição que o
+# guarda do zip já tinha escrito mais abaixo: um portão que passa em silêncio é
+# pior do que portão nenhum.
+#
+# Agora há três resultados e não dois: MEDIU e está limpo, MEDIU e há aviso
+# novo, ou NÃO MEDIU — e o terceiro é vermelho, não verde.
+if ! command -v npm >/dev/null 2>&1; then
+  # Mesma postura do `cargo-audit` ausente, mais abaixo: nesta máquina pode não
+  # haver npm, e o portão não se arroga medir o que não tem ferramenta para
+  # medir. No CI o `actions/setup-node` garante-o, por isso este ramo não é o
+  # do CI — se algum dia for, é porque a configuração se partiu.
+  echo "  · npm ausente — não medi as dependências do web/ (o CI tem npm)"
+else
+  npm_out=$(mktemp); npm_err=$(mktemp)
+  trap 'rm -f "$npm_out" "$npm_err"' EXIT
+  # O `npm audit` sai com 1 QUANDO ENCONTRA avisos: isso é medição bem
+  # sucedida, não erro. Por isso o veredicto não vem do código de saída dele —
+  # vem de o relatório ser legível ou não. Guardar em ficheiro em vez de
+  # canalizar evita que o `pipefail` leia o 1 do npm como falha do parser.
+  ( cd web && npm audit --json ) >"$npm_out" 2>"$npm_err" || true
+  current=$(python3 -c '
+import json, sys
+bruto = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+# 2 = NÃO MEDI. Vazio, ilegível, `{"error": …}` do npm (sem lockfile, registo
+# em baixo, rede) ou um relatório sem a chave que nos interessa: nenhum destes
+# é «não há avisos», e o portão não os pode confundir.
+if not bruto.strip():
+    sys.exit(2)
+try:
+    d = json.loads(bruto)
+except Exception:
+    sys.exit(2)
+if not isinstance(d, dict) or "error" in d or "vulnerabilities" not in d:
+    sys.exit(2)
+for nome, v in sorted(d["vulnerabilities"].items()):
+    if v.get("severity") in ("high", "critical"):
+        print(nome)
+' "$npm_out")
+  medido=$?
 
-  if [ "${BLESS:-0}" = "1" ]; then
+  if [ "$medido" != 0 ]; then
+    echo "✗ audit: NÃO consegui medir as dependências npm — e isso não é um ✓."
+    echo "     O \`npm audit --json\` não devolveu um relatório legível (sem"
+    echo "     lockfile? registo em baixo? sem rede?). Enquanto não se medir, o"
+    echo "     portão fica vermelho de propósito: o silêncio aqui já deixou"
+    echo "     passar o \`ws\` vulnerável na corrida do #392."
+    if [ -s "$npm_err" ]; then
+      echo "     O que o npm disse:"
+      head -5 "$npm_err" | sed 's/^/       /'
+    fi
+    fail=1
+  elif [ "${BLESS:-0}" = "1" ]; then
     { echo "# Pacotes com avisos ALTOS/CRÍTICOS aceites conscientemente."
       echo "# Cada linha precisa de razão. Rever a cada release."
       echo "$current"
     } > "$ACCEPTED"
     echo "✓ lista de avisos aceites regravada ($(echo "$current" | grep -c . ) pacotes)"
     exit 0
-  fi
-
-  accepted=$(grep -vE '^\s*(#|$)' "$ACCEPTED" 2>/dev/null | awk '{print $1}' | sort -u)
-  novos=$(comm -23 <(echo "$current" | sort -u) <(echo "$accepted") | grep -v '^$' || true)
-  if [ -n "$novos" ]; then
-    echo "✗ audit: aviso ALTO/CRÍTICO NOVO em dependências npm:"
-    echo "$novos" | sed 's/^/     /'
-    echo "     Vê o detalhe:  cd web && npm audit"
-    echo "     Se for para aceitar, acrescenta a $ACCEPTED COM A RAZÃO."
-    fail=1
   else
-    echo "  ✓ npm: sem avisos altos/críticos novos"
+    accepted=$(grep -vE '^\s*(#|$)' "$ACCEPTED" 2>/dev/null | awk '{print $1}' | sort -u)
+    novos=$(comm -23 <(echo "$current" | sort -u) <(echo "$accepted") | grep -v '^$' || true)
+    if [ -n "$novos" ]; then
+      echo "✗ audit: aviso ALTO/CRÍTICO NOVO em dependências npm:"
+      echo "$novos" | sed 's/^/     /'
+      echo "     Vê o detalhe:  cd web && npm audit"
+      echo "     Se for para aceitar, acrescenta a $ACCEPTED COM A RAZÃO."
+      fail=1
+    elif [ -z "$current" ] && [ -n "$accepted" ]; then
+      # CONTROLO POSITIVO, como o do zip. A árvore entra com 7 avisos por
+      # transitividade das bibliotecas de IA no browser; zero avisos com a
+      # lista de aceites cheia não é uma boa notícia, é um sintoma. Ou a
+      # árvore ficou mesmo limpa — e então a lista está obsoleta e apaga-se
+      # com BLESS=1 — ou a medição não mediu nada. Nenhuma das duas é ✓.
+      echo "✗ audit: o npm audit não reportou NENHUM aviso alto/crítico, mas"
+      echo "     $ACCEPTED tem $(echo "$accepted" | grep -c .) pacote(s) aceites."
+      echo "     Ou a árvore ficou limpa, e a lista está obsoleta (BLESS=1"
+      echo "     regrava-a), ou a medição falhou em silêncio. Decide-se à mão."
+      fail=1
+    else
+      echo "  ✓ npm: sem avisos altos/críticos novos ($(echo "$current" | grep -c .) aceites em $ACCEPTED)"
+    fi
   fi
 fi
 
