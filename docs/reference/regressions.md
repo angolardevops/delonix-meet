@@ -3792,3 +3792,113 @@ Sob `LC_CTYPE=C` — o que o macOS traz por omissão — uma classe ou um `.` de
 - **Nada de `realpath -m`, `--relative-to`, `readlink -f`, `sed -r`, `grep -P` nem `date -d` num portão.** Resolve-se por texto (ver `normaliza_caminho` no `check-repo-hygiene.sh`, em expansão de parâmetros e bash 3.2).
 - **Um `|| <valor por omissão>` a cobrir um comando que pode não existir escolhe o veredicto quando o comando falta.** Se o valor por omissão faz o portão acusar, uma ferramenta em falta passa a defeito do repositório.
 - **Antes de dar um portão por vermelho no ramo principal, lê o CI.** `gh run list --branch develop` e o job, não a corrida local: o ramo pode estar vermelho por outra razão, e a máquina pode estar a mentir.
+
+### R313 — O portão dizia «isto não mede o produto» e logo abaixo reportava o produto vermelho
+
+**Sintoma.** O job `Isolamento, MFA, gravação e drain` falhou na corrida
+46511495623 (`develop` @ `277c4ae4`, 2026-11-30) com quatro asserções vermelhas
+no `web/e2e/tempos.mjs`:
+
+```
+tempos medidos: {"join_ms":null,"ws_ms":45,"ice_gathering_ms":39951,
+ "first_audio_ms":null,"first_video_ms":null,"ice_restarts":0,"reconnects":0} (esperou 360000 ms)
+✗ os tempos NÃO ficaram prontos em 360000 ms — o que segue mede uma leitura incompleta, não o produto
+    a recolha de ICE levou 39951 ms (o normal é < 500). A media chegou (áudio null ms, vídeo null ms):
+    isto é a MÁQUINA a esfomear o agente de ICE, não o produto. Sobe E2E_TIMEOUT_FACTOR.
+✗ join_ms medido: null ms
+✗ ws_ms (45) medido e ANTERIOR ao join
+✗ valores gravados batem certo:
+✗ delonix_join_total = 1
+=== 4 FALHARAM ===
+```
+
+**Que o produto está bom, medido e não suposto.** Varrimento das 200 corridas
+mais recentes (todos os ramos), pelo `conclusion` **do job** e não da corrida:
+193 têm o job, 175 `success`, 12 `cancelled`, 2 a correr e **4 `failure`**. E as
+quatro falhas têm quatro causas DIFERENTES — só uma é esta medição:
+
+| corrida | data | passo que falhou |
+|---|---|---|
+| 38561847578 | 2026-10-14 | `Arrancar o servidor (migrações incluídas)` |
+| 38617929019 | 2026-10-14 | `Build do servidor` |
+| **46511495623** | **2026-11-30** | **`Interface do MFA (Chromium real)`** ← o `tempos.mjs` |
+| 46739821691 | 2026-12-01 | `Run npm ci` (PR a subir um lockfile) |
+
+Ou seja: **o `tempos.mjs` falhou UMA vez em 193 corridas**, e não há segunda
+ocorrência em dois meses. Contar o vermelho da CORRIDA em vez do do JOB é o que
+faz um job parecer instável — a armadilha do R312, aqui outra vez.
+
+A corrida irmã do mesmo dia — 46511425528, arrancada **vinte e cinco segundos
+antes** — mediu `join_ms=73`, `ice_gathering_ms=27`; e a de 2026-12-01 na cabeça
+da `develop` mediu `join_ms=221`, `ice_gathering_ms=185`. Nas quatro corridas
+verdes inspeccionadas a leitura ficou pronta na **primeira** sondagem de 1500 ms,
+com a recolha de ICE entre 21 e 185 ms. A da falha deu 39 951 ms — 200× a pior
+delas.
+
+**A causa do esfomeamento, com o número que a mostra.** As duas corridas de
+2026-11-30 arrancaram em simultâneo (20:56:38 e 20:57:03) e o job levou ~18 min
+em ambas, contra ~10 min (2026-10-23) e ~12,5 min (2026-12-01) quando correu
+sozinho. É o R65/R118 outra vez: o runner de 2 vCPU esfomeia o agente de ICE do
+Chromium.
+
+**A leitura errada que o sintoma convida, e porque está errada.** «`ws_ms (45)`
+medido e ANTERIOR ao join» mais «`join_ms: null`» lê-se naturalmente como *o
+teste leu os tempos antes de o servidor os ter escrito* — uma corrida entre o
+teste e a escrita. Não é, e a forma do teste exclui-o: o `join_ms` e o `ws_ms`
+vêm do BROWSER (`window.__dlx.tempos.resumo()`, marcos do `callTimings.ts`), não
+do servidor; o Postgres só entra na asserção do `call_timings`, oito linhas
+abaixo. A asserção falha porque `45 <= null` é falso, não porque alguém leu
+cedo. E o teste **já** espera pela condição em vez de um prazo fixo — sonda de
+1500 em 1500 ms à procura de `join_ms !== null` até aos 360 s; o defeito estava
+no que ele fazia DEPOIS de desistir. Trocar o prazo por uma espera não corrigia
+nada, porque a espera já lá estava.
+
+**Mas o defeito que esta entrada guarda não é o esfomeamento — é o portão.** São
+três coisas, e nenhuma é o produto:
+
+1. **O portão declarava que não estava a medir o produto e depois reportava o
+   produto.** A linha «o que segue mede uma leitura incompleta, não o produto»
+   era seguida por nove asserções sobre essa mesma leitura. O relatório acabava
+   em «4 FALHARAM» com `join_ms medido: null`, que é exactamente a frase que o
+   R90 §3 já tinha tentado desarmar — e manda ler um produto partido onde o
+   produto mediu 73 ms no commit ao lado. **Um portão que diz que não está a
+   medir uma coisa não pode votar vermelho sobre ela** (R62).
+2. **A dica afirmava o que não media.** «A media chegou (áudio null ms, vídeo
+   null ms)»: a frase foi escrita para o R118, onde o áudio chegou aos 185 ms, e
+   ficou **hard-coded** como afirmação. Aqui a media não chegou, e a dica disse
+   que chegou. É o R90 §5 na mesma família: a dica tem de DERIVAR da leitura.
+3. **A dica apontava o remédio errado — e o remédio já estava esgotado.** «Sobe
+   `E2E_TIMEOUT_FACTOR`», com o factor já em 4: a recolha de ICE terminou aos
+   39 951 ms e **sobraram 320 049 ms dos 360 000 sem join**. O prazo não faltou,
+   sobrou. Três voltas desta medição (R65 aquecimento, R118 factor, R90 §3
+   declarar o esgotamento) foram todas a alargar a margem; esta não podia ser a
+   quarta.
+
+**Regra.**
+- **Uma medição tem três veredictos, não dois: *pronto*, *inconclusivo* e
+  *partido*.** «A máquina não me deixou medir» não é «o produto está mau», e
+  reportá-los no mesmo vermelho treina a equipa a carregar em «repetir» — o que
+  custa a credibilidade de todos os outros portões (R62, R90).
+- **A fronteira entre os dois mede-se, não se assume.** O limiar é
+  `ICE_ESFOMEADO_MS = 10 000`: 54× acima da pior recolha de uma corrida verde
+  (185 ms) e 4× abaixo da melhor corrida esfomeada (39 951 ms). **Abaixo do
+  limiar, uma leitura incompleta continua a dar VERMELHO** — é essa propriedade
+  que torna o inconclusivo aceitável, e não a conveniência de ficar verde. Uma
+  recolha que nem termina também dá vermelho: causa não estabelecida vale mais
+  vermelha do que verde.
+- **Inconclusivo não é silêncio.** O relatório diz quantas asserções não
+  verificou, quais, e porquê; as que não dependem da leitura continuam a correr
+  por inteiro (cinco, aqui).
+- **Quem herdar uma dica herda a obrigação de a medir.** Uma frase copiada de
+  outra falha afirma o que era verdade nessa, não nesta.
+
+**O que isto NÃO resolve, dito por inteiro.** Não torna o runner mais rápido: o
+esfomeamento continua lá e o job continua a levar ~18 min quando duas corridas
+se cruzam. Não há medição de quantas vezes o inconclusivo aparece — se aparecer
+em corridas seguidas, deixou de ser a máquina e a causa volta a estar aberta. E
+a propriedade central (um produto partido numa máquina sã dá vermelho) está
+provada em unidades e no replay das leituras reais do CI, não numa corrida do CI
+com o produto sabotado.
+
+**Ficheiros:** `web/e2e/tempos.mjs`, `web/e2e/lib/tempos-veredicto.mjs`,
+`web/e2e/lib/tempos-veredicto.test.mjs`.
