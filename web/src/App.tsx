@@ -10,6 +10,7 @@ import { getAppName } from './branding'
 import { chaveDoTitulo, destinoNoRail, parseHash, type Route } from './rota'
 import { fonteDe } from './fonteDoEstudio'
 import { useTrabalhoEmCurso } from './trabalhoEmCurso'
+import { destinoDoSso, nextDoEndereco } from './ssoDestino'
 
 // ---------------------------------------------------------------------------
 //  Corte por rota. EAGER ficam só os dois ecrãs de entrada — Entrar e Início
@@ -86,6 +87,9 @@ export default function App() {
   const [route, setRoute] = useState<Route>(parseHash())
   // Desafio MFA devolvido pelo SSO (A4) — ver o `useEffect` de `#/sso-mfa`.
   const [ssoMfaToken, setSsoMfaToken] = useState<string | null>(null)
+  // Para onde ia quem entrou por SSO com segundo factor local: o `next` que o
+  // servidor devolveu com o desafio (`#/sso-mfa?next=…`), já validado.
+  const [ssoDestino, setSsoDestino] = useState<string | null>(null)
   const trabalhoEmCurso = useTrabalhoEmCurso()
 
   /**
@@ -149,6 +153,7 @@ export default function App() {
     if (location.hash.startsWith('#/sso-mfa')) {
       const m = location.hash.match(/mfa_token=([^&]+)/)
       setSsoMfaToken(m ? m[1] : null)
+      setSsoDestino(destinoDoSso(nextDoEndereco(location.hash)))
       location.hash = '/login'
     }
   }, [])
@@ -196,7 +201,10 @@ export default function App() {
   if (!user) {
     const aoEntrar = (u: User) => {
       setUser(u)
-      if (location.hash.startsWith('#/login')) location.hash = '/'
+      if (ssoDestino) {
+        setSsoDestino(null)
+        location.hash = ssoDestino
+      } else if (location.hash.startsWith('#/login')) location.hash = '/'
     }
     // Um link de SALA sem sessão é a entrada de convidado: um nome, e o
     // anfitrião admite. A moderação e o telemóvel-câmara continuam a pedir conta.
@@ -209,6 +217,8 @@ export default function App() {
     return (
       <Login
         pendingRoom={route.kind === 'lobby' || route.kind === 'telemovel' ? route.code : null}
+        // A sala de espera e o telemóvel-câmara voltam ao mesmo endereço depois do SSO.
+        ssoNext={route.kind === 'lobby' || route.kind === 'telemovel' ? `/${location.hash}` : null}
         onLogin={aoEntrar}
         initialMfaToken={ssoMfaToken}
       />

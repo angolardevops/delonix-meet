@@ -1017,6 +1017,59 @@ struct PkceEntry {
     verifier: String,
     org_id: Uuid,
     nonce: String,
+    /// Para onde voltar depois do SSO (lacuna 7 do Delonix 360): um caminho
+    /// relativo já passado por [`sso_safe_next`]. Vive aqui, preso ao `state`
+    /// do pedido, e nunca no browser: o callback não lê `next` nenhum.
+    next: Option<String>,
+}
+
+/// Tecto do `next` do SSO. Um link de sala (`/#/r/<código>?voice`) cabe com
+/// folga; o que passar disto não é um destino desta aplicação.
+const SSO_NEXT_MAX_LEN: usize = 256;
+
+/// O `next` do SSO, só se for um caminho RELATIVO desta aplicação; `None`
+/// para tudo o resto, sem dizer porquê (um `next` inválido ignora-se, nunca
+/// dá um erro que revele o que se verifica).
+///
+/// Lista de permissões, não de proibições: começa por `/` (e não por `//`
+/// nem `/\`), e só leva `A-Za-z0-9 - _ . ~ / # ? = &`. Sem `:` não há
+/// esquema (`javascript:`, `https:`); sem `\`, `%`, `@`, espaços nem
+/// caracteres de controlo não há anfitrião escondido nem bytes que um
+/// browser normalize. `//` em lado nenhum, no máximo um `#`, e nunca de
+/// volta aos ecrãs do próprio fluxo (`#/sso-…`).
+pub(crate) fn sso_safe_next(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > SSO_NEXT_MAX_LEN {
+        return None;
+    }
+    if !raw.starts_with('/') || raw.starts_with("//") || raw.starts_with("/\\") {
+        return None;
+    }
+    let allowed = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '-' | '_' | '.' | '~' | '/' | '#' | '?' | '=' | '&')
+    };
+    if !raw.chars().all(allowed) || raw.contains("//") || raw.matches('#').count() > 1 {
+        return None;
+    }
+    if let Some((_, fragment)) = raw.split_once('#') {
+        if fragment.starts_with("/sso-") {
+            return None;
+        }
+    }
+    Some(raw.to_string())
+}
+
+/// O endereço do frontend no fim do SSO: `<origem>/#/<ecrã>?…`, com o `next`
+/// guardado (se houver) codificado como parâmetro ANTES dos outros. Codificado,
+/// nem `&` nem `=` do destino se confundem com os parâmetros do ecrã.
+fn sso_frontend_redirect(origin: &str, screen: &str, next: Option<&str>, params: &str) -> String {
+    match next {
+        Some(next) => {
+            let next: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
+            format!("{origin}/#/{screen}?next={next}&{params}")
+        }
+        None => format!("{origin}/#/{screen}?{params}"),
+    }
 }
 
 /// Grava o estado pendente (chamado por `sso_login` a seguir a emitir o
@@ -1029,12 +1082,14 @@ async fn sso_pending_insert(
     entry: &PkceEntry,
 ) -> Result<(), ApiError> {
     sqlx::query(
-        "INSERT INTO sso_pending_states (state, org_id, verifier, nonce) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO sso_pending_states (state, org_id, verifier, nonce, next)
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(state)
     .bind(entry.org_id)
     .bind(&entry.verifier)
     .bind(&entry.nonce)
+    .bind(&entry.next)
     .execute(db)
     .await?;
     Ok(())
@@ -1046,18 +1101,19 @@ async fn sso_pending_insert(
 /// só a primeira apaga a linha. `created_at` fora da janela de 10 minutos
 /// conta como "não encontrado", o mesmo 401 de sempre.
 async fn sso_pending_take(db: &sqlx::PgPool, state: &str) -> Result<Option<PkceEntry>, ApiError> {
-    let row: Option<(Uuid, String, String)> = sqlx::query_as(
+    let row: Option<(Uuid, String, String, Option<String>)> = sqlx::query_as(
         "DELETE FROM sso_pending_states
           WHERE state = $1 AND created_at > now() - interval '10 minutes'
-          RETURNING org_id, verifier, nonce",
+          RETURNING org_id, verifier, nonce, next",
     )
     .bind(state)
     .fetch_optional(db)
     .await?;
-    Ok(row.map(|(org_id, verifier, nonce)| PkceEntry {
+    Ok(row.map(|(org_id, verifier, nonce, next)| PkceEntry {
         verifier,
         org_id,
         nonce,
+        next,
     }))
 }
 
@@ -1198,7 +1254,10 @@ fn sso_error_to_login(state: &AppState, e: ApiError) -> Response {
 /// o browser do utilizador para o IdP (Google/Microsoft/Okta).
 #[utoipa::path(
     get, path = "/api/auth/sso/authorize", tag = "auth",
-    params(("domain" = String, Query, description = "Domínio de email da organização.")),
+    params(
+        ("domain" = String, Query, description = "Domínio de email da organização."),
+        ("next" = Option<String>, Query, description = "Para onde voltar depois do SSO: só um caminho relativo desta aplicação (ex.: `/#/r/<código>`), até 256 caracteres, começado por `/` e só com `A-Za-z0-9-_.~/#?=&`. Fica guardado no servidor com o `state` do pedido e volta no fim como `next` de `#/sso-complete` (ou de `#/sso-mfa`). Um `next` inválido ignora-se, sem erro."),
+    ),
     responses(
         (status = 302, description = "Redirecção (`Location`) para o endpoint de autorização do IdP, com state + PKCE. É uma navegação do browser: um erro também redirecciona, para `#/login?sso_error=<código>` no endereço público (`sso.provider_unavailable` quando o IdP não responde, `invalid_argument` quando o emissor é recusado pela guarda de saída, `not_found` sem SSO para o domínio)."),
         (status = 422, description = "`sso.public_url_missing` — sem `PUBLIC_URL` nem `CORS_ORIGINS` não há para onde voltar (em produção; em modo inseguro serve o `localhost` de desenvolvimento). Sem endereço configurado, os erros saem em JSON e não redireccionam.", body = crate::openapi::ErrorBody),
@@ -1229,6 +1288,9 @@ async fn sso_login_inner(
         .get("domain")
         .map(|d| d.trim().to_lowercase())
         .ok_or_else(|| ApiError::BadRequest("domain is required".into()))?;
+    // Inválido ⇒ ignorado, sem erro: quem chega por um link mal feito entra
+    // na mesma e vai para o Início.
+    let next = params.get("next").and_then(|n| sso_safe_next(n));
 
     let sso: Option<(Uuid, String, String, String)> = sqlx::query_as(
         "SELECT s.org_id, s.issuer_url, s.client_id, s.client_secret
@@ -1296,6 +1358,7 @@ async fn sso_login_inner(
             verifier: pkce_verifier.secret().clone(),
             org_id,
             nonce: nonce.secret().clone(),
+            next,
         },
     )
     .await?;
@@ -1629,9 +1692,11 @@ async fn sso_callback_inner(
         )
         .await;
         let mfa_token = mfa_challenge_token(&state, user.id)?;
-        let redirect_url = format!(
-            "{}/#/sso-mfa?mfa_token={mfa_token}",
-            sso_public_origin(&state, DEV_WEB_ORIGIN)?
+        let redirect_url = sso_frontend_redirect(
+            &sso_public_origin(&state, DEV_WEB_ORIGIN)?,
+            "sso-mfa",
+            entry.next.as_deref(),
+            &format!("mfa_token={mfa_token}"),
         );
         tracing::info!(%email, org_id = %entry.org_id, "SSO: desafio do segundo factor local");
         return Ok((
@@ -1652,10 +1717,12 @@ async fn sso_callback_inner(
 
     // Redirecionar para o frontend com o access_token como fragment (nunca na query
     // string, para não aparecer em logs do servidor). O frontend lê o hash fragment.
-    let redirect_url = format!(
-        "{}/#/sso-complete?token={}",
-        sso_public_origin(&state, DEV_WEB_ORIGIN)?,
-        pair.access_token
+    // O destino é o `next` guardado com o `state` deste pedido, e só esse.
+    let redirect_url = sso_frontend_redirect(
+        &sso_public_origin(&state, DEV_WEB_ORIGIN)?,
+        "sso-complete",
+        entry.next.as_deref(),
+        &format!("token={}", pair.access_token),
     );
 
     tracing::info!(email = %pair.user.email, "SSO login success");
@@ -1802,6 +1869,71 @@ async fn sso_enforced_for_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lacuna 7 — o `next` do SSO só passa se for um caminho relativo desta
+    /// aplicação; tudo o resto ignora-se.
+    #[test]
+    fn sso_safe_next_accepts_only_relative_app_paths() {
+        for ok in [
+            "/",
+            "/#/r/abc-DEF_123",
+            "/#/r/abc?voice",
+            "/#/rooms",
+            "/#/r/x?voice=1&a=b",
+        ] {
+            assert_eq!(sso_safe_next(ok).as_deref(), Some(ok), "{ok}");
+        }
+        let enorme = format!("/#/r/{}", "a".repeat(SSO_NEXT_MAX_LEN));
+        for mau in [
+            "",
+            "//evil.com",
+            "//evil.com/#/r/abc",
+            "/\\evil.com",
+            "/\\/evil.com",
+            "https://evil.com",
+            "http:/evil.com",
+            "javascript:alert(1)",
+            "/javascript:alert(1)",
+            "#/r/abc",
+            "r/abc",
+            "/#//evil.com",
+            "/#/r/abc//x",
+            "/#/r/abc#x",
+            "/#/r/a b",
+            "/#/r/a\tb",
+            "/#/r/a\nb",
+            "/#/r/a\u{0}b",
+            "/#/r/%2F%2Fevil.com",
+            "/#/r/user@evil.com",
+            "/#/r/çé",
+            "/#/sso-complete?token=x",
+            "/#/sso-mfa?mfa_token=x",
+            enorme.as_str(),
+        ] {
+            assert_eq!(sso_safe_next(mau), None, "{mau:?}");
+        }
+        // No tecto exacto ainda passa: o limite é «até», não «abaixo de».
+        let no_tecto = format!("/#/r/{}", "a".repeat(SSO_NEXT_MAX_LEN - 5));
+        assert_eq!(no_tecto.len(), SSO_NEXT_MAX_LEN);
+        assert!(sso_safe_next(&no_tecto).is_some());
+    }
+
+    #[test]
+    fn sso_frontend_redirect_encodes_next_before_the_screen_params() {
+        assert_eq!(
+            sso_frontend_redirect("https://m.ao", "sso-complete", None, "token=t"),
+            "https://m.ao/#/sso-complete?token=t"
+        );
+        assert_eq!(
+            sso_frontend_redirect(
+                "https://m.ao",
+                "sso-complete",
+                Some("/#/r/abc?voice=1&x=y"),
+                "token=t"
+            ),
+            "https://m.ao/#/sso-complete?next=%2F%23%2Fr%2Fabc%3Fvoice%3D1%26x%3Dy&token=t"
+        );
+    }
 
     /// R130 — a regra de pertença do SSO, caso a caso.
     #[test]
