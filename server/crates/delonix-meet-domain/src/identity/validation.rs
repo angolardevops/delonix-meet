@@ -111,7 +111,12 @@ mod tests {
     fn a_public_email_domain_is_never_an_org_domain() {
         // O acidente que a lista impede: o primeiro gmail tomava o domínio e
         // trancava todos os outros (ADR-0019).
-        for email in ["ana@gmail.com", "ANA@Gmail.COM", "b@outlook.pt", "c@icloud.com"] {
+        for email in [
+            "ana@gmail.com",
+            "ANA@Gmail.COM",
+            "b@outlook.pt",
+            "c@icloud.com",
+        ] {
             let e = require_corporate_domain(&normalize_email(email)).unwrap_err();
             assert!(e.contains("email pessoal"), "{email}: {e}");
         }

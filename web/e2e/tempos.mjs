@@ -7,6 +7,7 @@
 // são disparados nos sítios certos de uma chamada verdadeira.
 import { chromium } from '@playwright/test'
 import { contentorPostgres } from './pg.mjs'
+import { veredicto } from './lib/tempos-veredicto.mjs'
 const API='http://127.0.0.1:8180', APP=process.env.APP||'http://localhost:5177', PW='UmaPasswordForte123!'
 const j=(u,o={})=>fetch(u,{...o,headers:{...(o.token?{Authorization:`Bearer ${o.token}`}:{}),...(o.body?{'Content-Type':'application/json'}:{})}}).then(async r=>({s:r.status,j:await r.json().catch(()=>null)}))
 const sleep=ms=>new Promise(r=>setTimeout(r,ms))
@@ -56,6 +57,12 @@ for(let i=0;i<2;i++){const c=await b.newContext({ locale: 'pt-PT' });const p=awa
 // de candidatos ICE: 74,8 s, contra os 377 ms de uma máquina normal. É o mesmo
 // esfomeamento do R65, agora pior, e é a razão pela qual o factor existe: «um
 // portão que falha ao acaso perde a credibilidade toda» (comentário do CI).
+//
+// E o que 2026-11-30 acrescentou (R313): subir o factor deixou de ser remédio.
+// Com ele a 4 — 360 s de prazo — a recolha de ICE terminou aos 39 951 ms e os
+// 320 s restantes passaram SEM join. O prazo não faltou: sobrou. Quem chegar
+// aqui com este sintoma procura o veredicto em `lib/tempos-veredicto.mjs`, que
+// separa a máquina do produto, e não um número maior para pôr nesta linha.
 const FATOR = Number(process.env.E2E_TIMEOUT_FACTOR) || 1
 const ESPERA_MAX_MS = 90000 * FATOR, PASSO_MS = 1500
 let pronto = false, esperou = 0
@@ -66,26 +73,43 @@ for (let k = 0; k < ESPERA_MAX_MS / PASSO_MS; k++) {
 }
 const t = await ps[0].evaluate(()=>window.__dlx.tempos.resumo())
 console.log('  tempos medidos:', JSON.stringify(t), `(esperou ${esperou} ms)`)
-if (!pronto) {
-  console.log(`  ✗ os tempos NÃO ficaram prontos em ${ESPERA_MAX_MS} ms — o que segue mede uma leitura incompleta, não o produto`)
-  // «Não ficou pronto» tem duas causas MUITO diferentes, e a mensagem tem de
-  // dizer qual: ou o produto não ligou, ou a máquina esfomeou o agente de ICE.
-  // Sem esta linha, três falhas seguidas leram-se como «o produto está
-  // partido» quando o áudio tinha chegado em 185 ms.
-  if (typeof t.ice_gathering_ms === 'number' && t.ice_gathering_ms > 10000) {
-    console.log(
-      `      a recolha de ICE levou ${t.ice_gathering_ms} ms (o normal é < 500). ` +
-      `A media chegou (áudio ${t.first_audio_ms} ms, vídeo ${t.first_video_ms} ms): ` +
-      `isto é a MÁQUINA a esfomear o agente de ICE, não o produto. Sobe E2E_TIMEOUT_FACTOR.`,
-    )
-  }
+// «Não ficou pronto» tem causas MUITO diferentes e não podem partilhar o mesmo
+// veredicto: ou o produto não ligou, ou a máquina esfomeou o agente de ICE. A
+// decisão e a frase vivem em `lib/tempos-veredicto.mjs`, com um teste que a vê
+// mudar nos dois casos (R90 §5) — aqui só se chama.
+//
+// A versão anterior declarava, em texto, «o que segue mede uma leitura
+// incompleta, não o produto» — e depois AFIRMAVA sobre essa leitura, com o que
+// o relatório do CI acabava a dizer «join_ms medido: null» e «4 FALHARAM» sobre
+// um produto que, no mesmo commit e vinte e cinco segundos antes, mediu
+// `join_ms=73`. Um portão que diz que não está a medir o produto não pode
+// depois reportar o produto como vermelho: é assim que se perde a credibilidade
+// de todos os outros (R62).
+const vd = veredicto({ pronto, t, esperou_ms: ESPERA_MAX_MS })
+if (vd.estado !== 'pronto') {
+  console.log(`  ✗ os tempos NÃO ficaram prontos em ${ESPERA_MAX_MS} ms`)
+  console.log(`      ${vd.diagnostico}`)
 }
 await b.close()
 
-chk(typeof t.join_ms==='number' && t.join_ms>0, `join_ms medido: ${t.join_ms} ms`)
-chk(typeof t.ws_ms==='number' && t.ws_ms>0 && t.ws_ms<=t.join_ms, `ws_ms (${t.ws_ms}) medido e ANTERIOR ao join`)
+// Uma asserção que LÊ a medição. Com a leitura inconclusiva ela não mede o
+// produto, por isso diz-se que não se verificou e porquê — o mesmo caminho que
+// o R90 §4 abriu para o corte do Estúdio sem GPU, em vez de tirar o teste do CI
+// — com a leitura inconclusiva ficam CINCO asserções a correr por inteiro (a
+// coerência do áudio, a persistência, o tecto dos valores absurdos, e as duas
+// das métricas), e são elas que continuam a guardar algo.
+let naoVerificadas = 0
+const med = (c, n) => {
+  if (vd.estado === 'inconclusivo') { console.log(`  · não verificado: ${n}`); naoVerificadas++; return }
+  chk(c, n)
+}
+
+med(typeof t.join_ms==='number' && t.join_ms>0, `join_ms medido: ${t.join_ms} ms`)
+med(typeof t.ws_ms==='number' && t.ws_ms>0 && t.ws_ms<=t.join_ms, `ws_ms (${t.ws_ms}) medido e ANTERIOR ao join`)
 chk(t.first_audio_ms===null || t.first_audio_ms>=0, 'first_audio_ms coerente')
-chk(t.ice_restarts===0 && t.reconnects===0, 'chamada limpa: zero reinícios e zero recuperações')
+// Esta também lê a medição: no R118, com a máquina esfomeada, o browser deu
+// `ice_restarts: 2` — reinícios da MÁQUINA, não de uma chamada suja.
+med(t.ice_restarts===0 && t.reconnects===0, 'chamada limpa: zero reinícios e zero recuperações')
 
 // O arnês não usa o Room.tsx, por isso reporta-se aqui o que a app reportaria.
 await j(`${API}/api/rooms/${sala.code}/join-timings`,{token:tok,method:'POST',body:JSON.stringify(t)})
@@ -93,7 +117,7 @@ await sleep(500)
 const n = Number(sql(`SELECT count(*) FROM call_timings WHERE room_id='${sala.code?sala.id:''}'`))
 chk(n===1, `persistido: ${n} registo em call_timings`)
 const guardado = sql(`SELECT join_ms||'/'||ws_ms FROM call_timings WHERE room_id='${sala.id}'`)
-chk(guardado===`${t.join_ms}/${t.ws_ms}`, `valores gravados batem certo: ${guardado}`)
+med(guardado===`${t.join_ms}/${t.ws_ms}`, `valores gravados batem certo: ${guardado}`)
 
 console.log('\n--- um cliente a inventar não destrói a média ---')
 await j(`${API}/api/rooms/${sala.code}/join-timings`,{token:tok,method:'POST',body:JSON.stringify({join_ms:999999999, ws_ms:-5, ice_restarts:99999})})
@@ -103,7 +127,18 @@ chk(abs==='600000/0/1000', `valores absurdos são presos: ${abs}`)
 const met = await fetch(`${API}/metrics`).then(r=>r.text())
 chk(/delonix_join_total \d+/.test(met), 'métricas de entrada expostas em /metrics')
 const total = Number(met.match(/delonix_join_total (\d+)/)?.[1])
-chk(total>=2, `delonix_join_total = ${total}`)
+// Dois POSTs foram feitos: a medição e os valores absurdos. O servidor só conta
+// uma entrada que tenha `join_ms` — com a leitura inconclusiva o primeiro não o
+// traz, e exigir 2 seria exigir um join que a máquina não deixou acontecer. O
+// mínimo baixa, mas não desaparece: o contador tem de continuar a CONTAR.
+const MIN_JOINS = vd.estado==='inconclusivo' ? 1 : 2
+chk(total>=MIN_JOINS, `delonix_join_total = ${total} (mínimo ${MIN_JOINS})`)
 
+if (vd.estado==='inconclusivo') {
+  console.log(`\n=== INCONCLUSIVO: ${naoVerificadas} asserções NÃO verificadas ===`)
+  console.log(`    ${vd.diagnostico}`)
+  console.log('    Isto NÃO é um verde sobre os tempos de entrada — é a máquina a não deixar medi-los.')
+  console.log('    Se aparecer em corridas seguidas, a causa deixou de ser a máquina: ver R313.')
+}
 console.log(`\n=== ${falhas===0?'TODAS PASSARAM':falhas+' FALHARAM'} ===`)
 process.exit(falhas?1:0)

@@ -54,7 +54,11 @@ pub const RENEW_EVERY: Duration = Duration::from_secs(30);
 /// escrita, ou a uma que está a correr há quase o tecto inteiro do ffmpeg.
 /// Apagar cedo é perder uma gravação; apagar tarde é ocupar disco mais um dia.
 pub fn orphan_grace(ffmpeg_timeout_secs: u64) -> Duration {
-    Duration::from_secs(ffmpeg_timeout_secs.saturating_add(3600).clamp(3600, 24 * 3600))
+    Duration::from_secs(
+        ffmpeg_timeout_secs
+            .saturating_add(3600)
+            .clamp(3600, 24 * 3600),
+    )
 }
 
 /// Depois de uma falha: a gravação volta à fila da composição?
@@ -74,7 +78,11 @@ pub fn should_retry(retryable: bool, attempts_so_far: i32) -> bool {
 /// servidor, e «nada gravado» — repetir dava exactamente o mesmo resultado e
 /// gastava as tentativas que servem para o caso que importa.
 pub fn is_retryable(erro: &str) -> bool {
-    const ESTAVEIS: [&str; 3] = ["storage.quota_exceeded", "ffmpeg-ausente", "nothing recorded"];
+    const ESTAVEIS: [&str; 3] = [
+        "storage.quota_exceeded",
+        "ffmpeg-ausente",
+        "nothing recorded",
+    ];
     !ESTAVEIS.iter().any(|e| erro.contains(e))
 }
 
@@ -165,7 +173,10 @@ mod tests {
         // O defeito que isto guarda: uma reserva longa fazia o pod novo esperar
         // mais do que a gravação já tinha esperado. Tem de ser minutos, não
         // horas, e muito menor do que o tecto do ffmpeg.
-        assert!(LEASE <= Duration::from_secs(300), "a reserva voltou a ser longa");
+        assert!(
+            LEASE <= Duration::from_secs(300),
+            "a reserva voltou a ser longa"
+        );
         assert!(LEASE < Duration::from_secs(3600));
         // E a renovação tem de caber várias vezes dentro dela: uma só
         // oportunidade de renovar perdia a posse ao primeiro soluço.

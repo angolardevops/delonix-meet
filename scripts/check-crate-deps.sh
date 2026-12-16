@@ -31,8 +31,15 @@ IO = {'sqlx', 'axum', 'tonic', 'reqwest', 'redis', 'webrtc', 'tokio-tungstenite'
 REGRAS = {
     'delonix-meet-core':         (0, IO | {'tokio'}),
     'delonix-meet-protocol':     (1, IO - {'tonic'}),
+    # Camada `facade` do Seiva: o CONTRATO (trait `#[seiva::facade]` + DTOs de
+    # fio + esquema OpenAPI). Conhece o `seiva` e o `utoipa`; não conhece o
+    # domínio nem transporte nenhum.
+    'delonix-meet-facade':       (1, IO),
     'delonix-meet-domain':       (2, IO),
     'delonix-meet-store':        (3, IO - {'sqlx'}),
+    # Camada `application` do Seiva: os casos de uso sobre os portos. Mesma
+    # camada que o `store` e sem dependência dele — a inversão é o ponto.
+    'delonix-meet-application':  (3, IO),
     'delonix-meet-integrations': (3, IO - {'reqwest', 'openidconnect'}),
     'delonix-meet-media':        (3, {'sqlx', 'axum', 'reqwest', 'redis', 'tower-http'}),
     'delonix-meet-realtime':     (4, {'sqlx', 'axum', 'reqwest', 'tower-http'}),
