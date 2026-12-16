@@ -1,0 +1,26 @@
+[package]
+name = "delonix-meet-application"
+description = "Camada `application` do Seiva no Delonix Meet: os casos de uso de cada contexto, sobre os portos do domínio e do framework. Sem IO, sem transporte, sem SQL."
+version.workspace = true
+edition.workspace = true
+
+# Regra (ADR-0006 §1 + `docs/padrao-seiva-no-delonix-meet.md`): o caso de uso
+# orquestra o domínio por PORTOS. Não conhece axum, sqlx, redis nem reqwest —
+# e por isso testa-se sem servidor e sem base de dados.
+[dependencies]
+delonix-meet-core = { path = "../delonix-meet-core" }
+delonix-meet-domain = { path = "../delonix-meet-domain" }
+delonix-meet-facade = { path = "../delonix-meet-facade" }
+# Os portos transversais do framework: `AuditSink` (quem fez o quê) e
+# `IdGenerator` (ids injectados, para um teste os poder prever).
+seiva-ports = "=0.2.3"
+async-trait = "0.1"
+serde.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros"] }
+# Os duplos em memória dos portos do framework: um caso de uso testa-se sem
+# servidor, sem corretor e sem base de dados.
+seiva-testing = "=0.2.3"

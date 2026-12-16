@@ -820,7 +820,10 @@ mod tests {
         assert!(require_file(a_transcrever).is_ok());
 
         let e = require_file(facts("processing")).unwrap_err();
-        assert_eq!((e.kind, e.code), (ErrorKind::Conflict, "recording.processing"));
+        assert_eq!(
+            (e.kind, e.code),
+            (ErrorKind::Conflict, "recording.processing")
+        );
         assert_eq!(e.code, processing_conflict().code);
         assert!(!e.message.contains("falhou"), "a compor não é falha: {e}");
         // Falhada e um estado desconhecido falham fechado, com o mesmo código.

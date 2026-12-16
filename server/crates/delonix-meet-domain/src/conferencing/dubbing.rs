@@ -142,7 +142,11 @@ mod tests {
         // Com uma origem diferente, o tecto é que fala.
         let e = pode_acrescentar(&tres, "en-GB", "pt-PT").unwrap_err();
         assert_eq!(e.code, "dubbing.too_many_languages");
-        assert!(e.message.contains('3'), "o erro tem de dizer o tecto: {}", e.message);
+        assert!(
+            e.message.contains('3'),
+            "o erro tem de dizer o tecto: {}",
+            e.message
+        );
     }
 
     #[test]

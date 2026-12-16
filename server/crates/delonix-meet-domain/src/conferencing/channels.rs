@@ -425,7 +425,10 @@ impl DialOutStatus {
         matches!(
             (self, to),
             (Queued, Dialing | Sent | Failed | Cancelled)
-                | (Dialing, Ringing | InCall | Declined | NoAnswer | Failed | Cancelled)
+                | (
+                    Dialing,
+                    Ringing | InCall | Declined | NoAnswer | Failed | Cancelled
+                )
                 | (Ringing, InCall | Declined | NoAnswer | Failed | Cancelled)
                 | (InCall, Ended | Failed)
         )

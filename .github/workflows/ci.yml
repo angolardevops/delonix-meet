@@ -76,8 +76,19 @@ jobs:
         with:
           workspaces: server
 
+      # O `--all` não é decoração: sem ele, a forma com `--manifest-path` num
+      # cargo antigo cobre só o pacote da raiz e SALTA os membros do workspace
+      # em `server/crates/` — o portão verificava menos do que parecia e passava
+      # em silêncio sobre os crates. Medido no commit `7cf89460` com o cargo
+      # 1.96: um ficheiro malformado em `delonix-meet-domain` dá 0 localizações
+      # sem `--all` e 1 com ele. Hoje o `rust-toolchain.toml` pina o 1.100.1, que
+      # cobre tudo nas duas formas; o `--all` é para o portão deixar de depender
+      # dessa coincidência, e para quem corra este comando tal e qual numa
+      # máquina com um cargo mais velho não ver verde onde o CI vê vermelho.
+      # Âmbito: os membros DESTE workspace, não o repo todo (o `sms-gateway/` é
+      # outro crate e não entra aqui).
       - name: Formatação (cargo fmt --check)
-        run: cargo fmt --manifest-path server/Cargo.toml --check
+        run: cargo fmt --all --manifest-path server/Cargo.toml --check
 
       - name: Catraca do clippy (o número de avisos não sobe)
         run: bash scripts/check-clippy-ratchet.sh

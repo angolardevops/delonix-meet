@@ -135,7 +135,18 @@ if [ -f "$WF" ] && [ -d web/e2e ]; then
     cabecalho=$(head -20 "$f")
     grep -q "MÓDULO DE APOIO" <<<"$cabecalho" && continue
     grep -q "web/e2e/$n" "$WF" && continue
-    grep -qE "^$n . .+" "$EXC" 2>/dev/null && continue
+    # `awk` com comparação EXACTA do primeiro campo, e não `grep -qE "^$n . .+"`.
+    # Duas razões, ambas mordidas:
+    #   - o separador do ledger é `·` (U+00B7, dois bytes). Sob `LC_CTYPE=C` o `.`
+    #     casa UM byte, o segundo byte não é o espaço que o padrão pede, e o
+    #     portão acusava de «sem razão» 26 testes que têm a razão escrita. Dava
+    #     verde no runner Ubuntu e vermelho em quem mede no macOS (R312).
+    #   - `$n` ia para dentro de uma regex com os `.` do nome como curingas, e
+    #     `$1 == n` compara a cadeia de texto.
+    # `NF >= 3` mantém o que o portão existe para exigir: nome, separador E razão
+    # — uma linha com o nome e nada escrito continua a não valer como excepção.
+    [ -f "$EXC" ] && awk -v n="$n" '$1 == n && NF >= 3 { achou = 1 }
+                                    END { exit !achou }' "$EXC" && continue
     echo "✗ higiene: $n não corre no CI nem tem razão em $EXC"
     fail=1
   done
@@ -224,6 +235,46 @@ fi
 # apontar para fora da árvore. Um symlink relativo dentro do repositório é
 # legítimo; um absoluto, ou um que suba acima da raiz, é a máquina de alguém a
 # entrar no repositório.
+#
+# Normaliza um caminho relativo — resolve `.` e `..` por TEXTO, sem tocar no
+# disco (o alvo não tem de existir) e sem GNU coreutils.
+#
+# Substitui um `realpath -m --relative-to="$PWD"`: nenhuma das duas opções
+# existe no `realpath` do BSD, que é o do macOS. Lá a chamada falhava sempre, o
+# `|| echo ".."` dava-lhe o veredicto PIOR, e o portão acusava de «a sair da
+# árvore» as 13 ligações legítimas do chart Helm — as que o comentário três
+# linhas abaixo dá explicitamente por boas. Verde no runner Ubuntu, vermelho em
+# quem mede no macOS: a pior avaria possível num portão, porque ensina a não
+# acreditar nele. Medido a 2026-12-01; ver R312.
+#
+# Só expansão de parâmetros: nada de subprocesso por symlink, nada de
+# globbing sobre o caminho, e corre no bash 3.2 que o macOS traz.
+normaliza_caminho() {
+  local resto="$1" saida="" seg
+  while [ -n "$resto" ]; do
+    seg="${resto%%/*}"
+    if [ "$seg" = "$resto" ]; then resto=""; else resto="${resto#*/}"; fi
+    case "$seg" in
+      ''|.) continue ;;
+      ..)
+        # Sobe um nível. Se já não há de onde subir, o `..` acumula — e é
+        # isso que faz o veredicto de «saiu da árvore» abaixo.
+        if [ -z "$saida" ] || [ "${saida##*/}" = ".." ]; then
+          saida="${saida:+$saida/}.."
+        elif [ "${saida%/*}" = "$saida" ]; then
+          saida=""
+        else
+          saida="${saida%/*}"
+        fi
+        ;;
+      *) saida="${saida:+$saida/}$seg" ;;
+    esac
+  done
+  # Vazio = a própria raiz do repositório; o GNU dá `.` e os dois estão DENTRO
+  # da árvore (nenhum casa com o veredicto abaixo). `.` para não devolver uma
+  # cadeia vazia a quem leia isto a seguir.
+  printf '%s\n' "${saida:-.}"
+}
 while IFS= read -r caminho; do
   [ -z "$caminho" ] && continue
   # O alvo lê-se do ÍNDICE (`:caminho`) e não do `HEAD`: um symlink acabado de
@@ -243,8 +294,8 @@ while IFS= read -r caminho; do
       # Um `../` só é mau se o caminho, RESOLVIDO a partir da pasta do link,
       # sair da raiz. O padrão sozinho recusava também as ligações relativas
       # que ficam cá dentro (deploy/helm/delonix-meet/files/voice/* → voice/*),
-      # que o parágrafo acima dá por legítimas. `-m`: o alvo não tem de existir.
-      destino=$(realpath -m --relative-to="$PWD" "$(dirname "$caminho")/$alvo" 2>/dev/null || echo "..")
+      # que o parágrafo acima dá por legítimas.
+      destino=$(normaliza_caminho "$(dirname "$caminho")/$alvo")
       case "$destino" in
         ..|../*|/*)
           echo "✗ higiene: SYMLINK versionado a SAIR da árvore: $caminho -> $alvo"

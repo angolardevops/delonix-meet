@@ -188,7 +188,10 @@ mod tests {
     fn sem_inquilino_e_a_forma_simples_de_sempre() {
         let sql = select_sql(&SEM_INQUILINO, &Retry::ONCE);
         assert!(sql.contains("FOR UPDATE SKIP LOCKED"));
-        assert!(!sql.contains("row_number"), "pôs justiça onde não foi pedida");
+        assert!(
+            !sql.contains("row_number"),
+            "pôs justiça onde não foi pedida"
+        );
         // A condição é revalidada DEPOIS da escolha: é o que impede dois
         // workers que escolham as mesmas linhas de levarem as mesmas.
         assert_eq!(sql.matches("status = 'queued'").count(), 2, "{sql}");
@@ -205,7 +208,10 @@ mod tests {
         // assim que os webhooks o resolveram.
         let janela = sql.find("row_number").unwrap();
         let bloqueio = sql.find("FOR UPDATE").unwrap();
-        assert!(janela < bloqueio, "a janela caiu dentro do FOR UPDATE: {sql}");
+        assert!(
+            janela < bloqueio,
+            "a janela caiu dentro do FOR UPDATE: {sql}"
+        );
         assert!(sql.contains("ORDER BY rn, created_at"));
     }
 
