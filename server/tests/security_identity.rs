@@ -1292,3 +1292,213 @@ async fn o_dominio_que_muda_sem_prova_perde_a_prova(db: sqlx::PgPool) {
     .unwrap();
     assert!(provado(&app, admin.org().to_string()).await);
 }
+
+// ---------------------------------------------------------------------------
+//  Lacuna 7 (medida pelo Delonix 360, 2026-12-08): o SSO não guardava para
+//  onde voltar. Quem abria o link de uma sala sem sessão e entrava pelo IdP
+//  acabava no Início, sem a sala. O `next` vai no `authorize`, fica no
+//  servidor com o `state` do pedido, e volta no fim do fluxo.
+// ---------------------------------------------------------------------------
+
+fn enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// `authorize` com a query dada; devolve o `state` e o `nonce` do pedido.
+async fn sso_authorize(app: &TestApp, query: &str) -> (String, String) {
+    let r = app
+        .raw(
+            reqwest::Method::GET,
+            &format!("/api/auth/sso/authorize?{query}"),
+            &[],
+            None,
+        )
+        .await;
+    // Um `next` inválido nunca é um erro: o pedido segue para o IdP.
+    assert_eq!(r.status, 302, "sso/authorize?{query}: {}", r.text);
+    let location = url::Url::parse(&r.header("location").unwrap()).unwrap();
+    let q = |k: &str| {
+        location
+            .query_pairs()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.to_string())
+            .unwrap()
+    };
+    (q("state"), q("nonce"))
+}
+
+/// O callback do pedido `(state, nonce)`, com o IdP a afirmar `email` e
+/// `extra` acrescentado à query; devolve o `Location`.
+async fn sso_callback_location(
+    app: &TestApp,
+    idp: &FakeIdp,
+    (state, nonce): &(String, String),
+    email: &str,
+    extra: &str,
+) -> String {
+    {
+        let mut a = idp.answer.lock().unwrap();
+        a.email = email.to_string();
+        a.nonce = nonce.clone();
+    }
+    let r = app
+        .raw(
+            reqwest::Method::GET,
+            &format!("/api/auth/sso/callback?code=codigo-falso&state={state}{extra}"),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, 302, "callback: {}", r.text);
+    r.header("location").unwrap()
+}
+
+/// O `next` que o frontend recebe no fragmento (`#/sso-complete?next=…&…`).
+fn next_in_fragment(location: &str) -> Option<String> {
+    let fragment = location.split_once('#').map(|(_, f)| f).unwrap_or("");
+    let query = fragment.split_once('?').map(|(_, q)| q).unwrap_or("");
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == "next")
+        .map(|(_, v)| v.into_owned())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn sso_next_returns_to_the_room(db: sqlx::PgPool) {
+    let app = TestApp::spawn_with(db, &[("OUTBOUND_ALLOW_HOSTS", "127.0.0.1")]).await;
+    let admin = app.new_org("next-sala.test").await;
+    let idp = FakeIdp::start().await;
+    wire_sso(&app, &admin, &idp).await;
+
+    for sala in ["/#/r/abc-DEF_123", "/#/r/abc-DEF_123?voice"] {
+        let pedido =
+            sso_authorize(&app, &format!("domain=next-sala.test&next={}", enc(sala))).await;
+        let loc = sso_callback_location(&app, &idp, &pedido, &admin.email, "").await;
+        assert!(loc.contains("/#/sso-complete?next="), "{loc}");
+        assert_eq!(next_in_fragment(&loc).as_deref(), Some(sala), "{loc}");
+        // A sessão abre-se na mesma: o token continua no fragmento, e é desta pessoa.
+        let token = loc.split("token=").nth(1).expect("token no fragmento");
+        assert_eq!(jwt_claims(token)["sub"], admin.user_id);
+    }
+
+    // Controlo: sem `next`, o fim do fluxo é o de sempre (o Início).
+    let pedido = sso_authorize(&app, "domain=next-sala.test").await;
+    let loc = sso_callback_location(&app, &idp, &pedido, &admin.email, "").await;
+    assert!(loc.contains("/#/sso-complete?token="), "{loc}");
+    assert_eq!(next_in_fragment(&loc), None);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn sso_next_ignores_unsafe_destinations(db: sqlx::PgPool) {
+    let app = TestApp::spawn_with(db, &[("OUTBOUND_ALLOW_HOSTS", "127.0.0.1")]).await;
+    let admin = app.new_org("next-mau.test").await;
+    let idp = FakeIdp::start().await;
+    wire_sso(&app, &admin, &idp).await;
+
+    let enorme = format!("/#/r/{}", "a".repeat(5000));
+    for mau in [
+        "//evil.com",
+        "//evil.com/#/r/abc",
+        "https://evil.com/#/r/abc",
+        "/\\evil.com",
+        "javascript:alert(document.domain)",
+        "/#/r/abc\r\nLocation: https://evil.com",
+        "/#/sso-complete?token=roubado",
+        enorme.as_str(),
+    ] {
+        let pedido = sso_authorize(&app, &format!("domain=next-mau.test&next={}", enc(mau))).await;
+        // Nem chega à base: o que fica com o `state` é NULL.
+        let guardado: Option<String> =
+            sqlx::query_scalar("SELECT next FROM sso_pending_states WHERE state = $1")
+                .bind(&pedido.0)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(guardado, None, "{mau:?} ficou guardado");
+        let loc = sso_callback_location(&app, &idp, &pedido, &admin.email, "").await;
+        // A pessoa entra na mesma, e vai para o Início.
+        assert!(loc.contains("/#/sso-complete?token="), "{mau:?} → {loc}");
+        assert_eq!(next_in_fragment(&loc), None, "{mau:?} → {loc}");
+        assert!(!loc.contains("evil"), "{mau:?} → {loc}");
+    }
+}
+
+/// O `next` está preso ao `state` do SEU pedido: nem outro pedido o aproveita,
+/// nem um `next` posto no callback (que o browser controla) conta.
+#[sqlx::test(migrations = "./migrations")]
+async fn sso_next_of_another_request_is_not_reused(db: sqlx::PgPool) {
+    let app = TestApp::spawn_with(db, &[("OUTBOUND_ALLOW_HOSTS", "127.0.0.1")]).await;
+    let admin = app.new_org("next-outro.test").await;
+    let idp = FakeIdp::start().await;
+    wire_sso(&app, &admin, &idp).await;
+
+    let a = sso_authorize(
+        &app,
+        &format!("domain=next-outro.test&next={}", enc("/#/r/sala-a")),
+    )
+    .await;
+    let b = sso_authorize(&app, "domain=next-outro.test").await;
+    let c = sso_authorize(
+        &app,
+        &format!("domain=next-outro.test&next={}", enc("/#/r/sala-c")),
+    )
+    .await;
+
+    // B não pediu destino: nem o de A, nem o de C, nem o que vier no callback.
+    let extra = format!("&next={}", enc("/#/r/intruso"));
+    let loc = sso_callback_location(&app, &idp, &b, &admin.email, &extra).await;
+    assert_eq!(next_in_fragment(&loc), None, "{loc}");
+    assert!(!loc.contains("intruso") && !loc.contains("sala-"), "{loc}");
+
+    // Cada um volta ao SEU, e um `next` no callback não o troca.
+    let loc = sso_callback_location(&app, &idp, &c, &admin.email, &extra).await;
+    assert_eq!(
+        next_in_fragment(&loc).as_deref(),
+        Some("/#/r/sala-c"),
+        "{loc}"
+    );
+    let loc = sso_callback_location(&app, &idp, &a, &admin.email, "").await;
+    assert_eq!(
+        next_in_fragment(&loc).as_deref(),
+        Some("/#/r/sala-a"),
+        "{loc}"
+    );
+
+    // E o `state` de A, gasto, não devolve o destino a mais ninguém.
+    let r = app
+        .raw(
+            reqwest::Method::GET,
+            &format!("/api/auth/sso/callback?code=codigo-falso&state={}", a.0),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, 401, "state reutilizado: {}", r.text);
+}
+
+/// Com um segundo factor local, o destino segue com o desafio (`#/sso-mfa`).
+#[sqlx::test(migrations = "./migrations")]
+async fn sso_next_survives_the_local_mfa_challenge(db: sqlx::PgPool) {
+    let app = TestApp::spawn_with(db, &[("OUTBOUND_ALLOW_HOSTS", "127.0.0.1")]).await;
+    let admin = app.new_org("next-mfa.test").await;
+    enable_mfa(&app, &admin.token).await;
+    let idp = FakeIdp::start().await;
+    wire_sso(&app, &admin, &idp).await;
+
+    let pedido = sso_authorize(
+        &app,
+        &format!("domain=next-mfa.test&next={}", enc("/#/r/sala-mfa")),
+    )
+    .await;
+    let loc = sso_callback_location(&app, &idp, &pedido, &admin.email, "").await;
+    assert!(loc.contains("/#/sso-mfa?next="), "{loc}");
+    assert!(loc.contains("&mfa_token="), "{loc}");
+    assert!(
+        !loc.contains("token=ey") || loc.contains("mfa_token=ey"),
+        "{loc}"
+    );
+    assert_eq!(
+        next_in_fragment(&loc).as_deref(),
+        Some("/#/r/sala-mfa"),
+        "{loc}"
+    );
+}

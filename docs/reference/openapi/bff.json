@@ -14959,6 +14959,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Para onde voltar depois do SSO: só um caminho relativo desta aplicação (ex.: `/#/r/<código>`), até 256 caracteres, começado por `/` e só com `A-Za-z0-9-_.~/#?=&`. Fica guardado no servidor com o `state` do pedido e volta no fim como `next` de `#/sso-complete` (ou de `#/sso-mfa`). Um `next` inválido ignora-se, sem erro.",
+            "in": "query",
+            "name": "next",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
