@@ -1,3 +1,5 @@
+import { destinoDoSso, nextDoEndereco } from './ssoDestino'
+
 export interface User {
   id: string
   email: string
@@ -245,9 +247,14 @@ export async function ssoCheck(domain: string): Promise<SsoCheckResult> {
   return res.json()
 }
 
-/** Redireciona o browser para o IdP OIDC da organização. */
-export function ssoRedirect(domain: string) {
-  window.location.href = `/api/auth/sso/authorize?domain=${encodeURIComponent(domain)}`
+/**
+ * Redireciona o browser para o IdP OIDC da organização. Com `next` (um link de
+ * sala, `/#/r/<código>`), o servidor guarda-o com o pedido e devolve-o no fim
+ * do fluxo — ver `ssoDestino.ts`.
+ */
+export function ssoRedirect(domain: string, next?: string | null) {
+  const destino = next ? `&next=${encodeURIComponent(next)}` : ''
+  window.location.href = `/api/auth/sso/authorize?domain=${encodeURIComponent(domain)}${destino}`
 }
 
 /**
@@ -257,7 +264,9 @@ export function ssoRedirect(domain: string) {
  */
 export async function completeSsoLogin(): Promise<User | null> {
   const hash = window.location.hash
-  const match = hash.match(/token=([^&]+)/)
+  // O destino guardado pelo servidor com o pedido (lacuna 7); sem ele, o Início.
+  const destino = destinoDoSso(nextDoEndereco(hash)) ?? '/'
+  const match = hash.match(/(?:^|[?&])token=([^&]+)/)
   if (!match) return null
   const token = match[1]
   accessToken = token
@@ -266,8 +275,8 @@ export async function completeSsoLogin(): Promise<User | null> {
   try {
     const user = await request<User>('/api/users/me')
     localStorage.setItem('dx_user', JSON.stringify(user))
-    // Limpar o hash para não expor o token na URL.
-    window.location.hash = '#/'
+    // Limpar o hash para não expor o token na URL — e ir para onde a pessoa ia.
+    window.location.hash = `#${destino}`
     return user
   } catch {
     return null
