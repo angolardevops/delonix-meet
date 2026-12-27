@@ -2313,6 +2313,51 @@ export async function deleteStreamDestination(orgId: string, id: string): Promis
   }
 }
 
+// ---------- Páginas de emissão: o link próprio de um directo ----------
+
+export type LivePageVisibility = 'link' | 'organization'
+export type LivePageState = 'waiting' | 'live' | 'ended'
+
+export interface LivePage {
+  id: string
+  org_id: string
+  slug: string
+  title: string
+  visibility: LivePageVisibility
+  state: LivePageState
+  created_by: string
+  created_at: string
+  started_at?: string | null
+  ended_at?: string | null
+}
+
+/** O que um espectador recebe — sem dizer quem criou nem de que organização. */
+export interface WatchLivePage {
+  title: string
+  state: LivePageState
+  started_at?: string
+  /** A playlist HLS, só com a emissão no ar. Muda a cada emissão. */
+  playlist_url?: string
+}
+
+/** As páginas de quem pede. `403` = sem a capacidade de emitir. */
+export const listMyLivePages = (orgId: string, signal?: AbortSignal) =>
+  request<{ items: LivePage[]; next_page_token?: string }>(`/api/orgs/${orgId}/live-pages?mine=true`, { signal })
+
+export const createLivePage = (orgId: string, title: string) =>
+  request<LivePage>(`/api/orgs/${orgId}/live-pages`, { method: 'POST', body: JSON.stringify({ title }) })
+
+export const updateLivePage = (orgId: string, id: string, patch: Partial<Pick<LivePage, 'title' | 'visibility'>>) =>
+  request<LivePage>(`/api/orgs/${orgId}/live-pages/${id}`, { method: 'PATCH', body: JSON.stringify(patch) })
+
+/** `409 live.page.on_air` com a emissão a decorrer. */
+export const deleteLivePage = (orgId: string, id: string) =>
+  requestEmpty(`/api/orgs/${orgId}/live-pages/${id}`, { method: 'DELETE' })
+
+/** Pública. `401` numa página só para membros; `404` se não existe para quem pede. */
+export const watchLivePage = (slug: string, signal?: AbortSignal) =>
+  request<WatchLivePage>(`/api/live/${encodeURIComponent(slug)}`, { signal })
+
 // ---------- frontend/l1-consola ----------
 
 /** `GET /api/status` — público, sem sessão (`server/src/main.rs` `status`). */

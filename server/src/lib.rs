@@ -30,6 +30,7 @@ mod extension_provisioning;
 mod fair_slots;
 pub mod grpc;
 mod guests;
+mod live_pages;
 mod mail;
 mod mcp;
 mod media_probe;
@@ -77,6 +78,7 @@ mod rooms;
 mod scim;
 mod search;
 pub mod secrets_at_rest;
+mod seiva_ports;
 mod sessions;
 mod sfu;
 #[cfg(test)]
@@ -120,6 +122,11 @@ pub use ai::{mom_summary_due, MOM_STALE_AFTER_SECS};
 /// integração sem abrir o módulo — pelo mesmo motivo do `webhook_retry_due`.
 pub use data_exports::run_queue as data_export_run_queue;
 pub use dial_outs::caller_of_call as dial_outs_caller_of_call;
+/// A varredura de lugares expirados (R91) e o aviso de sala vazia que ela
+/// dispara — exposta pelo mesmo motivo: `TestApp` não arranca o cron de
+/// `run()`, e esperar por um temporizador real tornaria os testes lentos e
+/// pouco deterministas.
+pub use live_pages::sweep_orphans as live_pages_sweep_orphans;
 /// A espinha do correio, exposta aos testes de integração (D7, ADR-0025): a
 /// caixa de saída e as duas filas provam-se contra Postgres real, com um relay
 /// que não existe de propósito — o comportamento da fila não depende de haver
@@ -128,10 +135,6 @@ pub use mail::{
     enabled as mail_enabled, enqueue as mail_enqueue, send_due as mail_send_due,
     sweep as mail_sweep, Outgoing as MailOutgoing, Purpose as MailPurpose,
 };
-/// A varredura de lugares expirados (R91) e o aviso de sala vazia que ela
-/// dispara — exposta pelo mesmo motivo: `TestApp` não arranca o cron de
-/// `run()`, e esperar por um temporizador real tornaria os testes lentos e
-/// pouco deterministas.
 pub use meetings::sweep_expired_seats;
 /// A varredura da quarentena, exposta aos testes de integração sem abrir o
 /// módulo inteiro (os handlers já não a chamam — ver `meetings::quarantine_sweep`).
@@ -252,6 +255,8 @@ pub struct AppState {
     pub dub: Arc<dubbing::Registo>,
     /// Emissões em directo a decorrer neste pod (ADR-0003).
     pub directos: Arc<broadcast::Registo>,
+    /// Páginas de emissão lidas há pouco, para servir segmentos sem ir à base.
+    pub live_pages: live_pages::PageCache,
     /// Estúdio de TV: fontes, tally e comandos das salas deste pod (ADR-0014).
     pub studio: studio_realtime::StudioHub,
     /// Resgate de códigos de emparelhamento por IP (rota pública, ADR-0014 §2.1).
@@ -1610,6 +1615,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // servidor remultiplexa para RTMP (ADR-0003). Autenticada pelo token de
         // sala na query, como o /ws — um WebSocket não leva cabeçalhos nossos.
         .route("/api/rooms/{room_code}/live", get(broadcast::ws_directo))
+        // ---- Páginas de emissão: o link próprio de um directo ----
+        .route(
+            "/api/orgs/{org_id}/live-pages",
+            get(live_pages::list).post(live_pages::create),
+        )
+        .route(
+            "/api/orgs/{org_id}/live-pages/{page_id}",
+            axum::routing::patch(live_pages::update).delete(live_pages::delete),
+        )
+        .route("/api/live/{slug}", get(live_pages::watch))
+        .route(
+            "/api/live/{slug}/hls/{access}/{run_id}/{file}",
+            get(live_pages::media),
+        )
         // ---- Estúdio de TV (ADR-0014) ----
         .route(
             "/api/orgs/{org_id}/studios",
@@ -1860,6 +1879,7 @@ pub async fn build_state(config: Config, db: sqlx::PgPool) -> Arc<AppState> {
         hub,
         breakouts: dashmap::DashMap::new(),
         directos: Arc::new(broadcast::Registo::default()),
+        live_pages: live_pages::PageCache::default(),
         studio: studio_realtime::StudioHub::default(),
         studio_pairing_limiter: RateLimiter::new(30, Duration::from_secs(60)),
         dub: Arc::new(dubbing::Registo::default()),
@@ -2283,6 +2303,11 @@ pub async fn run() {
                 // antes de apagar a linha, e isto apanha o que ninguém mandou
                 // apagar. Não olha para o disco: a lista sai da tabela.
                 recording_artifacts::sweep_orphans(&state).await;
+                // As pastas de emissões que um pod morto a meio deixou.
+                match live_pages::sweep_orphans(&state).await {
+                    0 => {}
+                    n => tracing::info!(apagadas = n, "pastas de emissão órfãs apagadas"),
+                }
             }
         });
     }

@@ -43,6 +43,8 @@ export type Route =
    * do endereço e o servidor é que decide.
    */
   | { kind: 'oauth-consent' }
+  /** Ver uma emissão ao vivo pelo link próprio (`#/live/<slug>`). */
+  | { kind: 'live'; slug: string }
   | { kind: 'diagram'; id: string | null }
   | { kind: 'player'; id: string }
   /** O endereço não é nenhuma rota. Mostra-se e diz-se — não se finge o Início. */
@@ -98,6 +100,8 @@ export function parseHash(hash: string = location.hash): Route {
   if (emparelhar) return { kind: 'emparelhar', code: emparelhar[1] }
   const share = h.match(/^#\/share\/([a-f0-9]+)(?:\?.*)?$/)
   if (share) return { kind: 'share', token: share[1] }
+  const live = h.match(/^#\/live\/([a-f0-9]+)(?:\?.*)?$/)
+  if (live) return { kind: 'live', slug: live[1] }
   if (/^#\/login(?:\?.*)?$/.test(h)) return { kind: 'login' }
   const invite = h.match(/^#\/invite\/([A-Za-z0-9_-]+)(?:\?.*)?$/)
   if (invite) return { kind: 'invite', token: invite[1] }
@@ -163,6 +167,7 @@ export function destinoNoRail(r: Route): NavKey | null {
     case 'telemovel':
     case 'emparelhar':
     case 'share':
+    case 'live':
     case 'invite':
     case 'login':
     case 'verificar-email':
@@ -191,6 +196,7 @@ export function trilhoDe(r: Route): Degrau[] {
     case 'telemovel':
     case 'emparelhar':
     case 'share':
+    case 'live':
     case 'invite':
     case 'login':
     case 'verificar-email':

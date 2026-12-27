@@ -46,6 +46,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -70,8 +71,19 @@ pub struct Destino {
     pub rotulo: String,
     /// Destino guardado da organização de onde este veio (se veio de um).
     pub id: Option<Uuid>,
-    /// `youtube | facebook | linkedin | twitch | rtmp` — só informativo.
+    /// `youtube | facebook | linkedin | twitch | rtmp | page` — só informativo.
     pub platform: String,
+    /// Página própria: escreve HLS numa pasta nossa em vez de ligar a um
+    /// servidor de fora. Com isto, `url` e `chave` ficam vazios.
+    pub page: Option<PageTarget>,
+}
+
+/// O destino «link próprio». Já autorizado; a pasta só existe depois de a
+/// emissão reservar a página (`live_pages::begin`).
+pub struct PageTarget {
+    pub who: delonix_meet_facade::Caller,
+    pub page_id: Uuid,
+    pub dir: PathBuf,
 }
 
 /// O `Debug` derivado imprimiria a `url`, que é inofensiva, mas o hábito de
@@ -230,11 +242,16 @@ pub fn pode_emitir(
             encontrado: mime_video.to_string(),
         });
     }
-    if destinos.is_empty() || destinos.iter().any(|d| d.chave.expose().trim().is_empty()) {
+    if destinos.is_empty()
+        || destinos
+            .iter()
+            .any(|d| d.page.is_none() && d.chave.expose().trim().is_empty())
+    {
         return Err(Recusa::SemDestino);
     }
     if let Some(d) = destinos
         .iter()
+        .filter(|d| d.page.is_none())
         .find(|d| !rtmp_url_is_valid(&d.url) || !stream_key_is_valid(d.chave.expose()))
     {
         return Err(Recusa::DestinoInvalido {
@@ -269,7 +286,7 @@ fn alvo(destino: &Destino) -> String {
 /// o que permite verificar que o vídeo é COPIADO (a decisão inteira do ADR
 /// assenta nisso) sem precisar de media.
 pub fn montar_argumentos(destino: &Destino, threads: u32) -> Vec<String> {
-    vec![
+    let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
         "error".into(),
@@ -310,6 +327,49 @@ pub fn montar_argumentos(destino: &Destino, threads: u32) -> Vec<String> {
         "128k".into(),
         "-ar".into(),
         "44100".into(),
+    ];
+    match &destino.page {
+        Some(page) => args.extend(hls_output(&page.dir)),
+        None => args.extend(rtmp_output(destino)),
+    }
+    args
+}
+
+/// Segundos por segmento. O browser manda um frame-chave a cada 2 s, e com o
+/// vídeo copiado só se corta num frame-chave.
+const HLS_SEGMENT_SECS: u32 = 2;
+
+/// A saída da página própria: uma janela deslizante de 16 s, em MPEG-TS.
+///
+/// - TS e não fMP4: cada segmento lê-se sozinho. Um processo reiniciado a meio
+///   não deixa um `init.mp4` novo por baixo de segmentos antigos.
+/// - `append_list`: esse processo continua a playlist e a numeração, com uma
+///   descontinuidade, em vez de recomeçar do zero para quem está a ver.
+/// - `temp_file`: nunca se serve um segmento a meio de ser escrito.
+/// - Com o stdin fechado em condições o ffmpeg escreve o `EXT-X-ENDLIST`, e o
+///   leitor sabe que acabou.
+fn hls_output(dir: &std::path::Path) -> Vec<String> {
+    vec![
+        "-f".into(),
+        "hls".into(),
+        "-hls_time".into(),
+        HLS_SEGMENT_SECS.to_string(),
+        "-hls_list_size".into(),
+        "8".into(),
+        "-hls_delete_threshold".into(),
+        "6".into(),
+        "-hls_flags".into(),
+        "delete_segments+append_list+independent_segments+temp_file".into(),
+        "-hls_segment_filename".into(),
+        dir.join("seg_%d.ts").to_string_lossy().into_owned(),
+        dir.join(delonix_meet_domain::content::live_page::PLAYLIST)
+            .to_string_lossy()
+            .into_owned(),
+    ]
+}
+
+fn rtmp_output(destino: &Destino) -> Vec<String> {
+    vec![
         // Uma ligação RTMP que deixa de andar (rede parada, servidor que não
         // responde) sem isto pendura o ffmpeg para sempre, e o destino ficava
         // «a ligar» eternamente. Em microssegundos.
@@ -513,6 +573,8 @@ struct Output {
     /// reinício.
     url: String,
     guard: Option<StreamUrlGuard>,
+    /// Página própria: a playlist que diz se já há imagem para ver.
+    playlist: Option<PathBuf>,
     args: Vec<String>,
     feed: StdMutex<Feed>,
     received: AtomicU64,
@@ -530,6 +592,9 @@ impl Output {
     /// `true` se não há guarda (testes) ou se o URL continua a resolver para
     /// um endereço público.
     async fn still_public(&self) -> bool {
+        if self.playlist.is_some() {
+            return true; // escreve em disco: não há endereço a revalidar
+        }
         match &self.guard {
             Some(guard) => guard(self.url.clone()).await,
             None => true,
@@ -728,11 +793,28 @@ async fn read_progress(stdout: ChildStdout, output: Arc<Output>, changes: watch:
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
+        // Em HLS não há UM ficheiro de saída, e o ffmpeg responde
+        // `total_size=N/A` para sempre: sem este desvio, o destino nunca
+        // passava a «no ar» e o vigia matava-o aos 30 s. Conta-se o que lhe foi
+        // entregue (o vídeo é copiado), e «no ar» é haver playlist.
+        let total_size = match (&output.playlist, k.trim()) {
+            (Some(playlist), "progress") => match tokio::fs::try_exists(playlist).await {
+                Ok(true) => Some(
+                    (output.received.load(Ordering::Relaxed)
+                        - output.dropped.load(Ordering::Relaxed))
+                    .saturating_sub(lock(&output.status).bytes_before),
+                ),
+                _ => continue,
+            },
+            (None, "total_size") => match v.trim().parse::<u64>() {
+                Ok(total) => Some(total),
+                Err(_) => continue,
+            },
+            _ => None,
+        };
         match k.trim() {
-            "total_size" => {
-                let Ok(total) = v.trim().parse::<u64>() else {
-                    continue;
-                };
+            _ if total_size.is_some() => {
+                let total = total_size.unwrap_or_default();
                 let now = Instant::now();
                 let kbps = match last {
                     Some((prev, t)) if total >= prev => {
@@ -1171,6 +1253,10 @@ impl Emissao {
                 key: Secret::new(d.chave.expose().to_string()),
                 url: d.url.clone(),
                 guard: guard.clone(),
+                playlist: d.page.as_ref().map(|p| {
+                    p.dir
+                        .join(delonix_meet_domain::content::live_page::PLAYLIST)
+                }),
                 args,
                 feed: StdMutex::new(Feed {
                     tx: None,
@@ -1481,6 +1567,9 @@ struct DestinoBruto {
     /// chave nunca mais voltar ao browser depois de guardada.
     #[serde(default)]
     id: Option<Uuid>,
+    /// Página própria (`live_pages`): emite para o nosso link.
+    #[serde(default)]
+    page_id: Option<Uuid>,
 }
 
 /// `GET /api/rooms/{code}/broadcast` (upgrade para WebSocket).
@@ -1624,7 +1713,9 @@ async fn preparar_destinos(
     };
     // No URL só cabe o que não é segredo. Um destino ad hoc traz a chave de
     // emissão, e um URL fica escrito em todos os logs de acesso pelo caminho.
-    if origem == OrigemDosDestinos::Url && brutos.iter().any(|b| b.id.is_none()) {
+    if origem == OrigemDosDestinos::Url
+        && brutos.iter().any(|b| b.id.is_none() && b.page_id.is_none())
+    {
         return Err(CHAVE_NO_URL.into());
     }
     // O tecto conta ANTES de ir à base: mil ids não podem ser mil consultas.
@@ -1698,6 +1789,31 @@ async fn preparar_destinos(
     }
     let mut destinos = Vec::with_capacity(brutos.len());
     for b in brutos {
+        if let Some(page_id) = b.page_id {
+            let (who, title) = match crate::live_pages::authorize(state, user_id, page_id).await {
+                Ok(ok) => ok,
+                Err(ApiError::Domain(e)) if e.code == "authz.approval_required" => {
+                    return Err(e.message)
+                }
+                Err(ApiError::NotFound) => {
+                    return Err("a página de emissão não existe — crie outra".into())
+                }
+                Err(_) => return Err("sem a capacidade broadcast.go_live nesta organização".into()),
+            };
+            destinos.push(Destino {
+                platform: "page".into(),
+                url: String::new(),
+                chave: Secret::new(String::new()),
+                rotulo: title,
+                id: None,
+                page: Some(PageTarget {
+                    who,
+                    page_id,
+                    dir: PathBuf::new(),
+                }),
+            });
+            continue;
+        }
         match b.id {
             Some(id) => {
                 let Some((url, chave, label, kind)) = resolvidos.remove(&id) else {
@@ -1710,6 +1826,7 @@ async fn preparar_destinos(
                     chave: Secret::new(chave),
                     rotulo,
                     id: Some(id),
+                    page: None,
                 });
             }
             None => {
@@ -1720,6 +1837,7 @@ async fn preparar_destinos(
                     chave: Secret::new(b.chave.unwrap_or_default()),
                     rotulo: b.rotulo.unwrap_or_else(|| "directo".into()),
                     id: None,
+                    page: None,
                 });
             }
         }
@@ -1727,7 +1845,7 @@ async fn preparar_destinos(
 
     // Os destinos ad hoc e os guardados (um guardado pode ter sido gravado antes
     // desta guarda existir) são URLs de cliente: só se liga a endereços públicos.
-    for d in &destinos {
+    for d in destinos.iter().filter(|d| d.page.is_none()) {
         if state
             .outbound
             .check_tenant_stream_url(&d.url)
@@ -1791,8 +1909,30 @@ async fn emitir(
     sala: Uuid,
     codigo: String,
     user_id: Uuid,
-    destinos: Vec<Destino>,
+    mut destinos: Vec<Destino>,
 ) {
+    // As páginas próprias reservam-se aqui, já com o socket na mão: uma
+    // reserva feita antes do upgrade ficava presa se o cliente desistisse.
+    let mut pages: Vec<(usize, crate::live_pages::ActiveRun)> = Vec::new();
+    for (i, d) in destinos.iter_mut().enumerate() {
+        let Some(page) = d.page.as_mut() else {
+            continue;
+        };
+        match crate::live_pages::begin(&state, &page.who, page.page_id).await {
+            Ok(run) => {
+                page.dir = run.dir.clone();
+                pages.push((i, run));
+            }
+            Err(e) => {
+                end_pages(&state, pages).await;
+                let motivo = match e {
+                    ApiError::Domain(e) => format!("«{}»: {}", d.rotulo, e.message),
+                    _ => format!("não foi possível abrir a página «{}»", d.rotulo),
+                };
+                return recusar(socket, motivo).await;
+            }
+        }
+    }
     // A guarda que o supervisor consulta antes de cada reinício: a mesma regra
     // que validou os destinos à entrada, feita outra vez com o DNS de agora.
     let outbound = state.outbound.clone();
@@ -1814,10 +1954,12 @@ async fn emitir(
             // Um ffmpeg em falta é CONFIGURAÇÃO, não avaria: merece a mesma
             // mensagem nomeada que o recorder dá, em vez de um erro opaco que
             // manda quem recebe a queixa investigar do zero.
+            end_pages(&state, pages).await;
             tracing::error!(sala = %codigo, binario = %state.config.ffmpeg_bin, "ffmpeg-ausente");
             return recusar(socket, Recusa::SemFfmpeg.to_string()).await;
         }
         Err(e) => {
+            end_pages(&state, pages).await;
             tracing::error!(sala = %codigo, erro = %e, "a emissão não arrancou");
             return recusar(socket, format!("não foi possível arrancar a emissão: {e}")).await;
         }
@@ -1828,12 +1970,52 @@ async fn emitir(
             .inserir_com_tecto(sala, emissao.clone(), state.config.max_directos)
     {
         emissao.parar().await;
+        end_pages(&state, pages).await;
         return recusar(socket, m).await;
     }
     tracing::info!(sala = %codigo, destinos = ?destinos, "directo a começar");
     let platforms: Vec<String> = destinos.iter().map(|d| d.platform.clone()).collect();
     drop(destinos); // as chaves não ficam vivas mais do que o necessário
-    bombear(socket, state, sala, codigo, user_id, emissao, platforms).await
+                    // As páginas dizem que estão vivas enquanto o SEU destino estiver: uma que
+                    // desistiu não pode ficar «ao vivo» só porque o YouTube continua.
+    let pages = Arc::new(pages);
+    let alive = {
+        let (state, emissao, pages) = (state.clone(), emissao.clone(), pages.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(
+                delonix_meet_domain::content::live_page::HEARTBEAT_SECS,
+            ));
+            loop {
+                tick.tick().await;
+                let reports = emissao.report();
+                for (i, run) in pages.iter() {
+                    if reports[*i].estado != DestinationState::Stopped {
+                        crate::live_pages::heartbeat(&state, run).await;
+                    }
+                }
+            }
+        })
+    };
+    bombear(
+        socket,
+        state.clone(),
+        sala,
+        codigo,
+        user_id,
+        emissao,
+        platforms,
+    )
+    .await;
+    alive.abort();
+    for (_, run) in pages.iter() {
+        crate::live_pages::end(&state, run).await;
+    }
+}
+
+async fn end_pages(state: &Arc<AppState>, pages: Vec<(usize, crate::live_pages::ActiveRun)>) {
+    for (_, run) in &pages {
+        crate::live_pages::end(state, run).await;
+    }
 }
 
 /// Empurra o que chega do browser para os destinos, e o estado deles para o
@@ -2242,6 +2424,7 @@ esac
             chave: Secret::new(chave.to_string()),
             rotulo: rotulo.into(),
             id: None,
+            page: None,
             platform: "youtube".into(),
         }
     }
@@ -2753,6 +2936,27 @@ esac
             .unwrap()
             .len();
         assert_eq!(n, 8 * 256 * 1024);
+    }
+
+    /// A página própria copia o vídeo como o RTMP, e só muda a saída.
+    #[test]
+    fn a_pagina_propria_copia_o_video_e_escreve_hls() {
+        let mut d = destino("Aula", "");
+        d.page = Some(PageTarget {
+            who: delonix_meet_facade::Caller::verified(Uuid::nil(), Uuid::nil()),
+            page_id: Uuid::nil(),
+            dir: "/gravacoes/live/x".into(),
+        });
+        let args = montar_argumentos(&d, 1);
+        assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert_eq!(args.last().unwrap(), "/gravacoes/live/x/index.m3u8");
+        assert!(!args.iter().any(|a| a.contains("rtmp") || a == "flv"));
+        // Sem chave nem URL, e é um destino válido — para a página, não para RTMP.
+        assert_eq!(pode_emitir(false, "video/h264", &[d], 0, 2, 4), Ok(()));
+        assert_eq!(
+            pode_emitir(false, "video/h264", &[destino("x", "")], 0, 2, 4),
+            Err(Recusa::SemDestino)
+        );
     }
 
     /// PROBLEMA 2: um destino mau não pára os outros, reinicia com backoff
