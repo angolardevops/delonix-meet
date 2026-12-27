@@ -34,6 +34,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use delonix_meet_facade::session::{CurrentSession, SessionInfo};
+
 use crate::{auth::AuthUser, error::ApiError, AppState};
 
 // ---------------------------------------------------------------------------
@@ -1166,18 +1168,6 @@ pub async fn restart_tour(
 //  Sessões activas e exportação síncrona (já existiam no develop)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct SessionInfo {
-    pub session_id: Uuid,
-    pub user_agent: Option<String>,
-    pub ip_address: Option<String>,
-    pub started_at: DateTime<Utc>,
-    pub last_used_at: DateTime<Utc>,
-    /// A sessão do pedido que fez este pedido — a UI não deixa revogar sem
-    /// aviso o dispositivo que está a olhar para o ecrã.
-    pub current: bool,
-}
-
 fn current_session_hash(headers: &HeaderMap) -> Option<String> {
     let raw = headers.get(header::COOKIE)?.to_str().ok()?;
     let token = raw.split(';').find_map(|p| {
@@ -1186,19 +1176,6 @@ fn current_session_hash(headers: &HeaderMap) -> Option<String> {
             .filter(|v| !v.is_empty())
     })?;
     Some(crate::auth::hash_refresh_token(token))
-}
-
-#[derive(sqlx::FromRow)]
-struct SessionRow {
-    session_id: Uuid,
-    user_agent: Option<String>,
-    ip_address: Option<String>,
-    session_started_at: DateTime<Utc>,
-    created_at: DateTime<Utc>,
-    /// O hash do refresh token VIVO desta sessão, quando é um refresh de
-    /// browser. `None` numa sessão de agente (o refresh dela vive noutra
-    /// tabela, e nunca viaja num cookie): aí o «sou eu» decide-se pelo `sid`.
-    token_hash: Option<String>,
 }
 
 /// Lista as sessões activas — uma linha por sessão viva, seja de um browser ou
@@ -1228,45 +1205,12 @@ pub async fn list_sessions(
     auth: AuthUser,
     headers: HeaderMap,
 ) -> Result<Json<Vec<SessionInfo>>, ApiError> {
-    let current_hash = current_session_hash(&headers);
-    let rows: Vec<SessionRow> = sqlx::query_as(
-        "SELECT s.id AS session_id,
-                NULLIF(s.user_agent, '') AS user_agent,
-                NULLIF(s.ip, '')         AS ip_address,
-                s.created_at             AS session_started_at,
-                s.last_seen_at           AS created_at,
-                (SELECT r.token_hash FROM refresh_tokens r
-                   WHERE r.session_id = s.id AND r.user_id = s.user_id
-                     AND NOT r.revoked AND r.expires_at > now()
-                   ORDER BY r.created_at DESC LIMIT 1) AS token_hash
-           FROM user_sessions s
-          WHERE s.user_id = $1 AND s.revoked_at IS NULL
-            AND (EXISTS (SELECT 1 FROM refresh_tokens r
-                          WHERE r.session_id = s.id AND r.user_id = s.user_id
-                            AND NOT r.revoked AND r.expires_at > now())
-                 OR EXISTS (SELECT 1 FROM oauth_refresh_tokens o
-                             WHERE o.session_id = s.id AND o.user_id = s.user_id
-                               AND o.revoked_at IS NULL AND o.expires_at > now()))
-          ORDER BY s.last_seen_at DESC",
-    )
-    .bind(auth.user_id)
-    .fetch_all(&state.db)
-    .await?;
-
+    let current = CurrentSession {
+        session_id: auth.session_id,
+        token_hash: current_session_hash(&headers),
+    };
     Ok(Json(
-        rows.into_iter()
-            .map(|r| SessionInfo {
-                session_id: r.session_id,
-                user_agent: r.user_agent,
-                ip_address: r.ip_address,
-                started_at: r.session_started_at,
-                last_used_at: r.created_at,
-                // O cookie de refresh só viaja para `/api/auth`; o `sid` do
-                // access token diz qual é a sessão deste pedido.
-                current: (current_hash.is_some() && current_hash == r.token_hash)
-                    || auth.session_id == Some(r.session_id),
-            })
-            .collect(),
+        crate::sessions::list(&state, auth.user_id, current).await?,
     ))
 }
 
@@ -1289,20 +1233,7 @@ pub async fn revoke_session(
     auth: AuthUser,
     Path(session_id): Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    // Uma regra só (`sessions::revoke`): revoga os refresh tokens, marca a
-    // sessão como terminada (o access token deixa de abrir a API já) e fecha
-    // os WebSockets dela.
-    if !crate::sessions::revoke(&state, auth.user_id, session_id, "user_revoked").await? {
-        return Err(ApiError::NotFound);
-    }
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "account.session_revoked",
-        &session_id.to_string(),
-    )
-    .await;
+    crate::sessions::revoke_own(&state, auth.user_id, session_id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
