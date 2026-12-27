@@ -5,4 +5,6 @@
 //! ordem do ADR-0006 §6 linha D.
 
 pub mod api_key;
+pub mod email_proof;
 pub mod oauth;
+pub mod password_recovery;

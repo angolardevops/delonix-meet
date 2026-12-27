@@ -42,3 +42,48 @@ impl seiva_core::ports::AuditSink for AuditTrail {
         Ok(())
     }
 }
+
+/// O correio da plataforma para uma conta: sem organização e sem dedupe, porque
+/// quem pede outra vez QUER outra mensagem.
+pub struct AccountMail {
+    state: std::sync::Arc<crate::AppState>,
+    purpose: crate::mail::Purpose,
+}
+
+impl AccountMail {
+    pub fn new(state: std::sync::Arc<crate::AppState>, purpose: crate::mail::Purpose) -> Self {
+        Self { state, purpose }
+    }
+}
+
+#[async_trait::async_trait]
+impl delonix_meet_domain::identity::email_proof::AccountMailer for AccountMail {
+    fn enabled(&self) -> bool {
+        crate::mail::enabled(&self.state)
+    }
+
+    async fn enqueue(
+        &self,
+        to: &str,
+        subject: &str,
+        body: &str,
+    ) -> Result<(), delonix_meet_domain::identity::email_proof::RepositoryError> {
+        crate::mail::enqueue(
+            &self.state,
+            crate::mail::Outgoing {
+                org_id: None,
+                purpose: self.purpose,
+                to,
+                subject,
+                body,
+                dedupe_key: None,
+                calendar: None,
+            },
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            delonix_meet_domain::identity::email_proof::RepositoryError::new(format!("{e:?}"))
+        })
+    }
+}
