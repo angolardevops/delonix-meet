@@ -2,7 +2,7 @@
 
 use chrono::Utc;
 use delonix_meet_core::{crypto, DomainError, ErrorKind};
-use delonix_meet_domain::identity::factors::{check_removal, Factor};
+use delonix_meet_domain::identity::factors::{check_removal, Factor, FactorSource};
 use delonix_meet_domain::identity::mfa as rules;
 use delonix_meet_facade::mfa::{CodigoReq, CodigosRecuperacao, EstadoMfa, Inscricao, Mfa};
 use seiva_core::ports::AuditSink;
@@ -121,7 +121,7 @@ where
 
 impl<R, G, P, A> Mfa for MfaService<R, G, P, A>
 where
-    R: rules::MfaRepository,
+    R: rules::MfaRepository + FactorSource,
     G: rules::AttemptGuard,
     P: rules::MfaPolicy,
     A: AuditSink,
@@ -275,16 +275,20 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl rules::MfaRepository for FakeRepo {
-        async fn enrollment(&self, _: Uuid) -> Result<Option<Enrollment>, RepositoryError> {
-            Ok(self.0.lock().unwrap().enrollment.clone())
-        }
+    impl FactorSource for FakeRepo {
         async fn factors(&self, _: Uuid) -> Result<Factors, RepositoryError> {
             let s = self.0.lock().unwrap();
             Ok(Factors {
                 totp_enabled: s.enrollment.as_ref().is_some_and(|e| e.enabled),
                 passkeys: 0,
             })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl rules::MfaRepository for FakeRepo {
+        async fn enrollment(&self, _: Uuid) -> Result<Option<Enrollment>, RepositoryError> {
+            Ok(self.0.lock().unwrap().enrollment.clone())
         }
         async fn account_email(&self, _: Uuid) -> Result<Option<String>, RepositoryError> {
             Ok(Some("a@exemplo.ao".into()))

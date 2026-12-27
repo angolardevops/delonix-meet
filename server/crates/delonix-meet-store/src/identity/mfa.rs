@@ -1,7 +1,10 @@
 //! Adaptador Postgres do segundo factor (`user_mfa`, `user_mfa_backup_codes`).
 
 use async_trait::async_trait;
-use delonix_meet_domain::identity::{factors::Factors, mfa as rules};
+use delonix_meet_domain::identity::{
+    factors::{FactorSource, Factors},
+    mfa as rules,
+};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -40,21 +43,7 @@ async fn write_codes(
 }
 
 #[async_trait]
-impl rules::MfaRepository for PgMfa {
-    async fn enrollment(
-        &self,
-        user_id: Uuid,
-    ) -> Result<Option<rules::Enrollment>, rules::RepositoryError> {
-        let row: Option<(String, bool)> = sqlx::query_as(
-            "SELECT secret, enabled_at IS NOT NULL FROM user_mfa WHERE user_id = $1",
-        )
-        .bind(user_id)
-        .fetch_optional(&self.db)
-        .await
-        .map_err(boom)?;
-        Ok(row.map(|(secret, enabled)| rules::Enrollment { secret, enabled }))
-    }
-
+impl FactorSource for PgMfa {
     async fn factors(&self, user_id: Uuid) -> Result<Factors, rules::RepositoryError> {
         let (totp_enabled, passkeys): (bool, i64) = sqlx::query_as(
             "SELECT EXISTS (SELECT 1 FROM user_mfa WHERE user_id = $1 AND enabled_at IS NOT NULL),
@@ -68,6 +57,23 @@ impl rules::MfaRepository for PgMfa {
             totp_enabled,
             passkeys,
         })
+    }
+}
+
+#[async_trait]
+impl rules::MfaRepository for PgMfa {
+    async fn enrollment(
+        &self,
+        user_id: Uuid,
+    ) -> Result<Option<rules::Enrollment>, rules::RepositoryError> {
+        let row: Option<(String, bool)> = sqlx::query_as(
+            "SELECT secret, enabled_at IS NOT NULL FROM user_mfa WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(boom)?;
+        Ok(row.map(|(secret, enabled)| rules::Enrollment { secret, enabled }))
     }
 
     async fn account_email(&self, user_id: Uuid) -> Result<Option<String>, rules::RepositoryError> {

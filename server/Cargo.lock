@@ -1395,6 +1395,7 @@ dependencies = [
  "delonix-meet-facade",
  "seiva-core",
  "serde",
+ "serde_json",
  "tokio",
  "uuid",
 ]
@@ -1443,6 +1444,7 @@ dependencies = [
  "delonix-meet-core",
  "seiva-core",
  "serde",
+ "serde_json",
  "utoipa",
  "uuid",
 ]
@@ -1467,6 +1469,7 @@ dependencies = [
  "delonix-meet-core",
  "delonix-meet-domain",
  "serde",
+ "serde_json",
  "sqlx",
  "uuid",
 ]
