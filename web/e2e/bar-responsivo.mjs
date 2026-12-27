@@ -67,7 +67,7 @@ for (const [w, estado] of LARGURAS.flatMap((l) => [[l, ''], [l, '?cheia']])) {
     const sair = document.querySelector('.rm-ctrl--hangup').getBoundingClientRect()
     out.tapado = [...document.querySelectorAll('.rm-controls__side *')]
       .map((el) => el.getBoundingClientRect())
-      .some((q) => q.width > 0 && q.left < sair.right)
+      .some((q) => q.width > 0 && q.left < sair.right && q.bottom > sair.top)
     for (const label of nucleares) {
       const el = document.querySelector(`[aria-label="${label}"]`)
       if (!el) { out.itens.push({ label, erro: 'ausente' }); continue }

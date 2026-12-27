@@ -3620,6 +3620,14 @@ div.rm-only-narrow,
   .rm-controls__side {
     display: none;
   }
+  /* Quem espera à porta vê-se sempre: sem lugar ao lado, fica por cima. */
+  .rm-controls__side:has(.rm-occupancy__waiting) {
+    position: absolute;
+    right: 20px;
+    bottom: 100%;
+    z-index: 5;
+    display: flex;
+  }
 }
 @media (min-width: 768px) {
   @container (max-width: 900px) {
