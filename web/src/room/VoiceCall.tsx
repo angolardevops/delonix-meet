@@ -8,7 +8,7 @@ import { Ctrl } from './ControlBar'
 import { PopoverPanel, usePopover } from './Popover'
 import type { LocalMedia } from './useLocalMedia'
 import type { RemotePeer } from './useRoomCore'
-import { DirectCall, voicePhase } from './voiceCall'
+import { DirectCall, voicePhase } from './directCall'
 
 /**
  * O ecrã de uma CHAMADA DE VOZ (DelonixCall / DelonixMobile): avatar grande,

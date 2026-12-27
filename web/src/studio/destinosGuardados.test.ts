@@ -1,6 +1,7 @@
+import { pedidoDeInicio } from './directo'
 import { describe, expect, it } from 'vitest'
 import type { StreamDestination } from '../api'
-import { accaoDeGuardar, deDestinoGuardado, kindDoUrl, paraOAr, temChave } from './destinosGuardados'
+import { accaoDeGuardar, deDestinoGuardado, deLivePage, kindDoUrl, linkDaPagina, lugarNaEmissao, paraOAr, temChave } from './destinosGuardados'
 
 const guardado = (over: Partial<StreamDestination> = {}): StreamDestination => ({
   id: 'd1',
@@ -15,6 +16,23 @@ const guardado = (over: Partial<StreamDestination> = {}): StreamDestination => (
   created_at: '2026-10-06T00:00:00Z',
   updated_at: '2026-10-06T00:00:00Z',
   ...over,
+})
+
+describe('o link próprio', () => {
+  const pagina = deLivePage({
+    id: 'p1', org_id: 'o1', slug: '0a1b', title: 'Aula', visibility: 'link', state: 'waiting', created_by: 'u1', created_at: '',
+  })
+  it('é um destino pronto, sem chave, e vai no pedido só pelo id', () => {
+    expect(temChave(pagina)).toBe(true)
+    expect(JSON.parse(pedidoDeInicio(paraOAr([pagina]))).destinos).toEqual([{ page_id: 'p1' }])
+    expect(linkDaPagina('0a1b', 'https://meet.ao')).toBe('https://meet.ao/#/live/0a1b')
+  })
+  it('o estado do servidor casa pelo lugar na EMISSÃO, não no ecrã', () => {
+    // Um destino sem chave fica no ecrã e não vai ao ar: contar pelo ecrã
+    // punha o erro do YouTube no cartão errado.
+    const ds = [{ url: 'rtmp://x', chave: '' }, { url: 'rtmp://y', chave: 'k' }, pagina]
+    expect(ds.map((_, i) => lugarNaEmissao(ds, i))).toEqual([-1, 0, 1])
+  })
 })
 
 describe('destinos guardados', () => {

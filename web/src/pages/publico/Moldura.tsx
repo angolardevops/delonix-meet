@@ -9,9 +9,9 @@ import { BrandLockup } from '../../components/BrandMark'
 import { cx } from '../../ui/kit'
 import '../../ui/publico.css'
 
-export type PaginaPublica = 'status' | 'api-docs' | 'legal' | 'share' | 'invite' | 'verificar-email' | 'repor-password' | 'oauth-consent'
+export type PaginaPublica = 'status' | 'api-docs' | 'legal' | 'share' | 'invite' | 'verificar-email' | 'repor-password' | 'oauth-consent' | 'live'
 
-const LIGACOES: { k: Exclude<PaginaPublica, 'share' | 'invite' | 'verificar-email' | 'repor-password' | 'oauth-consent'>; chave: string }[] = [
+const LIGACOES: { k: Exclude<PaginaPublica, 'share' | 'invite' | 'verificar-email' | 'repor-password' | 'oauth-consent' | 'live'>; chave: string }[] = [
   { k: 'status', chave: 'publico.comum.estado' },
   { k: 'api-docs', chave: 'publico.comum.api' },
   { k: 'legal', chave: 'publico.comum.legal' },

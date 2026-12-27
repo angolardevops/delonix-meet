@@ -14,6 +14,7 @@
  * isto, e é a razão de os dois o dizerem por escrito.
  */
 
+import type { LivePageVisibility } from '../api'
 import { CodificadorDoDirecto, codificadorAdaptativoSuportado } from './codificadorDoDirecto'
 
 /** O contrato com o servidor. Mudar isto sem mudar o `broadcast.rs` parte o directo. */
@@ -38,6 +39,11 @@ export interface Destino {
    * e sem este campo um destino carregado lia-se como «sem chave».
    */
   temChaveGuardada?: boolean
+  /**
+   * O link PRÓPRIO: uma página nossa em vez de uma plataforma. Vai no pedido só
+   * pelo id; não tem URL nem chave.
+   */
+  page?: { id: string; slug: string; visibility: LivePageVisibility }
 }
 
 /** O estado de UM destino, como o servidor o manda (`broadcast.rs`). */
@@ -208,7 +214,9 @@ export function pedidoDeInicio(destinos: Destino[]): string {
   return JSON.stringify({
     tipo: 'iniciar',
     destinos: destinos.map((d) =>
-      d.id
+      d.page
+        ? { page_id: d.page.id }
+        : d.id
         ? { id: d.id, ...(d.rotulo ? { rotulo: d.rotulo } : {}) }
         : {
             url: d.url.trim(),
@@ -469,7 +477,10 @@ export class Directo {
         mimeType: MIME_DIRECTO,
         videoBitsPerSecond: video,
         audioBitsPerSecond: audio,
-      })
+        // O link próprio só corta o vídeo num frame-chave: sem isto os segmentos
+        // tinham o tamanho que o browser quisesse.
+        videoKeyFrameIntervalDuration: 2000,
+      } as MediaRecorderOptions)
       this.gravador = gravador
       gravador.ondataavailable = (e) => {
         if (!e.data.size) return

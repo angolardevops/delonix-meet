@@ -10,7 +10,7 @@ import { ackMissedCalls } from '../api'
 import { MissedCall, Presence, PresenceEvent } from '../presence'
 import { startRingtone } from '../ringtone'
 import { RING_TIMEOUT_MS, roomCodeInHash } from '../callRing'
-import { DirectCall, loadDirectCall, saveDirectCall } from '../room/voiceCall'
+import { DirectCall, loadDirectCall, saveDirectCall } from '../room/directCall'
 import { Icon } from '../ui/icons'
 import { Avatar, Button, IconButton } from '../ui/kit'
 
