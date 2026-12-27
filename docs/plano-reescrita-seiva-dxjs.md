@@ -1,6 +1,6 @@
 # Plano — Delonix Meet em Seiva e dxjs
 
-- Ramo: `mgr/meeto-to-seiva` · Começado a 2026-12-27
+- Um ramo e um PR por fatia · Começado a 2026-12-27
 - Regras do backend: [`padrao-seiva-no-delonix-meet.md`](padrao-seiva-no-delonix-meet.md)
 - Ordem do backend: [ADR-0006](adr/0006-backend-enterprise-contextos-edicoes-e-entrega.md) §6
 
@@ -22,7 +22,7 @@ Passar o Delonix Meet para o **Seiva** (backend) e o **dxjs** (frontend), sem pa
 | | Total | Migrado |
 |---|---|---|
 | Contextos do backend | 6, mais os canais de TV | canais de TV e páginas de emissão, em Seiva 0.7.0 |
-| Páginas | 30 | estado do serviço, e a do espectador da emissão (nova) |
+| Páginas | 30 | as oito públicas: estado, emissão, termos, API, partilha, convite, prova de email e reposição da palavra-passe |
 
 ## Backend
 
@@ -48,7 +48,7 @@ A página dxjs vive dentro da moldura React por uma ilha (`web/src/dx/Island.tsx
 |---|---|---|
 | F0 ✅ | ponte, kit mínimo, língua reactiva, página de estado | — |
 | F1 ✅ | página do espectador da emissão | B2 |
-| F2 | restantes páginas públicas: termos, API, partilha, convite, verificação de email | — |
+| F2 ✅ | restantes páginas públicas: termos, API, partilha, convite, prova de email, reposição da palavra-passe | — |
 | F3 | entrada, início, directório, calendário | nova versão do dxjs ([88](https://github.com/ngolacloud/dxjs/issues/88)), por causa do `portal()` |
 | F4 | gravações, telefonia, integrações, administração | — |
 | F5 | quadros e diagramas (8 807 linhas só nos diagramas) | avaliar o `@dxjs/canvas` primeiro |
@@ -63,7 +63,7 @@ O `web-admin` é outra aplicação e entra depois da F4.
 - **Backend:** testes do contexto, `check-openapi.sh` sem diferenças, `check-crate-deps.sh`, catraca da arquitectura.
 - **Frontend:** e2e em Chromium com CSP sem `unsafe-*`, comparação com a página antiga, as quatro línguas, ecrã a 360 px.
 
-Exemplo: `node web/e2e/estado-dxjs.mjs`.
+Exemplos: `node web/e2e/estado-dxjs.mjs` e `node web/e2e/publicas-dxjs.mjs`.
 
 ## Gaps encontrados
 
