@@ -23,8 +23,67 @@
 //!   integrações que se criam hoje — e a v1 só quebra com v2. Quem quer
 //!   menos privilégio pede-o explicitamente, e a lista vazia é recusada.
 
+use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use delonix_meet_core::{DomainError, ErrorKind};
+use uuid::Uuid;
+
+pub use crate::content::tv_channel::RepositoryError;
+
+/// Uma chave tal como está gravada: o que decide se um pedido passa.
+#[derive(Clone, Debug)]
+pub struct StoredKey {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub created_by: Uuid,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+impl StoredKey {
+    pub fn is_usable(&self, now: DateTime<Utc>) -> bool {
+        ensure_not_expired(self.expires_at, now).is_ok()
+    }
+}
+
+/// Uma linha da lista de chaves — nunca a chave nem o hash.
+#[derive(Clone, Debug)]
+pub struct KeySummary {
+    pub id: Uuid,
+    pub name: String,
+    pub prefix: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Uma chave a gravar. Leva o SHA-256, nunca a chave.
+#[derive(Clone, Debug)]
+pub struct NewKey {
+    pub org_id: Uuid,
+    pub created_by: Uuid,
+    pub name: String,
+    pub prefix: String,
+    pub key_hash: String,
+    pub scopes: Vec<Scope>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[async_trait]
+pub trait ApiKeyRepository: Send + Sync {
+    /// `None`: desconhecida ou revogada. Não se distinguem.
+    async fn find_by_hash(&self, key_hash: &str) -> Result<Option<StoredKey>, RepositoryError>;
+    /// Regista o uso, no máximo uma vez por `throttle_secs` por chave, mesmo
+    /// com dois nós a escrever ao mesmo tempo.
+    async fn touch_last_used(&self, id: Uuid, throttle_secs: i64) -> Result<(), RepositoryError>;
+    /// Mais recente primeiro.
+    async fn list(&self, org_id: Uuid) -> Result<Vec<KeySummary>, RepositoryError>;
+    async fn insert(&self, new: &NewKey) -> Result<Uuid, RepositoryError>;
+    /// `false`: não existe NESTA organização.
+    async fn delete(&self, org_id: Uuid, key_id: Uuid) -> Result<bool, RepositoryError>;
+}
 
 /// Um escopo do catálogo. A forma textual (`recurso:acção`) é contrato.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

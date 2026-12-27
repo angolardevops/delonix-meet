@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod api_key;
 pub mod caller;
 pub mod live_page;
 pub mod tv_channel;
