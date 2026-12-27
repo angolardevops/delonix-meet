@@ -126,7 +126,7 @@ impl Authenticator for WebauthnRs {
         challenge(options, state)
     }
 
-    fn finish_registration(
+    fn verify_registration(
         &self,
         state: Value,
         response: Value,
@@ -160,7 +160,7 @@ impl Authenticator for WebauthnRs {
         challenge(options, state)
     }
 
-    fn finish_authentication(
+    fn verify_authentication(
         &self,
         state: Value,
         response: Value,

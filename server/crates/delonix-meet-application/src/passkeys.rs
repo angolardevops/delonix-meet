@@ -166,7 +166,7 @@ where
             .take(cmd.ceremony_id, user_id, CeremonyKind::Registration)
             .await?;
         let (credential_id, credential) = authenticator
-            .finish_registration(state, cmd.credential)
+            .verify_registration(state, cmd.credential)
             .map_err(|e| rejected("passkeys.registration_failed", e))?;
         let new = rules::NewPasskey {
             user_id,
@@ -229,7 +229,7 @@ where
             .take(ceremony_id, user_id, CeremonyKind::Authentication)
             .await?;
         let existing = self.repository.credentials(user_id).await.map_err(boom)?;
-        let used = match authenticator.finish_authentication(state, credential, &existing) {
+        let used = match authenticator.verify_authentication(state, credential, &existing) {
             Ok(used) => used,
             Err(e) => {
                 if matches!(e, AuthenticatorError::Refused(_)) {
@@ -391,7 +391,7 @@ mod tests {
         ) -> Result<Challenge, AuthenticatorError> {
             self.start_authentication(&[])
         }
-        fn finish_registration(
+        fn verify_registration(
             &self,
             _: Value,
             response: Value,
@@ -407,7 +407,7 @@ mod tests {
                 state: json!({}),
             })
         }
-        fn finish_authentication(
+        fn verify_authentication(
             &self,
             _: Value,
             response: Value,

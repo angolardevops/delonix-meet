@@ -141,7 +141,7 @@ pub trait Authenticator: Send + Sync {
         existing: &[StoredCredential],
     ) -> Result<Challenge, AuthenticatorError>;
     /// Devolve o id público da credencial e a credencial a gravar.
-    fn finish_registration(
+    fn verify_registration(
         &self,
         state: Value,
         response: Value,
@@ -151,7 +151,7 @@ pub trait Authenticator: Send + Sync {
         existing: &[StoredCredential],
     ) -> Result<Challenge, AuthenticatorError>;
     /// Devolve as credenciais que responderam, já com o contador novo.
-    fn finish_authentication(
+    fn verify_authentication(
         &self,
         state: Value,
         response: Value,
