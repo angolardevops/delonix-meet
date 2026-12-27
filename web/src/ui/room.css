@@ -2346,7 +2346,9 @@ div.rm-only-narrow,
 }
 .rm-reactpop {
   display: flex;
+  flex-wrap: wrap;
   gap: 2px;
+  width: 252px;
   min-width: 0;
   padding: 6px;
 }
@@ -3614,7 +3616,7 @@ div.rm-only-narrow,
 
 /* Com um painel aberto a coluna principal estreita: o essencial fica ao centro
    (a coluna é um contentor — ver `.rm-main`). */
-@container (min-width: 768px) and (max-width: 1180px) {
+@container (min-width: 768px) and (max-width: 1500px) {
   .rm-controls__side {
     display: none;
   }
@@ -3631,8 +3633,10 @@ div.rm-only-narrow,
     }
   }
 }
-/* Coluna principal abaixo de 1000 px: os painéis saem da barra para o «Mais». */
-@container (max-width: 999px) {
+/* Coluna principal abaixo de 1080 px: os painéis saem da barra para o «Mais».
+   Com rótulos e tudo ligado a barra mede 1050 px; no limite antigo, de 1000, o
+   «Sair» ficava fora do ecrã num tablet deitado. */
+@container (max-width: 1079px) {
   .rm-controls__group--panels {
     display: none;
   }
@@ -3697,5 +3701,64 @@ div.rm-only-narrow,
     white-space: normal;
     max-width: 180px;
     font-size: 12px;
+  }
+}
+
+/* Barra com rótulos no computador: um ícone sozinho pedia que se pairasse para
+   saber o que faz. No telemóvel já os tinha. «Sair» fica afastado do resto. */
+.rm-reactpop__hand {
+  display: flex;
+  grid-column: 1 / -1;
+  flex-basis: 100%;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 36px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-2);
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--t-sm);
+  font-weight: 600;
+  cursor: pointer;
+}
+.rm-reactpop__hand:hover,
+.rm-reactpop__hand[aria-pressed='true'] {
+  background: var(--hover);
+}
+@media (min-width: 768px) {
+  .rm-controls .rm-ctrl {
+    width: 58px;
+    height: 46px;
+    align-content: center;
+    gap: 3px;
+    border-radius: var(--r-3);
+  }
+  .rm-controls .rm-ctrl:not(.is-active, .is-off, .is-danger, .rm-ctrl--hangup) {
+    background: none;
+  }
+  .rm-controls .rm-ctrl:not(.is-active, .is-off, .is-danger, .rm-ctrl--hangup):hover {
+    background: var(--hover);
+  }
+  .rm-controls .rm-ctrl__caption {
+    display: block;
+    max-width: 58px;
+    overflow: hidden;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.1;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .rm-controls .rm-ctrl__badge {
+    right: 8px;
+  }
+  .rm-controls .rm-ctrl--hangup {
+    margin-left: 18px;
+  }
+  .rm-controls__group {
+    gap: 2px;
+    padding: 3px 6px;
   }
 }

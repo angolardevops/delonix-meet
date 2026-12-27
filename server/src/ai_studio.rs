@@ -744,6 +744,45 @@ mod tests {
         );
     }
 
+    /// O Estúdio monta o prompt sozinho: a máscara tem de o apanhar na mesma.
+    #[tokio::test]
+    async fn o_modelo_nao_recebe_dados_pessoais() {
+        use axum::{extract::State, routing::post, Json, Router};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let app = Router::new()
+            .route(
+                "/api/generate",
+                post(
+                    |State(tx): State<tokio::sync::mpsc::UnboundedSender<String>>,
+                     corpo: String| async move {
+                        let _ = tx.send(corpo);
+                        Json(serde_json::json!({"response": "{\"terms\": []}"}))
+                    },
+                ),
+            )
+            .with_state(tx);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let mut pedido = req(
+            "fillers",
+            vec![seg(
+                0,
+                20_000,
+                "O BI é 004512345LA042, o telefone 923 456 789 e a proposta 250 000 000 Kz.",
+            )],
+        );
+        pedido.title = Some("Caso marta@kianda.co.ao".into());
+        let _ = run_task(&client(), Some(&url), "m", T, &validate(pedido).unwrap()).await;
+        let corpo = rx.recv().await.expect("o modelo foi chamado");
+        for dado in ["004512345LA042", "923 456 789", "marta@"] {
+            assert!(!corpo.contains(dado), "{dado} chegou ao modelo: {corpo}");
+        }
+        assert!(corpo.contains("250 000 000 Kz"), "{corpo}");
+    }
+
     #[tokio::test]
     async fn publicacao_normaliza_e_deita_fora_etiquetas_invalidas() {
         let answer = r##"{"title": "Rede de Luanda: migração adiada",
