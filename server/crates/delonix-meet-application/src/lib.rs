@@ -13,5 +13,6 @@ mod account_mail;
 pub mod api_key;
 pub mod email_proof;
 pub mod live_page;
+pub mod mfa;
 pub mod password_recovery;
 pub mod tv_channel;

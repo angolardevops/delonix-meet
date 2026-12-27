@@ -6,5 +6,6 @@
 
 pub mod api_key;
 pub mod email_proof;
+pub mod mfa;
 pub mod oauth;
 pub mod password_recovery;
