@@ -377,3 +377,13 @@
 .oauth-consent__escopos code {
   font-size: 0.8em;
 }
+
+/* O tamanho dos ícones vive aqui: as páginas em dxjs não levam estilos inline. */
+.pub-codigo__copiar .dx-icon {
+  width: 14px;
+  height: 14px;
+}
+.pub-partilha__icone .dx-icon {
+  width: 20px;
+  height: 20px;
+}

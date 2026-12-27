@@ -22,11 +22,18 @@ export default function Login({
   pendingRoom,
   onLogin,
   initialMfaToken = null,
+  ssoNext = null,
 }: {
   pendingRoom: string | null
   onLogin: (u: User) => void
   /** Desafio já devolvido pelo SSO (A4) — ver `App.tsx`, rota `#/sso-mfa`. */
   initialMfaToken?: string | null
+  /**
+   * O caminho a que o SSO deve voltar (`/#/r/<código>`). O login por
+   * palavra-passe não sai da página e fica no endereço; o SSO vai ao
+   * fornecedor e volta, por isso leva-o ao servidor — ver `ssoDestino.ts`.
+   */
+  ssoNext?: string | null
 }) {
   const { t } = useTranslation()
   /** Desafio de segundo factor devolvido pelo login (JWT `typ: "mfa"`, 5 min). */
@@ -62,7 +69,12 @@ export default function Login({
           ) : esqueci ? (
             <PedirReposicao onVoltar={() => setEsqueci(false)} />
           ) : (
-            <FormularioEntrada onLogin={onLogin} onDesafio={setMfaToken} onEsqueci={() => setEsqueci(true)} />
+            <FormularioEntrada
+              onLogin={onLogin}
+              onDesafio={setMfaToken}
+              onEsqueci={() => setEsqueci(true)}
+              ssoNext={ssoNext}
+            />
           )}
 
           {!mfaToken && !esqueci && !pendingRoom && <EntrarComCodigo />}

@@ -157,7 +157,7 @@ async fn sem_proibicao_nao_se_envia_politica_nenhuma(db: sqlx::PgPool) {
     let a = app.new_org("permite-google.ao").await;
     let code = sala(&app, &a).await;
 
-    // Uma organização nova nasce com a proibição (migração 0130).
+    // Uma organização nova nasce com a proibição (migração 0131).
     let tipos = tipos_ate_ao_joined(&app, &code, &a).await;
     assert!(tipos.iter().any(|t| t == "caption-policy"), "{tipos:?}");
 

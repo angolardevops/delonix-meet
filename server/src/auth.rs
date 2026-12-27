@@ -1024,6 +1024,59 @@ struct PkceEntry {
     verifier: String,
     org_id: Uuid,
     nonce: String,
+    /// Para onde voltar depois do SSO (lacuna 7 do Delonix 360): um caminho
+    /// relativo já passado por [`sso_safe_next`]. Vive aqui, preso ao `state`
+    /// do pedido, e nunca no browser: o callback não lê `next` nenhum.
+    next: Option<String>,
+}
+
+/// Tecto do `next` do SSO. Um link de sala (`/#/r/<código>?voice`) cabe com
+/// folga; o que passar disto não é um destino desta aplicação.
+const SSO_NEXT_MAX_LEN: usize = 256;
+
+/// O `next` do SSO, só se for um caminho RELATIVO desta aplicação; `None`
+/// para tudo o resto, sem dizer porquê (um `next` inválido ignora-se, nunca
+/// dá um erro que revele o que se verifica).
+///
+/// Lista de permissões, não de proibições: começa por `/` (e não por `//`
+/// nem `/\`), e só leva `A-Za-z0-9 - _ . ~ / # ? = &`. Sem `:` não há
+/// esquema (`javascript:`, `https:`); sem `\`, `%`, `@`, espaços nem
+/// caracteres de controlo não há anfitrião escondido nem bytes que um
+/// browser normalize. `//` em lado nenhum, no máximo um `#`, e nunca de
+/// volta aos ecrãs do próprio fluxo (`#/sso-…`).
+pub(crate) fn sso_safe_next(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > SSO_NEXT_MAX_LEN {
+        return None;
+    }
+    if !raw.starts_with('/') || raw.starts_with("//") || raw.starts_with("/\\") {
+        return None;
+    }
+    let allowed = |c: char| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '-' | '_' | '.' | '~' | '/' | '#' | '?' | '=' | '&')
+    };
+    if !raw.chars().all(allowed) || raw.contains("//") || raw.matches('#').count() > 1 {
+        return None;
+    }
+    if let Some((_, fragment)) = raw.split_once('#') {
+        if fragment.starts_with("/sso-") {
+            return None;
+        }
+    }
+    Some(raw.to_string())
+}
+
+/// O endereço do frontend no fim do SSO: `<origem>/#/<ecrã>?…`, com o `next`
+/// guardado (se houver) codificado como parâmetro ANTES dos outros. Codificado,
+/// nem `&` nem `=` do destino se confundem com os parâmetros do ecrã.
+fn sso_frontend_redirect(origin: &str, screen: &str, next: Option<&str>, params: &str) -> String {
+    match next {
+        Some(next) => {
+            let next: String = url::form_urlencoded::byte_serialize(next.as_bytes()).collect();
+            format!("{origin}/#/{screen}?next={next}&{params}")
+        }
+        None => format!("{origin}/#/{screen}?{params}"),
+    }
 }
 
 /// Grava o estado pendente (chamado por `sso_login` a seguir a emitir o
@@ -1036,12 +1089,14 @@ async fn sso_pending_insert(
     entry: &PkceEntry,
 ) -> Result<(), ApiError> {
     sqlx::query(
-        "INSERT INTO sso_pending_states (state, org_id, verifier, nonce) VALUES ($1, $2, $3, $4)",
+        "INSERT INTO sso_pending_states (state, org_id, verifier, nonce, next)
+         VALUES ($1, $2, $3, $4, $5)",
     )
     .bind(state)
     .bind(entry.org_id)
     .bind(&entry.verifier)
     .bind(&entry.nonce)
+    .bind(&entry.next)
     .execute(db)
     .await?;
     Ok(())
@@ -1053,18 +1108,19 @@ async fn sso_pending_insert(
 /// só a primeira apaga a linha. `created_at` fora da janela de 10 minutos
 /// conta como "não encontrado", o mesmo 401 de sempre.
 async fn sso_pending_take(db: &sqlx::PgPool, state: &str) -> Result<Option<PkceEntry>, ApiError> {
-    let row: Option<(Uuid, String, String)> = sqlx::query_as(
+    let row: Option<(Uuid, String, String, Option<String>)> = sqlx::query_as(
         "DELETE FROM sso_pending_states
           WHERE state = $1 AND created_at > now() - interval '10 minutes'
-          RETURNING org_id, verifier, nonce",
+          RETURNING org_id, verifier, nonce, next",
     )
     .bind(state)
     .fetch_optional(db)
     .await?;
-    Ok(row.map(|(org_id, verifier, nonce)| PkceEntry {
+    Ok(row.map(|(org_id, verifier, nonce, next)| PkceEntry {
         verifier,
         org_id,
         nonce,
+        next,
     }))
 }
 
@@ -1205,7 +1261,10 @@ fn sso_error_to_login(state: &AppState, e: ApiError) -> Response {
 /// o browser do utilizador para o IdP (Google/Microsoft/Okta).
 #[utoipa::path(
     get, path = "/api/auth/sso/authorize", tag = "auth",
-    params(("domain" = String, Query, description = "Domínio de email da organização.")),
+    params(
+        ("domain" = String, Query, description = "Domínio de email da organização."),
+        ("next" = Option<String>, Query, description = "Para onde voltar depois do SSO: só um caminho relativo desta aplicação (ex.: `/#/r/<código>`), até 256 caracteres, começado por `/` e só com `A-Za-z0-9-_.~/#?=&`. Fica guardado no servidor com o `state` do pedido e volta no fim como `next` de `#/sso-complete` (ou de `#/sso-mfa`). Um `next` inválido ignora-se, sem erro."),
+    ),
     responses(
         (status = 302, description = "Redirecção (`Location`) para o endpoint de autorização do IdP, com state + PKCE. É uma navegação do browser: um erro também redirecciona, para `#/login?sso_error=<código>` no endereço público (`sso.provider_unavailable` quando o IdP não responde, `invalid_argument` quando o emissor é recusado pela guarda de saída, `not_found` sem SSO para o domínio)."),
         (status = 422, description = "`sso.public_url_missing` — sem `PUBLIC_URL` nem `CORS_ORIGINS` não há para onde voltar (em produção; em modo inseguro serve o `localhost` de desenvolvimento). Sem endereço configurado, os erros saem em JSON e não redireccionam.", body = crate::openapi::ErrorBody),
@@ -1236,6 +1295,9 @@ async fn sso_login_inner(
         .get("domain")
         .map(|d| d.trim().to_lowercase())
         .ok_or_else(|| ApiError::BadRequest("domain is required".into()))?;
+    // Inválido ⇒ ignorado, sem erro: quem chega por um link mal feito entra
+    // na mesma e vai para o Início.
+    let next = params.get("next").and_then(|n| sso_safe_next(n));
 
     let sso: Option<(Uuid, String, String, String)> = sqlx::query_as(
         "SELECT s.org_id, s.issuer_url, s.client_id, s.client_secret
@@ -1303,6 +1365,7 @@ async fn sso_login_inner(
             verifier: pkce_verifier.secret().clone(),
             org_id,
             nonce: nonce.secret().clone(),
+            next,
         },
     )
     .await?;
@@ -1329,7 +1392,7 @@ async fn sso_login_inner(
         ("state" = String, Query, description = "State anti-CSRF emitido por `/api/auth/sso/authorize` (uso único, 10 min)."),
     ),
     responses(
-        (status = 302, description = "Redirecção para o frontend com o access token no fragmento (`#/sso-complete`). Define o cookie `dlx_refresh`. Com um segundo factor LOCAL activo (TOTP/chave de acesso), redirecciona antes para `#/sso-mfa` com um `mfa_token` -- sem cookie nem access token; os tokens só saem de `/api/auth/login/mfa` (A4). É uma navegação do browser: uma recusa ou falha também redirecciona, para `#/login?sso_error=<código>` -- `sso.domain_not_verified`, `sso.account_not_in_org`, `sso.email_domain_mismatch`, `sso.provider_unavailable` (o IdP não respondeu na troca do código), `sso.invalid_id_token` (o id_token não verifica), `auth.unauthenticated` (state desconhecido, usado ou expirado), `conflict` (o JIT colidiu)."),
+        (status = 302, description = "Redirecção para o frontend com o access token no fragmento (`#/sso-complete`). Define o cookie `dlx_refresh`. Com um segundo factor LOCAL activo (TOTP/chave de acesso), redirecciona antes para `#/sso-mfa` com um `mfa_token` -- sem cookie nem access token; os tokens só saem de `/api/auth/login/mfa` (A4). É uma navegação do browser: uma recusa ou falha também redirecciona, para `#/login?sso_error=<código>` -- `sso.domain_not_verified`, `sso.account_not_in_org`, `sso.identity_mismatch` (a conta já está ligada a outra identidade), `sso.link_unproven` (conta por ligar sem prova de que é desta identidade), `sso.identity_ambiguous` (a identidade está ligada a mais do que uma conta), `sso.email_domain_mismatch`, `sso.provider_unavailable` (o IdP não respondeu na troca do código), `sso.invalid_id_token` (o id_token não verifica), `auth.unauthenticated` (state desconhecido, usado ou expirado), `conflict` (o JIT colidiu)."),
         (status = 422, description = "`sso.public_url_missing` — sem `PUBLIC_URL` nem `CORS_ORIGINS` não há para onde voltar (em produção; em modo inseguro serve o `localhost` de desenvolvimento). Sem endereço configurado, os erros saem em JSON e não redireccionam.", body = crate::openapi::ErrorBody),
         (status = 429, description = "Limite de pedidos de autenticação por IP.", body = crate::openapi::ErrorBody),
     )
@@ -1459,13 +1522,53 @@ async fn sso_callback_inner(
     // Just-in-Time Provisioning: procurar ou criar o utilizador — mas só dentro
     // da regra de pertença (R130). O IdP é escolhido pelo administrador da org
     // e pode afirmar o email que quiser: o email não é prova de pertença.
-    let existing: Option<crate::users::UserPublic> = sqlx::query_as(&format!(
-        "SELECT {} FROM users WHERE email = $1",
+    //
+    // A conta encontra-se PRIMEIRO pela identidade federada (iss, sub), e só
+    // depois pelo email. Um IdP pode deixar o utilizador mudar o próprio email
+    // (o Odoo deixa, nas preferências): procurar pelo email primeiro entregava
+    // a conta de um colega a quem lhe copiasse o endereço, e partia a conta de
+    // quem o mudasse legitimamente. O `sub` é o identificador estável.
+    let by_subject: Vec<crate::users::UserPublic> = sqlx::query_as(&format!(
+        "SELECT {} FROM users WHERE sso_provider = $1 AND sso_subject = $2 LIMIT 2",
         crate::users::USER_PUBLIC_COLUMNS
     ))
-    .bind(&email)
-    .fetch_optional(&state.db)
+    .bind(&sso_provider)
+    .bind(&sso_subject)
+    .fetch_all(&state.db)
     .await?;
+    if by_subject.len() > 1 {
+        // Duas contas presas à mesma identidade (herança de quando se
+        // procurava pelo email: quem mudou de email no IdP ganhava uma conta
+        // nova com o mesmo sub). Escolher uma seria autoridade por sorteio
+        // (invariante 9): recusa-se, e a trilha diz qual identidade.
+        tracing::warn!(%email, org_id = %entry.org_id, %sso_provider, %sso_subject,
+            "SSO recusado: identidade federada ligada a mais do que uma conta");
+        crate::audit::log(
+            &state.db,
+            Some(entry.org_id),
+            by_subject[0].id,
+            "auth.sso_refused",
+            &email,
+        )
+        .await;
+        return Err(ApiError::Domain(
+            delonix_meet_core::DomainError::forbidden(SSO_IDENTITY_AMBIGUOUS).with_message(
+                "Esta identidade está ligada a mais do que uma conta — um administrador tem de as juntar.",
+            ),
+        ));
+    }
+    let existing: Option<crate::users::UserPublic> = match by_subject.into_iter().next() {
+        Some(u) => Some(u),
+        None => {
+            sqlx::query_as(&format!(
+                "SELECT {} FROM users WHERE email = $1",
+                crate::users::USER_PUBLIC_COLUMNS
+            ))
+            .bind(&email)
+            .fetch_optional(&state.db)
+            .await?
+        }
+    };
 
     let account = match &existing {
         Some(u) => {
@@ -1486,14 +1589,59 @@ async fn sso_callback_inner(
     // afirmar livremente. Sem isto, o IdP de uma segunda org "herdava" a
     // conta na primeira vez que o email coincidisse.
     if let Some(u) = &existing {
-        let bound: Option<(String, String)> =
-            sqlx::query_as("SELECT sso_provider, sso_subject FROM users WHERE id = $1")
-                .bind(u.id)
-                .fetch_optional(&state.db)
+        let bound: Option<(String, String, Option<Uuid>, Option<i32>)> = sqlx::query_as(
+            "SELECT sso_provider, sso_subject, odoo_org_id, odoo_uid FROM users WHERE id = $1",
+        )
+        .bind(u.id)
+        .fetch_optional(&state.db)
+        .await?;
+        if let Some((bound_provider, bound_subject, odoo_org_id, odoo_uid)) = &bound {
+            // Conta ainda por ligar (local, ou nunca entrou por SSO), achada
+            // pelo email: ligá-la a este (iss, sub) é dá-la a quem o IdP diz
+            // que tem aquele email. Um IdP que não verifica emails -- o Odoo
+            // não verifica, e o utilizador muda o seu -- ligava a conta de um
+            // colega a quem lhe copiasse o endereço, para sempre. Liga-se só
+            // com uma de duas provas:
+            // - o directório: a conta é gerida pelo Odoo DESTA org e é esse
+            //   mesmo Odoo, como IdP, que afirma o `odoo_uid` dela;
+            // - o IdP GARANTE o email (`email_verified: true`, OIDC Core
+            //   §5.1), e a conta não é gerida pelo Odoo de OUTRA org
+            //   (invariante 9: uma conta, uma autoridade).
+            if bound_provider.is_empty() {
+                let by_directory = sso_directory_proves_identity(
+                    &state,
+                    entry.org_id,
+                    &sso_provider,
+                    &sso_subject,
+                    *odoo_org_id,
+                    *odoo_uid,
+                )
                 .await?;
-        if let Some((bound_provider, bound_subject)) = bound {
+                let by_verified_email = claims.email_verified() == Some(true)
+                    && odoo_org_id.is_none_or(|o| o == entry.org_id);
+                if !by_directory && !by_verified_email {
+                    tracing::warn!(
+                        %email, org_id = %entry.org_id, %sso_provider,
+                        "SSO recusado: a ligação de uma conta existente não está provada"
+                    );
+                    crate::audit::log(
+                        &state.db,
+                        Some(entry.org_id),
+                        u.id,
+                        "auth.sso_refused",
+                        &email,
+                    )
+                    .await;
+                    return Err(ApiError::Domain(
+                        delonix_meet_core::DomainError::forbidden(SSO_LINK_UNPROVEN).with_message(
+                            "Já existe uma conta com este email, e não foi possível provar \
+                                 que é sua — entre com a palavra-passe.",
+                        ),
+                    ));
+                }
+            }
             if !bound_provider.is_empty()
-                && (bound_provider != sso_provider || bound_subject != sso_subject)
+                && (*bound_provider != sso_provider || *bound_subject != sso_subject)
             {
                 tracing::warn!(
                     %email, org_id = %entry.org_id, %sso_provider,
@@ -1636,9 +1784,11 @@ async fn sso_callback_inner(
         )
         .await;
         let mfa_token = mfa_challenge_token(&state, user.id)?;
-        let redirect_url = format!(
-            "{}/#/sso-mfa?mfa_token={mfa_token}",
-            sso_public_origin(&state, DEV_WEB_ORIGIN)?
+        let redirect_url = sso_frontend_redirect(
+            &sso_public_origin(&state, DEV_WEB_ORIGIN)?,
+            "sso-mfa",
+            entry.next.as_deref(),
+            &format!("mfa_token={mfa_token}"),
         );
         tracing::info!(%email, org_id = %entry.org_id, "SSO: desafio do segundo factor local");
         return Ok((
@@ -1659,10 +1809,12 @@ async fn sso_callback_inner(
 
     // Redirecionar para o frontend com o access_token como fragment (nunca na query
     // string, para não aparecer em logs do servidor). O frontend lê o hash fragment.
-    let redirect_url = format!(
-        "{}/#/sso-complete?token={}",
-        sso_public_origin(&state, DEV_WEB_ORIGIN)?,
-        pair.access_token
+    // O destino é o `next` guardado com o `state` deste pedido, e só esse.
+    let redirect_url = sso_frontend_redirect(
+        &sso_public_origin(&state, DEV_WEB_ORIGIN)?,
+        "sso-complete",
+        entry.next.as_deref(),
+        &format!("token={}", pair.access_token),
     );
 
     tracing::info!(email = %pair.user.email, "SSO login success");
@@ -1694,11 +1846,61 @@ pub(crate) const SSO_EMAIL_DOMAIN_MISMATCH: &str = "sso.email_domain_mismatch";
 /// Código estável: a conta já está ligada a um (issuer, subject) diferente
 /// do que este IdP afirmou -- nunca se re-liga por email sozinho (achado A1).
 pub(crate) const SSO_IDENTITY_MISMATCH: &str = "sso.identity_mismatch";
+/// Código estável: a conta existe pelo email, ainda não está ligada a nenhuma
+/// identidade federada, e nada prova que é desta identidade -- nem o
+/// directório do Odoo que a gere, nem um email que o IdP garanta.
+pub(crate) const SSO_LINK_UNPROVEN: &str = "sso.link_unproven";
+/// Código estável: a mesma identidade federada (iss, sub) está ligada a mais
+/// do que uma conta -- não se escolhe uma (invariante 9).
+pub(crate) const SSO_IDENTITY_AMBIGUOUS: &str = "sso.identity_ambiguous";
 /// Código estável: domínio ainda sem prova de posse (DNS TXT) -- JIT recusado
 /// até lá (achado A3, raiz). `enforce_sso` tem a mesma guarda, noutro sítio
 /// (`sso_enforced_for_account`), porque entra pelo login por password, não
 /// pelo callback.
 pub(crate) const SSO_DOMAIN_NOT_VERIFIED: &str = "sso.domain_not_verified";
+
+/// O directório prova que esta conta (ainda por ligar) é desta identidade
+/// federada? Só quando as três coisas batem: a conta é gerida pelo Odoo
+/// desta org (`odoo_org_id`), o `sub` é o `odoo_uid` que a sincronização
+/// gravou (o `nk_oidc_provider` afirma o id do `res.users`), e o IdP é esse
+/// mesmo Odoo -- a origem do issuer é a do `odoo_url` da org, com a
+/// integração ligada. Qualquer outra combinação é `false`: falha fechada.
+async fn sso_directory_proves_identity(
+    state: &AppState,
+    org_id: Uuid,
+    issuer: &str,
+    subject: &str,
+    account_odoo_org: Option<Uuid>,
+    account_odoo_uid: Option<i32>,
+) -> Result<bool, ApiError> {
+    let Some(uid) = account_odoo_uid else {
+        return Ok(false);
+    };
+    if account_odoo_org != Some(org_id) || subject != uid.to_string() {
+        return Ok(false);
+    }
+    let odoo_url: Option<Option<String>> =
+        sqlx::query_scalar("SELECT odoo_url FROM organizations WHERE id = $1 AND odoo_enabled")
+            .bind(org_id)
+            .fetch_optional(&state.db)
+            .await?;
+    Ok(odoo_url
+        .flatten()
+        .is_some_and(|odoo_url| same_origin(&odoo_url, issuer)))
+}
+
+/// Esquema, anfitrião (sem distinguir maiúsculas) e porta iguais.
+fn same_origin(a: &str, b: &str) -> bool {
+    match (url::Url::parse(a), url::Url::parse(b)) {
+        (Ok(a), Ok(b)) => {
+            a.scheme() == b.scheme()
+                && a.host_str().map(str::to_ascii_lowercase)
+                    == b.host_str().map(str::to_ascii_lowercase)
+                && a.port_or_known_default() == b.port_or_known_default()
+        }
+        _ => false,
+    }
+}
 
 /// O que o callback SSO pode fazer com o email que o IdP afirmou.
 #[derive(Debug, PartialEq, Eq)]
@@ -1809,6 +2011,71 @@ async fn sso_enforced_for_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Lacuna 7 — o `next` do SSO só passa se for um caminho relativo desta
+    /// aplicação; tudo o resto ignora-se.
+    #[test]
+    fn sso_safe_next_accepts_only_relative_app_paths() {
+        for ok in [
+            "/",
+            "/#/r/abc-DEF_123",
+            "/#/r/abc?voice",
+            "/#/rooms",
+            "/#/r/x?voice=1&a=b",
+        ] {
+            assert_eq!(sso_safe_next(ok).as_deref(), Some(ok), "{ok}");
+        }
+        let enorme = format!("/#/r/{}", "a".repeat(SSO_NEXT_MAX_LEN));
+        for mau in [
+            "",
+            "//evil.com",
+            "//evil.com/#/r/abc",
+            "/\\evil.com",
+            "/\\/evil.com",
+            "https://evil.com",
+            "http:/evil.com",
+            "javascript:alert(1)",
+            "/javascript:alert(1)",
+            "#/r/abc",
+            "r/abc",
+            "/#//evil.com",
+            "/#/r/abc//x",
+            "/#/r/abc#x",
+            "/#/r/a b",
+            "/#/r/a\tb",
+            "/#/r/a\nb",
+            "/#/r/a\u{0}b",
+            "/#/r/%2F%2Fevil.com",
+            "/#/r/user@evil.com",
+            "/#/r/çé",
+            "/#/sso-complete?token=x",
+            "/#/sso-mfa?mfa_token=x",
+            enorme.as_str(),
+        ] {
+            assert_eq!(sso_safe_next(mau), None, "{mau:?}");
+        }
+        // No tecto exacto ainda passa: o limite é «até», não «abaixo de».
+        let no_tecto = format!("/#/r/{}", "a".repeat(SSO_NEXT_MAX_LEN - 5));
+        assert_eq!(no_tecto.len(), SSO_NEXT_MAX_LEN);
+        assert!(sso_safe_next(&no_tecto).is_some());
+    }
+
+    #[test]
+    fn sso_frontend_redirect_encodes_next_before_the_screen_params() {
+        assert_eq!(
+            sso_frontend_redirect("https://m.ao", "sso-complete", None, "token=t"),
+            "https://m.ao/#/sso-complete?token=t"
+        );
+        assert_eq!(
+            sso_frontend_redirect(
+                "https://m.ao",
+                "sso-complete",
+                Some("/#/r/abc?voice=1&x=y"),
+                "token=t"
+            ),
+            "https://m.ao/#/sso-complete?next=%2F%23%2Fr%2Fabc%3Fvoice%3D1%26x%3Dy&token=t"
+        );
+    }
 
     /// R130 — a regra de pertença do SSO, caso a caso.
     #[test]

@@ -30,11 +30,14 @@ export default function FormularioEntrada({
   onLogin,
   onDesafio,
   onEsqueci,
+  ssoNext = null,
 }: {
   onLogin: (u: User) => void
   onDesafio: (mfaToken: string) => void
   /** «Esqueci-me da palavra-passe» (E3). Sem ele, o link não aparece. */
   onEsqueci?: () => void
+  /** Para onde voltar depois do SSO (um link de sala) — ver `ssoDestino.ts`. */
+  ssoNext?: string | null
 }) {
   const { t } = useTranslation()
   const [modo, setModo] = useState<Modo>('entrar')
@@ -199,7 +202,7 @@ export default function FormularioEntrada({
             ) : (
               <p className="dx-muted auth-sso__nota">{t('auth.sso.disponivel', { dominio: sso.dominio })}</p>
             )}
-            <Button variant="primary" size="lg" block icon="key" onClick={() => sso.dominio && ssoRedirect(sso.dominio)}>
+            <Button variant="primary" size="lg" block icon="key" onClick={() => sso.dominio && ssoRedirect(sso.dominio, ssoNext)}>
               {t('auth.sso.botao')}
             </Button>
             {!sso.obrigatorio && <div className="dx-divider-or">{t('auth.entrar.ou')}</div>}
