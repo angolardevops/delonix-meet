@@ -21,8 +21,8 @@ Passar o Delonix Meet para o **Seiva** (backend) e o **dxjs** (frontend), sem pa
 
 | | Total | Migrado |
 |---|---|---|
-| Contextos do backend | 6, mais os canais de TV | canais de TV, em Seiva 0.7.0 |
-| Páginas | 29 | estado do serviço |
+| Contextos do backend | 6, mais os canais de TV | canais de TV e páginas de emissão, em Seiva 0.7.0 |
+| Páginas | 30 | estado do serviço, e a do espectador da emissão (nova) |
 
 ## Backend
 
@@ -30,7 +30,7 @@ Passar o Delonix Meet para o **Seiva** (backend) e o **dxjs** (frontend), sem pa
 |---|---|---|
 | B0 ✅ | piloto `tv_channel` nas cinco camadas | — |
 | B1 ✅ | subida de 0.2.3 para 0.7.0; as camadas de dentro só conhecem o `seiva-core` | — |
-| B2 | emissão com link próprio: contexto novo, com `UnitOfWork` | — |
+| B2 ✅ | emissão com link próprio: contexto novo. Sem `UnitOfWork`: cada operação é uma só instrução SQL | — |
 | B3 | `identity`: contas, sessões, MFA, passkeys, chaves de API | — |
 | B4 | `organization`: pertença, papéis, directório, SCIM | — |
 | B5 | `scheduling`, depois `content` | — |
@@ -47,7 +47,7 @@ A página dxjs vive dentro da moldura React por uma ilha (`web/src/dx/Island.tsx
 | Fase | Entrega | Depende de |
 |---|---|---|
 | F0 ✅ | ponte, kit mínimo, língua reactiva, página de estado | — |
-| F1 | página do espectador da emissão | B2 |
+| F1 ✅ | página do espectador da emissão | B2 |
 | F2 | restantes páginas públicas: termos, API, partilha, convite, verificação de email | — |
 | F3 | entrada, início, directório, calendário | nova versão do dxjs ([88](https://github.com/ngolacloud/dxjs/issues/88)), por causa do `portal()` |
 | F4 | gravações, telefonia, integrações, administração | — |

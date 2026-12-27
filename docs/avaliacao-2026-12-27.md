@@ -8,7 +8,7 @@ e o [levantamento de 2026-10-13](levantamento-2026-10-13-concorrencia-escala-sta
 1. **Para reuniões pequenas e médias, o produto está perto do Teams** e tem coisas que o Teams não tem: instala-se em casa do cliente, a IA corre localmente, e o telefone e o estúdio de emissão vêm no mesmo produto.
 2. **Não atende milhares de chamadas ao mesmo tempo.** A produção está configurada para cerca de 300 participantes nos servidores de media, e o relay de media (TURN) baixa isso para cerca de 150.
 3. **Uma sala de 40 com browsers reais ainda falha**: faltam 8 a 15 % dos vídeos (`B-12`). É o defeito mais urgente.
-4. **A emissão ao vivo só sai para fora** (YouTube, Facebook e outros). Não há link próprio. O caminho é curto e foi ensaiado hoje (secção 4).
+4. **A emissão ao vivo já tem link próprio**, ao mesmo tempo que o YouTube e os outros (secção 4). Falta-lhe a cache para muitos espectadores.
 5. Para vender a grandes empresas faltam sobretudo calendário Outlook/Google, SAML, retenção legal, canais de equipa e uma aplicação móvel de reuniões.
 
 ## 1. O que já funciona
@@ -90,26 +90,25 @@ Só depois faz sentido decidir se uma sala deve atravessar vários servidores. U
 
 ### Hoje
 
-O browser compõe e codifica. O servidor recebe um só sinal e lança **um processo por destino**, que copia o vídeo sem o recodificar. Se um destino cai, os outros continuam. Só aceita destinos RTMP: até 4 por emissão e 2 emissões por servidor.
+O browser compõe e codifica. O servidor recebe um só sinal e lança **um processo por destino**, que copia o vídeo sem o recodificar. Se um destino cai, os outros continuam. São até 4 destinos por emissão e 2 emissões por servidor.
 
-### O que falta
+**O link próprio está feito** (Seiva e dxjs). No Estúdio, «Criar link próprio» dá um endereço `…/#/live/<código>`, que serve para todas as emissões seguintes. Pode ser para quem tiver o link, sem conta, ou só para membros da organização. Provado de ponta a ponta com `web/e2e/directo-link-proprio.mjs`: um espectador sem conta viu a emissão a 1080p enquanto um receptor RTMP recebia, e continuou a ver quando o RTMP caiu.
 
-O link próprio é mais um destino, que escreve HLS em vez de RTMP. Ensaio de hoje, com os mesmos parâmetros do servidor, 1080p a 30 imagens, 24 segundos, uma fonte para os dois destinos:
+O link é mais um destino, que escreve HLS em vez de RTMP. Custo medido, com os mesmos parâmetros do servidor, 1080p a 30 imagens, 24 segundos, uma fonte para os dois destinos:
 
 | Destino | Resultado | CPU gasta em 24 s |
 |---|---|---|
 | Link próprio (HLS) | H.264 1920×1080 + AAC, reproduzível | 0,32 s (1,4 % de um core) |
 | RTMP (receptor local no lugar do YouTube) | H.264 1920×1080 + AAC, recebido por inteiro | 0,39 s (1,7 %) |
 
-**Não foi ensaiado** com o YouTube real, num leitor de telemóvel nem com muitos espectadores.
+**Não foi ensaiado** com o YouTube real, num telemóvel nem com muitos espectadores.
 
-### Como fica
+### O que falta
 
-1. No estúdio ou na sala, «Emitir ao vivo» cria um link `…/#/live/<nome>`: público, só para quem tem o link, ou só para a organização.
-2. YouTube, Facebook e outros ligam-se na mesma janela, como hoje.
-3. O espectador abre o link sem conta. Não ocupa lugar na sala nem no servidor de media.
-4. Os segmentos vão para o armazenamento de objectos, com cache à frente. É a cache que permite milhares de espectadores.
-5. No fim, a gravação fica no mesmo link.
+1. **Cache à frente dos segmentos.** O servidor já manda os cabeçalhos certos, mas nenhuma cache está configurada. É ela que permite milhares de espectadores.
+2. Rever a emissão no mesmo link depois de acabar.
+3. Uma segunda qualidade, mais baixa, e a contagem de espectadores.
+4. Emitir para o link a partir da sala. Hoje é só a partir do Estúdio.
 
 A 4,5 Mbps, **mil espectadores são 4,5 Gbps**. Sem cache ou CDN, a rede é o limite, não o servidor. Uma segunda qualidade mais baixa ajuda muito em redes móveis, mas obriga a recodificar.
 
@@ -120,7 +119,7 @@ Uma sala com cifra ponta a ponta continua a não poder emitir. É uma recusa de 
 | Passo | O que se entrega | Como se sabe que está feito |
 |---|---|---|
 | 1 | `B-12` corrigido | sala de 40 com simulcast, 98 % dos vídeos, três vezes seguidas |
-| 2 | Link próprio de emissão, feito já em Seiva e dxjs | link e YouTube ao mesmo tempo, com um a cair sem levar o outro |
+| 2 ✅ | Link próprio de emissão, feito já em Seiva e dxjs | link e YouTube ao mesmo tempo, com um a cair sem levar o outro |
 | 3 | Relay múltiplo, colocação por carga, composição à parte | 1 000 participantes medidos |
 | 4 | Calendário, SAML, MFA obrigatória, retenção legal | cada um com um teste de ponta a ponta |
 | 5 | Canais de equipa e aplicação móvel | — |

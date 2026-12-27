@@ -136,6 +136,7 @@ fn parts() -> Vec<utoipa::openapi::OpenApi> {
         crate::tv_broadcasts::ApiDoc::openapi(),
         crate::tv_capture::ApiDoc::openapi(),
         crate::broadcast::ApiDoc::openapi(),
+        crate::live_pages::ApiDoc::openapi(),
         crate::studio::ApiDoc::openapi(),
         crate::signaling::ApiDoc::openapi(),
         crate::studio_docs::ApiDoc::openapi(),

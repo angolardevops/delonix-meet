@@ -161,6 +161,14 @@ jobs:
         working-directory: .
         run: node web/e2e/estado-dxjs.mjs
 
+      # Ver uma emissão pelo link próprio: HLS a sério, escrito por um ffmpeg com
+      # os argumentos do servidor. Precisa do ffmpeg e de mais nada.
+      - name: Página da emissão ao vivo em dxjs (HLS, reinício, fim e CSP)
+        working-directory: .
+        run: |
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; }
+          node web/e2e/live-dxjs.mjs
+
       # A cena de marca mede-se por PIXÉIS, e é a única forma de a medir: a
       # geometria tem testes puros, mas o `drawImage` e o texto da faixa só se
       # observam no canvas que saiu. Sem servidor nem conta, pelo mesmo

@@ -718,6 +718,12 @@
   text-underline-offset: 2px;
   cursor: pointer;
 }
+.st-dest__edit:first-child {
+  margin-left: 0;
+}
+.st-dest__edit:last-child {
+  margin-left: auto;
+}
 .st-dest__edit:hover:not(:disabled),
 .st-dest__edit:focus-visible {
   color: var(--text);

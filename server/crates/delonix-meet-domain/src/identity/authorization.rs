@@ -226,8 +226,9 @@ impl Capability {
                 "broadcast.go_live",
                 B,
                 "Pôr canais no ar",
-                "pedir e parar emissões de um canal (separada de preparar o canal)",
+                "pedir e parar emissões de um canal, e emitir numa página própria (separada de preparar o canal)",
                 &[
+                    "/api/orgs/{org_id}/live-pages",
                     "POST /api/orgs/{org_id}/tv/channels/{channel_id}/broadcasts",
                     "POST /api/orgs/{org_id}/tv/channels/{channel_id}/broadcasts/{broadcast_id}/stop",
                 ],

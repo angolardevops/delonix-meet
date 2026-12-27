@@ -16,7 +16,7 @@
  *
  * Este módulo é puro: o que fala com a rede é o `Studio`.
  */
-import type { StreamDestination, StreamKind } from '../api'
+import type { LivePage, StreamDestination, StreamKind } from '../api'
 import type { Destino } from './directo'
 
 /**
@@ -43,6 +43,14 @@ export function deDestinoGuardado(d: StreamDestination): Destino {
     rotulo: d.label,
   }
 }
+
+/** A página própria, como mais um destino da emissão. */
+export function deLivePage(p: LivePage): Destino {
+  return { url: '', chave: '', rotulo: p.title, page: { id: p.id, slug: p.slug, visibility: p.visibility } }
+}
+
+/** O endereço que se partilha. */
+export const linkDaPagina = (slug: string, origem = location.origin): string => `${origem}/#/live/${slug}`
 
 /**
  * O que fazer no servidor quando um destino é editado no diálogo.
@@ -94,8 +102,15 @@ export function accaoDeGuardar(antes: Destino | undefined, agora: Destino): Acca
  * Um destino tem chave se foi escrita agora OU se o servidor a guarda. Sem
  * isto, um destino carregado do servidor lia-se como «sem chave» e o botão «ir
  * para o ar» ficava desligado com tudo configurado.
+ * A página própria não tem chave nenhuma: está sempre pronta.
  */
-export const temChave = (d: Destino): boolean => !!d.chave.trim() || !!d.temChaveGuardada
+export const temChave = (d: Partial<Destino> & Pick<Destino, 'chave'>): boolean =>
+  !!d.page || !!d.chave.trim() || !!d.temChaveGuardada
+
+/** Em que lugar da emissão vai o destino `i` do ecrã — é por ele que o servidor
+ *  o trata. Os que não têm chave não vão, e deslocavam os seguintes. */
+export const lugarNaEmissao = (destinos: readonly Destino[], i: number): number =>
+  temChave(destinos[i]) ? destinos.slice(0, i).filter(temChave).length : -1
 
 /**
  * Os destinos que VÃO AO AR, dado o que o ecrã tem. É a mesma regra do
