@@ -161,6 +161,12 @@ jobs:
         working-directory: .
         run: node web/e2e/estado-dxjs.mjs
 
+      # Termos, API, partilha, prova de email, reposição da palavra-passe e
+      # convite: as respostas do servidor são de faz-de-conta, o browser não.
+      - name: Páginas públicas em dxjs (respostas, segredos fora do URL, línguas e CSP estrita)
+        working-directory: .
+        run: node web/e2e/publicas-dxjs.mjs
+
       # Ver uma emissão pelo link próprio: HLS a sério, escrito por um ffmpeg com
       # os argumentos do servidor. Precisa do ffmpeg e de mais nada.
       - name: Página da emissão ao vivo em dxjs (HLS, reinício, fim e CSP)
