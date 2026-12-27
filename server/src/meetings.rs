@@ -983,6 +983,13 @@ pub(crate) async fn on_room_emptied(state: Arc<AppState>, room_id: Uuid) {
     .flatten();
     let Some(meeting) = meeting else { return };
 
+    if let Err(e) = sqlx::query("UPDATE meetings SET ended_at = now() WHERE id = $1")
+        .bind(meeting.id)
+        .execute(&state.db)
+        .await
+    {
+        tracing::warn!(meeting_id = %meeting.id, error = %e, "a hora do fim da reunião não ficou gravada");
+    }
     fire_meeting_ended(&state, &meeting).await;
     reenfileira_mom_se_encalhada(&state, meeting.id).await;
 }
@@ -1424,6 +1431,30 @@ pub async fn minutes(
     }))
 }
 
+/// O que fazer a uma acta que chega quando já pode haver outra.
+#[derive(Debug, PartialEq, Eq)]
+enum Acta {
+    /// Traz mais da reunião do que a que havia: fica, e resume-se de novo.
+    Nova,
+    /// A mesma transcrição com outra acta: fica a acta, o resumo não se repete.
+    Corrigida,
+    /// Traz menos: fica a que havia.
+    ADeAntes,
+}
+
+/// Cada participante grava, ao sair, o que o SEU browser ouviu. Fica a mais
+/// longa: gravar sempre a última trocava a reunião inteira pelos dez minutos de
+/// quem entrou tarde.
+fn que_acta_fica(antes: &str, agora: &str) -> Acta {
+    if antes == agora {
+        Acta::Corrigida
+    } else if agora.chars().count() >= antes.chars().count() {
+        Acta::Nova
+    } else {
+        Acta::ADeAntes
+    }
+}
+
 /// Guarda as MoM (notas AI) numa reunião. Dono ou convidado podem guardar.
 #[utoipa::path(
     put, path = "/api/meetings/{meeting_id}/minutes", tag = "meetings",
@@ -1479,12 +1510,44 @@ async fn store_minutes(
     // ficava a ver para sempre uma reunião sem ata final. Agora o pedido é uma
     // linha na fila, e ou fica com a ata ou com nenhuma.
     let mut tx = state.db.begin().await?;
-    sqlx::query("UPDATE meetings SET minutes = $1, transcript = $2 WHERE id = $3")
-        .bind(minutes.chars().take(200_000).collect::<String>())
-        .bind(transcript.chars().take(200_000).collect::<String>())
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    let minutes: String = minutes.chars().take(200_000).collect();
+    let transcript: String = transcript.chars().take(200_000).collect();
+    let antes: String =
+        sqlx::query_scalar("SELECT transcript FROM meetings WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    match que_acta_fica(&antes, &transcript) {
+        // Quem sai a meio grava o que ouviu até ali; quem fica até ao fim ouviu
+        // mais. O resumo feito com a parte de um deixa de valer: apaga-se a
+        // marca, e larga-se a trava, para que uma geração a decorrer com o texto
+        // antigo seja descartada (`grava_ata_e_avisa` escreve só com a sua).
+        Acta::Nova => {
+            sqlx::query(
+                "UPDATE meetings SET minutes = $1, transcript = $2, minutes_ai_at = NULL,
+                        mom_running_at = NULL
+                  WHERE id = $3",
+            )
+            .bind(&minutes)
+            .bind(&transcript)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        // A mesma transcrição: alguém corrigiu a acta à mão.
+        Acta::Corrigida => {
+            sqlx::query("UPDATE meetings SET minutes = $1 WHERE id = $2")
+                .bind(&minutes)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        Acta::ADeAntes => {
+            tracing::debug!(meeting_id = %id, "acta: já há uma com mais da reunião");
+            tx.commit().await?;
+            return Ok(StatusCode::NO_CONTENT);
+        }
+    }
     crate::ai::enqueue_mom_summary(&mut tx, id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)

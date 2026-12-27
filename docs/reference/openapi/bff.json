@@ -3852,6 +3852,59 @@
         ],
         "type": "object"
       },
+      "EntryReq": {
+        "additionalProperties": false,
+        "properties": {
+          "origin": {
+            "description": "A origem de quem entregou o bilhete, como o browser a disse à página.",
+            "type": "string"
+          },
+          "ticket": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket",
+          "origin"
+        ],
+        "type": "object"
+      },
+      "EntryResp": {
+        "properties": {
+          "expires_in": {
+            "description": "Validade do token, em segundos.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "ice_servers": {
+            "description": "A mesma forma do `/api/ice-servers`.",
+            "type": "object"
+          },
+          "room": {
+            "$ref": "#/components/schemas/Room"
+          },
+          "room_token": {
+            "description": "JWT de sala (`typ = room`, `embed = true`).",
+            "type": "string"
+          },
+          "scheduled": {
+            "description": "Há uma reunião marcada nesta sala.",
+            "type": "boolean"
+          },
+          "user": {
+            "$ref": "#/components/schemas/EntryUser"
+          }
+        },
+        "required": [
+          "room",
+          "room_token",
+          "expires_in",
+          "user",
+          "scheduled",
+          "ice_servers"
+        ],
+        "type": "object"
+      },
       "EntryRules": {
         "properties": {
           "approved_domains": {
@@ -3920,6 +3973,22 @@
           "approved_domains",
           "suspend_on_odoo_exit",
           "external_guest_ttl_hours"
+        ],
+        "type": "object"
+      },
+      "EntryUser": {
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "username"
         ],
         "type": "object"
       },
@@ -15420,6 +15489,47 @@
         "summary": "Usa o token do email. **Pública**: o link pode abrir-se noutro aparelho.",
         "tags": [
           "users"
+        ]
+      }
+    },
+    "/api/entry": {
+      "post": {
+        "operationId": "redeem",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EntryReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EntryResp"
+                }
+              }
+            },
+            "description": ""
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "bilhete inexistente, já usado, vencido ou de outra origem"
+          }
+        },
+        "summary": "Troca o bilhete por um token da sala. A credencial É o bilhete: 256 bits,\nuso único, 60 segundos. Inexistente, usado, vencido ou de outra origem dão\na mesma resposta.",
+        "tags": [
+          "rooms"
         ]
       }
     },
