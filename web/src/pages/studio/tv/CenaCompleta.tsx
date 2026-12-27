@@ -11,6 +11,7 @@
  */
 import { FormEvent, PointerEvent as ReactPointerEvent, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { temChave } from '../../../studio/destinosGuardados'
 import { teclaDeSobreposicao } from '../../../studio/tv/atalhos'
 import { SOBREPOSICOES_DA_MESA } from '../../../studio/tv/macros'
 import { fontePrincipal, planoDe } from '../../../studio/tv/mesa'
@@ -267,7 +268,7 @@ export default function CenaCompleta({ s, c }: PropsDoEcra) {
                 {c.destinos.map((d, i) => (
                   <li key={i}>
                     <span>{d.rotulo || d.url || t('tv.cena.destinoN', { n: i + 1 })}</span>
-                    <span>{!d.chave.trim() ? t('tv.cena.semChave') : noAr ? t('tv.cena.noAr') : c.directo.fase === 'a-ligar' ? t('tv.cena.aLigar') : t('tv.cena.pronto')}</span>
+                    <span>{!temChave(d) ? t('tv.cena.semChave') : noAr ? t('tv.cena.noAr') : c.directo.fase === 'a-ligar' ? t('tv.cena.aLigar') : t('tv.cena.pronto')}</span>
                   </li>
                 ))}
               </ul>

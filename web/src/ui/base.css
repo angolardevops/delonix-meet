@@ -199,6 +199,7 @@ textarea {
   border-bottom: 1px solid var(--border);
 }
 .dx-card__title {
+  margin: 0;
   font-size: 13px;
   font-weight: 600;
 }
@@ -734,6 +735,9 @@ textarea {
   background-size: 200% 100%;
   animation: dx-shimmer 1.4s linear infinite;
 }
+.dx-skeleton--line {
+  height: 16px;
+}
 @keyframes dx-shimmer {
   to {
     background-position: -200% 0;
@@ -962,4 +966,10 @@ textarea {
 .dx-menu__check.is-on {
   border-color: var(--accent);
   background: var(--accent);
+}
+
+/* O anfitrião de uma ilha dxjs (`dx/Island.tsx`) não conta para a disposição:
+   os filhos comportam-se como filhos directos da moldura React. */
+.dx-island {
+  display: contents;
 }

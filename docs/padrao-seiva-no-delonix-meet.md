@@ -47,7 +47,7 @@ ADR-0004 e ADR-0006. O mapa é este:
 | Camada Seiva | Onde vive no Delonix Meet | Crate | Camada do `check-crate-deps.sh` |
 |---|---|---|---|
 | `domain` | entidade, regras de forma e **portos** de saída | `delonix-meet-domain` | 2 |
-| `facade` | o contrato: trait `#[seiva::facade]`, DTOs de fio, esquema OpenAPI | **`delonix-meet-facade`** (novo) | 1 |
+| `facade` | o contrato: trait `#[seiva_core::facade]`, DTOs de fio, esquema OpenAPI | **`delonix-meet-facade`** (novo) | 1 |
 | `application` | os casos de uso sobre os portos | **`delonix-meet-application`** (novo) | 3 |
 | `infrastructure` | o adaptador Postgres dos portos | `delonix-meet-store` | 3 |
 | `interface` | o bordo HTTP (axum, autorização, estados) | `server/src/<contexto>.rs` | monólito |
@@ -65,9 +65,9 @@ Postgres.
 ### O que cada camada pode e não pode conhecer
 
 ```
-core ◄── facade ──► seiva, utoipa          (contrato: sem axum, sem sqlx, sem domínio)
+core ◄── facade ──► seiva-core, utoipa         (contrato: sem axum, sem sqlx, sem domínio)
 core ◄── domain                             (entidade, regras, PORTOS: sem IO)
-core, domain, facade ◄── application ──► seiva-ports   (casos de uso: sem IO)
+core, domain, facade ◄── application ──► seiva-core    (casos de uso: sem IO)
 core, domain ◄── store ──► sqlx             (adaptador: sem axum)
 todos ◄── server/src                        (bordo HTTP: axum, utoipa, extractors)
 ```
@@ -95,26 +95,27 @@ composição, nunca dentro de um handler.
 
 ## 3. O que do Seiva entrou, e o que não entrou
 
-O Seiva está em **0.2.3** no crates.io, publicado a 2026-11-28. Medimos se o
-repositório estava à frente da publicação: para os oito crates que nos
-interessam (`seiva`, `seiva-macros`, `seiva-http`, `seiva-contract`,
-`seiva-ports`, `seiva-identity`, `seiva-cqrs`, `seiva-openapi`) o conteúdo da
-etiqueta `v0.2.3` é **idêntico, ficheiro a ficheiro**, ao `HEAD` do repositório.
-Não há nada por publicar que nos sirva.
+O Seiva está em **0.7.0** no crates.io (2026-12-26), e é essa que usamos, com
+versão fixa (`=0.7.0`) e não por git: uma dependência git tirava o `cargo vendor`,
+as construções sem rede e o `cargo-deny`.
 
-> **Decisão: crates.io com versão fixa (`=0.2.3`), não git.** Uma dependência
-> git tirava o `cargo vendor`, as construções sem rede e o `cargo-deny`, e não
-> trazia uma única linha a mais.
+Desde a 0.6 o framework são quatro crates. As camadas de dentro (`facade`,
+`application`) e o monólito dependem só do **`seiva-core`**, que não faz IO. O crate
+`seiva` traz o axum, por isso o `check-crate-deps.sh` proíbe-o nessas camadas; entra
+apenas nos testes, para a sentinela do bordo HTTP.
+
+> A subida de 0.2.3 para 0.7.0 (2026-12-27) mudou só nomes de crates e caminhos de
+> `use`. Nenhuma regra, rota ou resposta mudou.
 
 ### Entrou
 
 | Peça | Para quê | Prova |
 |---|---|---|
-| `#[seiva::facade]` | o contrato de um contexto e a **permissão de cada método**, no código | `delonix-meet-facade/src/tv_channel.rs` |
-| `seiva::contract::Facade` / `DESCRIPTOR` | o bordo HTTP lê a permissão do descritor em vez de repetir a cadeia | `tv_channels.rs::declared_capability` |
-| `seiva_ports::AuditSink` | a trilha como porto; o caso de uso não conhece a tabela | `application/src/tv_channel.rs` |
-| `seiva_ports::IdGenerator` | ids injectados; um teste prevê a sequência | idem |
-| `seiva-testing` | duplos em memória dos portos | testes do `application` |
+| `#[seiva_core::facade]` | o contrato de um contexto e a **permissão de cada método**, no código | `delonix-meet-facade/src/tv_channel.rs` |
+| `seiva_core::contract::Facade` / `DESCRIPTOR` | o bordo HTTP lê a permissão do descritor em vez de repetir a cadeia | `tv_channels.rs::declared_capability` |
+| `seiva_core::ports::AuditSink` | a trilha como porto; o caso de uso não conhece a tabela | `application/src/tv_channel.rs` |
+| `seiva_core::ports::IdGenerator` | ids injectados; um teste prevê a sequência | idem |
+| `seiva_core::testing` | duplos em memória dos portos | testes do `application` |
 
 O `#[requires(..)]` é **obrigatório**: um método de facade sem permissão
 declarada (nem `#[public]`) é **erro de compilação**. É a melhor peça do Seiva
@@ -123,8 +124,8 @@ de 2026-09-16 mediu.
 
 ### Não entrou (e porquê, medido)
 
-**`#[seiva::controller]` e o bordo HTTP do `seiva-http`.** Não servem este
-produto hoje. Numa sonda compilada contra o Seiva 0.2.3:
+**`#[seiva::controller]` e o bordo HTTP do `seiva`.** Não servem este
+produto hoje. Numa sonda compilada contra o Seiva 0.2.3 (e repetida na 0.7.0, em `tests/seiva_controller.rs`, com o mesmo resultado):
 
 ```
 POST /v1/things              → 403  application/problem+json
@@ -150,11 +151,12 @@ Três incompatibilidades, nenhuma delas um defeito do Seiva — são escolhas de
 Adoptá-lo hoje mudava o documento OpenAPI — exactamente o que o portão da §1
 proíbe. O que fizemos em vez disso é o que o próprio Seiva documenta como
 «the hand-written equivalent» do macro: o router à mão, com a permissão lida do
-descritor. **Quando o Seiva deixar o caminho e o envelope serem configuráveis,
+descritor. **A [ADR 0065](https://github.com/ngolacloud/seiva/blob/main/docs/adr/0065-http-verbs-and-nested-paths.md) do Seiva resolve o primeiro ponto (aceite a 2026-12-27, por
+construir). Quando o caminho e o envelope forem configuráveis,
 esta camada passa a ser gerada e nada por baixo dela muda** — é esse o valor de
 ter separado.
 
-**`seiva_ports::UnitOfWork`.** Ficou de fora do B0: o caso de uso do piloto é de
+**`seiva_core::ports::UnitOfWork`.** Ficou de fora do B0: o caso de uso do piloto é de
 uma instrução por operação e não precisa de transacção, e um adaptador
 `UnitOfWork` sobre o `sqlx` é trabalho da fase B3 (fila durável, ADR 0034).
 O primeiro contexto com duas escritas numa operação traz este porto consigo.
@@ -183,7 +185,7 @@ organizações e uma capacidade nomeada.
 |---|---|---|
 | `server/src/tv_channels.rs` | 466 linhas: SQL, regras, auditoria, HTTP | 300 linhas: HTTP, autorização e composição |
 | Regras de forma | `delonix-meet-domain` (já lá estavam) | + entidade, comandos validados e **portos** |
-| Contrato | implícito nos handlers | `#[seiva::facade]`, com a permissão declarada |
+| Contrato | implícito nos handlers | `#[seiva_core::facade]`, com a permissão declarada |
 | Casos de uso | nenhum (estavam no handler) | `delonix-meet-application`, testável sem Postgres |
 | SQL | nos handlers | `delonix-meet-store::content::tv_channel` |
 | OpenAPI | 5 operações | **as mesmas 5, byte a byte** |
@@ -202,9 +204,8 @@ server/src/lib.rs                                              INALTERADO — as
 
 ### O `Caller`: porque não usamos o `Ctx` do Seiva
 
-O `seiva_http::Ctx` traz um `Principal` com **um** inquilino e vive no
-`seiva-http`, que arrasta o axum para dentro de um crate de contrato. Aqui
-definimos o nosso, em `delonix-meet-facade`:
+O `seiva_core::wire::Ctx` traz um `Principal` com **um** inquilino, e aqui
+uma pessoa pertence a várias organizações. Por isso definimos o nosso, em `delonix-meet-facade`:
 
 ```rust
 pub struct Caller { user_id: Uuid, org_id: Uuid }   // campos privados
@@ -245,7 +246,7 @@ conferencing → telephony.
 2. **`facade`** — um módulo em `delonix-meet-facade`: os DTOs de fio **com os
    mesmos nomes, campos, ordem, atributos `serde`/`utoipa` e comentários de
    documentação que já tinham** (o nome do esquema e a descrição vão para o
-   OpenAPI), e o trait `#[seiva::facade]` com `#[requires(..)]` em cada método.
+   OpenAPI), e o trait `#[seiva_core::facade]` com `#[requires(..)]` em cada método.
 3. **`application`** — um módulo em `delonix-meet-application` que implementa o
    trait. Aqui mora toda a decisão: que erro, que código, `404` ou `409`, o que
    se audita. Testes com duplos, **sem Postgres**.

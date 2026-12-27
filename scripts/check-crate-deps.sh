@@ -24,15 +24,17 @@ cd "$(dirname "$0")/.."
 exec python3 - <<'PYEOF'
 import glob, re, sys, tomllib
 
-IO = {'sqlx', 'axum', 'tonic', 'reqwest', 'redis', 'webrtc', 'tokio-tungstenite', 'hyper', 'tower', 'tower-http', 'openidconnect'}
+IO = {'sqlx', 'axum', 'tonic', 'reqwest', 'redis', 'webrtc', 'tokio-tungstenite', 'hyper', 'tower', 'tower-http', 'openidconnect',
+      # O crate `seiva` traz o axum e o servidor; as camadas de dentro usam o `seiva-core`.
+      'seiva'}
 
 # nome -> (camada, dependências externas proibidas)
 # Camada: um crate só pode depender de crates `delonix-meet-*` de camada MENOR.
 REGRAS = {
     'delonix-meet-core':         (0, IO | {'tokio'}),
     'delonix-meet-protocol':     (1, IO - {'tonic'}),
-    # Camada `facade` do Seiva: o CONTRATO (trait `#[seiva::facade]` + DTOs de
-    # fio + esquema OpenAPI). Conhece o `seiva` e o `utoipa`; não conhece o
+    # Camada `facade` do Seiva: o CONTRATO (trait `#[seiva_core::facade]` + DTOs de
+    # fio + esquema OpenAPI). Conhece o `seiva-core` e o `utoipa`; não conhece o
     # domínio nem transporte nenhum.
     'delonix-meet-facade':       (1, IO),
     'delonix-meet-domain':       (2, IO),

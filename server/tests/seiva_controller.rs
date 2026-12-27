@@ -24,9 +24,9 @@
 
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
-use seiva::{facade, WireSchema};
-use seiva_contract::Problem;
-use seiva_http::Ctx;
+use seiva_core::wire::Ctx;
+use seiva_core::wire::Problem;
+use seiva_core::{facade, WireSchema};
 use tower::ServiceExt;
 
 #[derive(Debug, Clone, WireSchema, serde::Deserialize)]
@@ -34,8 +34,8 @@ pub struct CreateThing {
     pub name: String,
 }
 
-impl seiva_http::Validate for CreateThing {
-    fn validate(&self) -> Result<(), seiva_http::ValidationError> {
+impl seiva_core::wire::Validate for CreateThing {
+    fn validate(&self) -> Result<(), seiva_core::wire::ValidationError> {
         Ok(())
     }
 }

@@ -9,4 +9,5 @@
 
 #![forbid(unsafe_code)]
 
+pub mod live_page;
 pub mod tv_channel;

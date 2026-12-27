@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { DirectCall, voicePhase } from './voiceCall'
+import { DirectCall, voicePhase } from './directCall'
 
 const out = (p: Partial<DirectCall> = {}): DirectCall => ({
   room_code: 'abc-def-ghi',

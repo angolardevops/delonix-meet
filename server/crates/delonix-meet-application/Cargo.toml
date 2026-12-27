@@ -13,7 +13,7 @@ delonix-meet-domain = { path = "../delonix-meet-domain" }
 delonix-meet-facade = { path = "../delonix-meet-facade" }
 # Os portos transversais do framework: `AuditSink` (quem fez o quê) e
 # `IdGenerator` (ids injectados, para um teste os poder prever).
-seiva-ports = "=0.2.3"
+seiva-core = "=0.7.0"
 async-trait = "0.1"
 serde.workspace = true
 uuid.workspace = true
@@ -23,4 +23,4 @@ chrono.workspace = true
 tokio = { version = "1", features = ["rt", "macros"] }
 # Os duplos em memória dos portos do framework: um caso de uso testa-se sem
 # servidor, sem corretor e sem base de dados.
-seiva-testing = "=0.2.3"
+seiva-core = { version = "=0.7.0", features = ["testing"] }
