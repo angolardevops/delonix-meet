@@ -10,6 +10,10 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@dxjs/component": "https://github.com/ngolacloud/dxjs/releases/download/v1.5.0/dxjs-component-1.5.0.tgz",
+    "@dxjs/core": "https://github.com/ngolacloud/dxjs/releases/download/v1.5.0/dxjs-core-1.5.0.tgz",
+    "@dxjs/dom": "https://github.com/ngolacloud/dxjs/releases/download/v1.5.0/dxjs-dom-1.5.0.tgz",
+    "@dxjs/transport": "https://github.com/ngolacloud/dxjs/releases/download/v1.5.0/dxjs-transport-1.5.0.tgz",
     "@fontsource/archivo": "^5.3.0",
     "@fontsource/archivo-black": "^5.3.0",
     "@fontsource/dm-mono": "^5.3.0",

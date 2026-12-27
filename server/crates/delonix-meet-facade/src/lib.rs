@@ -1,7 +1,7 @@
 //! Camada `facade` — o contrato público de cada contexto (modelo de cinco
 //! camadas do Seiva; ver `docs/padrao-seiva-no-delonix-meet.md`).
 //!
-//! Um `#[seiva::facade]` é um trait anotado: cada método declara, no código, a
+//! Um `#[seiva_core::facade]` é um trait anotado: cada método declara, no código, a
 //! permissão que exige (`#[requires("…")]`), e o macro gera um DESCRITOR que o
 //! bordo HTTP lê em vez de repetir a cadeia à mão. Uma permissão esquecida é
 //! erro de compilação, não um buraco.

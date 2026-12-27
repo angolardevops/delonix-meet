@@ -31,7 +31,7 @@ use axum::{
 };
 use delonix_meet_core::{DomainError, ErrorKind};
 use delonix_meet_domain::identity::authorization::{Capability, ResourceScope};
-use seiva::contract::Facade;
+use seiva_core::contract::Facade;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -49,9 +49,9 @@ use crate::{auth::AuthUser, error::ApiError, AppState};
 /// caso de uso recebe-o por porto só para um teste poder prever a sequência.
 struct Uuids;
 
-impl seiva::ports::IdGenerator for Uuids {
-    fn new_id(&self) -> seiva::ports::Id {
-        seiva::ports::Id(*Uuid::new_v4().as_bytes())
+impl seiva_core::ports::IdGenerator for Uuids {
+    fn new_id(&self) -> seiva_core::ports::Id {
+        seiva_core::ports::Id(*Uuid::new_v4().as_bytes())
     }
 }
 
@@ -63,8 +63,11 @@ struct Trilha {
 }
 
 #[async_trait::async_trait]
-impl seiva::ports::AuditSink for Trilha {
-    async fn record(&self, entry: &seiva::ports::AuditEntry) -> seiva::ports::PortResult<()> {
+impl seiva_core::ports::AuditSink for Trilha {
+    async fn record(
+        &self,
+        entry: &seiva_core::ports::AuditEntry,
+    ) -> seiva_core::ports::PortResult<()> {
         let org = entry.tenant.as_deref().and_then(|t| t.parse().ok());
         let actor: Uuid = entry.actor.parse()?;
         let detail = entry

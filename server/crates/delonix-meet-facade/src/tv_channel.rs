@@ -5,7 +5,7 @@
 
 use chrono::{DateTime, Utc};
 use delonix_meet_core::{page::PageRequest, DomainError};
-use seiva::facade;
+use seiva_core::facade;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
@@ -157,7 +157,7 @@ pub const NOT_FOUND: &str = "tv.channel.not_found";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seiva::contract::Facade;
+    use seiva_core::contract::Facade;
 
     /// O descritor é o que o bordo HTTP lê: se uma permissão mudar aqui, muda
     /// no guarda sem ninguém ter de se lembrar do segundo sítio.
