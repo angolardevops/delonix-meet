@@ -8,6 +8,7 @@ import { useTranslation } from 'react-i18next'
 import type { Fonte } from '../../../room/compositor'
 import Cronometro from '../../../studio/Cronometro'
 import type { CompositorDeAula } from '../../../studio/compositor'
+import { temChave } from '../../../studio/destinosGuardados'
 import type { Destino, EstadoDoDirecto } from '../../../studio/directo'
 import type { FonteDaMesa } from '../../../studio/tv/fontes'
 import { tallyDe } from '../../../studio/tv/mesa'
@@ -55,7 +56,7 @@ export function SelosDoAr({
   const gravando = c.gravacao.estado !== 'parado'
   const noAr = c.directo.fase === 'no-ar'
   const desde = c.directo.fase === 'no-ar' ? c.directo.desde : 0
-  const comChave = c.destinos.filter((d) => d.chave.trim()).length
+  const comChave = c.destinos.filter(temChave).length
   return (
     <>
       {(gravando || noAr) && (

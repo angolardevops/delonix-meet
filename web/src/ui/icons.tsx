@@ -145,6 +145,9 @@ const P: Record<string, string> = {
 
 export type IconName = keyof typeof P
 
+/** O traço de um ícone, para quem o desenha sem React (`dx/kit.ts`). */
+export const iconPath = (name: IconName): string => P[name]
+
 export function Icon({
   name,
   size,

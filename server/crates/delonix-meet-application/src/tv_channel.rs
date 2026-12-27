@@ -14,7 +14,7 @@ use delonix_meet_facade::tv_channel::{
     CreateTvChannelReq, TvChannel, TvChannelPage, TvChannels, UpdateTvChannelReq, NOT_FOUND,
 };
 use delonix_meet_facade::Caller;
-use seiva_ports::{AuditEntry, AuditSink, IdGenerator};
+use seiva_core::ports::{AuditEntry, AuditSink, IdGenerator};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -250,7 +250,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use seiva_testing::{RecordingAuditSink, SequenceIdGenerator};
+    use seiva_core::testing::{RecordingAuditSink, SequenceIdGenerator};
     use std::sync::Mutex;
 
     /// Repositório em memória: só guarda e devolve, sem uma regra sua. As

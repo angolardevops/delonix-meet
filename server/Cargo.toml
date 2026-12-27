@@ -36,13 +36,11 @@ delonix-meet-store = { path = "crates/delonix-meet-store" }
 # `docs/padrao-seiva-no-delonix-meet.md`): o contrato e os casos de uso.
 delonix-meet-facade = { path = "crates/delonix-meet-facade" }
 delonix-meet-application = { path = "crates/delonix-meet-application" }
-# O framework (ADR do plano `docs/plano-reescrita-seiva-dxjs.md`, fase B0).
-# Versão FIXA do crates.io: a 0.2.3 é, ficheiro a ficheiro, a etiqueta `v0.2.3`
-# do repositório do Seiva para os crates que usamos — não há nada por publicar
-# que nos sirva, e uma dependência git tiraria o `cargo vendor` e as
-# construções sem rede. `default-features = false` desliga o `dorm`: a camada
-# de dados deste produto é o sqlx do `delonix-meet-store`.
-seiva = { version = "=0.2.3", default-features = false }
+# O núcleo do framework (`docs/plano-reescrita-seiva-dxjs.md`): o descritor das
+# facades e os portos. Versão FIXA do crates.io, não git: mantém o `cargo vendor`
+# e as construções sem rede. É só o `seiva-core`, sem IO nem transporte; o crate
+# `seiva` traz o axum e só entra nos testes.
+seiva-core = "=0.7.0"
 # Traits com métodos `async` usados como `dyn`: as portas da telefonia
 # (`domain::telephony::ports`, ADR-0009) e a política de admissão do UA SIP da
 # ponte (`phone_bridge::sip::BridgeAdmission`, ADR-0010).
@@ -193,10 +191,9 @@ hickory-resolver = { version = "0.26.3", default-features = false, features = ["
 # Sonda do bordo HTTP do Seiva (`tests/seiva_controller.rs`): fixa o caminho e o
 # envelope que o `#[seiva::controller]` gera hoje, para o teste falhar no dia em
 # que mudarem e a decisão do §3 de `docs/padrao-seiva-no-delonix-meet.md` possa
-# ser revista. SÓ de teste — o `seiva-http` traz o axum do Seiva e não entra em
-# nenhum binário nosso.
-seiva-http = "=0.2.3"
-seiva-contract = "=0.2.3"
+# ser revista. SÓ de teste — o `seiva` traz o axum e, pela feature `http`, o
+# `aws-lc-sys` (ngolacloud/seiva#283); não entra em nenhum binário nosso.
+seiva = { version = "=0.7.0", default-features = false, features = ["http"] }
 tokio-tungstenite = "0.24"
 # Testes de integração em tests/: `#[sqlx::test]` dá a cada teste uma base
 # própria, migrada, no Postgres de DATABASE_URL.
