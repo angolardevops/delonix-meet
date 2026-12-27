@@ -687,6 +687,9 @@ textarea {
   font-weight: 600;
   font-size: 13px;
 }
+.dx-empty__text {
+  max-width: 420px;
+}
 .dx-empty .dx-icon {
   width: 22px;
   height: 22px;
