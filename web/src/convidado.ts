@@ -13,6 +13,7 @@
  * preenchido da próxima vez — é uma conveniência, não um estado.
  */
 import { currentUser, guestJoin, iceServers, joinRoom, type GuestJoinOk, type GuestRoomView, type Room } from './api'
+import { aPonte, embebida } from './embebida'
 import { fonteDe, salaDaFonte } from './fonteDoEstudio'
 
 export interface SessaoDeConvidado {
@@ -134,6 +135,11 @@ export async function entrarNaSala(
   code: string,
   agora = Date.now(),
 ): Promise<[{ room: Room; room_token: string; scheduled?: boolean }, RTCConfiguration]> {
+  const ponte = aPonte()
+  if (ponte) {
+    const e = await ponte.entrar(code, agora)
+    return [{ room: e.room, room_token: e.room_token, scheduled: e.scheduled }, e.ice_servers]
+  }
   const f = fonteDe(code, agora)
   if (f) return [{ room: salaDaFonte(f), room_token: f.roomToken }, f.iceServers]
   let c = currentUser() ? null : convidadoDe(code)
@@ -157,7 +163,7 @@ function salaDoConvidado(v: GuestRoomView): Room {
  * `currentUser()` sozinho dava um retrato sem nome a cada convidado.
  */
 export function participanteLocal(): { id: string | null; username: string } {
-  const u = currentUser()
+  const u = aPonte()?.utilizador() ?? currentUser()
   if (u) return { id: u.id, username: u.username }
   const c = salaNoEndereco()
   return c ? { id: c.guest.id, username: c.guest.display_name } : { id: null, username: '' }
@@ -165,7 +171,18 @@ export function participanteLocal(): { id: string | null; username: string } {
 
 /** `true` se quem está nesta sala entrou sem conta. */
 export function souConvidado(): boolean {
+  if (embebida()) return false
   return !currentUser() && salaNoEndereco() !== null
+}
+
+/**
+ * `true` se não há sessão de aplicação: um convidado, ou a sala embebida. Fica
+ * de fora o que é da CONTA — convidar colegas, marcar um ramal, a biblioteca de
+ * gravações. Na sala embebida, o chat, a acta e a espera funcionam: as rotas
+ * delas aceitam o token da sala.
+ */
+export function semConta(): boolean {
+  return embebida() || souConvidado()
 }
 
 function salaNoEndereco(): SessaoDeConvidado | null {

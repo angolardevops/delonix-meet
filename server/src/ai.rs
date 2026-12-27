@@ -10,7 +10,7 @@ use axum::{extract::State, Json};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, AppState};
+use crate::{error::ApiError, AppState};
 
 #[derive(Deserialize)]
 struct GenResponse {
@@ -899,7 +899,7 @@ pub struct ApiDoc;
 )]
 pub async fn translate_caption(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    _caller: crate::entry::RoomCaller,
     Json(req): Json<TranslateReq>,
 ) -> Result<Json<TranslateResp>, ApiError> {
     if state.config.ollama_url.is_none() {

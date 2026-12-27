@@ -1,4 +1,8 @@
 export default {
+  embebida: {
+    saiu: 'Saíste da reunião.',
+    semAcesso: 'Já não tens acesso a esta reunião.',
+  },
   agendada: {
     hoje: 'Hoje',
     faltamDias_one: 'Começa daqui a {{count}} dia',

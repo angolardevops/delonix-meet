@@ -1,4 +1,8 @@
 export default {
+  embebida: {
+    saiu: 'Vous avez quitté la réunion.',
+    semAcesso: 'Vous n’avez plus accès à cette réunion.',
+  },
   agendada: {
     hoje: 'Aujourd’hui',
     faltamDias_one: 'Commence dans {{count}} jour',

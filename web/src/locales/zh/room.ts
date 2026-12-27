@@ -1,4 +1,8 @@
 export default {
+  embebida: {
+    saiu: '你已离开会议。',
+    semAcesso: '你已无法访问此会议。',
+  },
   agendada: {
     hoje: '今天',
     faltamDias_one: '{{count}} 天后开始',

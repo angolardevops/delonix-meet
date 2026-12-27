@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { downloadRecording, listRecordings, type RecordingLibraryItem, uploadRecording } from '../api'
-import { participanteLocal, souConvidado } from '../convidado'
+import { participanteLocal, semConta } from '../convidado'
 import { MeetingRecorder } from '../media'
 import { useProcessingUpdates } from '../pages/recordings/useProcessingUpdates'
 import type { RoomCore } from './useRoomCore'
@@ -50,7 +50,7 @@ export function useRecording(core: RoomCore, hooks: { onServerStopped: () => voi
   // linha nova) podia assentar depois da segunda e apagá-la do ecrã.
   // Um convidado sem conta não lê gravações (a rota é de sessão): não se pede.
   const read = async () => {
-    if (souConvidado()) return
+    if (semConta()) return
     const seq = ++readSeq.current
     const list = await listRecordings(code)
     if (seq === readSeq.current) setRecordings(list)

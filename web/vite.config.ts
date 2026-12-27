@@ -134,7 +134,9 @@ export default defineConfig(({ command }) => {
       // `worker-src 'self' blob:` — sem `data:` — e o `addModule(dataUrl)`
       // é bloqueado em silêncio. Os `*Worklet.js` ficam sempre como
       // ficheiro à parte, nunca inline.
-      assetsInlineLimit: (filePath: string) => !filePath.endsWith('Worklet.js'),
+      // Os outros seguem o omisso (`undefined`). Um `true` embutia-os TODOS, de
+      // qualquer tamanho, e o CSP (`font-src 'self'`) recusava os tipos de letra.
+      assetsInlineLimit: (filePath: string) => (filePath.endsWith('Worklet.js') ? false : undefined),
     },
     server: {
       host: '0.0.0.0',

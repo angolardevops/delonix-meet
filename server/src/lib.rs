@@ -23,6 +23,7 @@ mod dlp;
 mod domain_verify;
 mod dubbing;
 mod email_verification;
+mod entry;
 mod error;
 mod extension_pin;
 mod extension_provisioning;
@@ -208,13 +209,17 @@ const DIAGRAM_BODY_LIMIT: usize = 4 * 1024 * 1024;
 /// Cabeçalhos de segurança nas respostas da API (defesa-em-profundidade;
 /// a CSP completa da SPA é definida no Nginx — ver deploy/nginx-delonix.conf).
 async fn security_headers(req: axum::extract::Request, next: middleware::Next) -> Response {
+    // Só `/embed` se deixa embeber, e a CSP dele diz por quem (`ui.rs`).
+    let embebida = req.uri().path() == ui::EMBED_PATH;
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     h.insert(
         "X-Content-Type-Options",
         HeaderValue::from_static("nosniff"),
     );
-    h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    if !embebida {
+        h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    }
     h.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
     h.insert(
         "Strict-Transport-Security",
@@ -446,6 +451,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/rooms", post(apikeys::v1_create_room))
         .route("/rooms/{room_code}", get(apikeys::v1_get_room))
         .route("/rooms/{room_code}/bots", post(apikeys::v1_join_bot_room))
+        .route("/rooms/{room_code}/entry-tickets", post(entry::issue))
         .route("/recordings", get(apikeys::v1_recordings))
         // O POST/PATCH/DELETE vive em `meetings_v1.rs`: cria a REUNIÃO (com
         // anfitrião humano e convidados), não só uma sala solta.
@@ -827,6 +833,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(broadcast::estado_directo),
         )
         .route("/api/rooms/{room_code}/join", post(rooms::join_room))
+        // A sala embebida noutro produto troca aqui o bilhete (ADR-0033).
+        .route("/api/entry", post(entry::redeem))
         // Anfitrião/co-anfitrião espreita a sala de espera antes de entrar
         // (`?room={code}` é a chave de afinidade do balanceador).
         .route("/api/rooms/{room_code}/waiting", get(rooms::room_waiting))
@@ -1664,9 +1672,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         })
         .fallback({
             let ui_dir = state.config.ui_dir.clone();
+            let embed_origins = Arc::new(state.config.embed_origins.clone());
             move |req: axum::extract::Request| async move {
                 match ui_dir {
-                    Some(dir) => ui::serve(dir, req).await,
+                    Some(dir) => ui::serve(dir, &embed_origins, req).await,
                     None => axum::http::StatusCode::NOT_FOUND.into_response(),
                 }
             }

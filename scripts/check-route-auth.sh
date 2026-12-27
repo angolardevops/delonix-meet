@@ -34,7 +34,8 @@ PUBLICAS = 'scripts/rotas-publicas.txt'
 # arrumação: esta lista é o que decide se uma rota CONTA como autenticada
 # (`:141`), logo tirar um deles punha o portão a acusar rotas reais de não
 # terem autenticação — falhas falsas, e do género que se aprende a ignorar.
-EXTRACTORES = ('AuthUser', 'ApiKey', 'OdooTokenAuth', 'SmsGatewayAuth', 'TvAgentAuth', 'McpAuth', 'ScimAuth')
+# `RoomCaller` (ADR-0033) é uma sessão normal OU o token da sala embebida.
+EXTRACTORES = ('AuthUser', 'ApiKey', 'OdooTokenAuth', 'SmsGatewayAuth', 'TvAgentAuth', 'McpAuth', 'ScimAuth', 'RoomCaller')
 # Autenticação por GUARDA chamada no corpo. Nem tudo pode ser um extractor: a
 # API interna da voz autentica por segredo partilhado em header, e isso lê-se
 # do `HeaderMap`, não de um tipo.

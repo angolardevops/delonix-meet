@@ -98,6 +98,11 @@ pub struct Config {
     /// exactos, nunca redes. O host de `PLATFORM_ODOO_URL` entra sozinho (ver
     /// `net_guard`).
     pub outbound_allow_hosts: Vec<String>,
+    /// Origens que podem mostrar a sala em `/embed` (`EMBED_ORIGINS`, separadas
+    /// por vírgula, exactas: `https://360.exemplo.ao`). Vazio (omissão) =>
+    /// ninguém embebe e nenhum bilhete de entrada se emite. O resto da web
+    /// recusa sempre ser embebido.
+    pub embed_origins: Vec<String>,
     pub cookie_secure: bool,
     /// Segredo partilhado que a camada de media (FreeSWITCH/provider) usa para
     /// chamar a API interna de IVR. Vazio => API interna de voz DESATIVADA.
@@ -561,6 +566,25 @@ fn servico_da_instalacao(url: &str, nomeados: &[String]) -> Result<(), String> {
     ))
 }
 
+/// Uma origem que pode embeber: exacta, sem caminho nem `*`, e `https` — a
+/// excepção é a própria máquina, para desenvolver. Vai parar a um cabeçalho,
+/// por isso tem de ser igual ao que o browser escreve.
+fn origem_de_embeber(o: &str) -> Result<(), String> {
+    let u = reqwest::Url::parse(o).map_err(|e| format!("«{o}» não é uma origem: {e}"))?;
+    if u.origin().ascii_serialization() != o {
+        return Err(format!(
+            "«{o}» tem de ser só a origem, como {}",
+            u.origin().ascii_serialization()
+        ));
+    }
+    let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if u.scheme() == "https" || (u.scheme() == "http" && local) {
+        Ok(())
+    } else {
+        Err(format!("«{o}» tem de ser https"))
+    }
+}
+
 impl Config {
     pub fn from_env() -> Self {
         Self::from_source(&Source(&|k| env::var(k).ok()))
@@ -653,6 +677,12 @@ impl Config {
                 panic!("{nome}: {porque}");
             }
         }
+        let embed_origins = csv_env(src, "EMBED_ORIGINS");
+        for o in &embed_origins {
+            if let Err(porque) = origem_de_embeber(o) {
+                panic!("EMBED_ORIGINS: {porque}");
+            }
+        }
         // Os dois tectos da admissão (ADR-0017). O que impede «sem tecto» é o
         // do NÓ: por ADR-0001 todos os pares de uma sala são servidos pelo
         // MESMO pod, logo o pod É o limite da sala, e é ele que tem omissão.
@@ -676,6 +706,7 @@ impl Config {
                 n => Some(n as u32),
             },
             org_max_participants,
+            embed_origins,
             migrate_on_start: src.var("DELONIX_MIGRATE").ok().as_deref() != Some("0"),
             log_json: src.var("LOG_FORMAT").ok().as_deref() == Some("json"),
             internal_bind_addr: opt("INTERNAL_BIND_ADDR"),

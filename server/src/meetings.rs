@@ -1442,6 +1442,15 @@ pub async fn save_minutes(
     Path(id): Path<Uuid>,
     Json(req): Json<MinutesReq>,
 ) -> Result<StatusCode, ApiError> {
+    store_minutes(&state, auth.user_id, id, req).await
+}
+
+async fn store_minutes(
+    state: &AppState,
+    user_id: Uuid,
+    id: Uuid,
+    req: MinutesReq,
+) -> Result<StatusCode, ApiError> {
     let allowed = {
         let row: Option<(i32,)> = sqlx::query_as(
             "SELECT 1 FROM meetings m
@@ -1449,7 +1458,7 @@ pub async fn save_minutes(
              WHERE m.id = $1 AND (m.owner_id = $2 OR i.user_id IS NOT NULL)",
         )
         .bind(id)
-        .bind(auth.user_id)
+        .bind(user_id)
         .fetch_optional(&state.db)
         .await?;
         row.is_some()
@@ -1497,10 +1506,11 @@ pub async fn save_minutes(
 )]
 pub async fn save_minutes_by_room(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    caller: crate::entry::RoomCaller,
     Path(code): Path<String>,
     Json(req): Json<MinutesReq>,
 ) -> Result<StatusCode, ApiError> {
+    caller.ensure_code(&state, &code).await?;
     // A AUTORIZAÇÃO VEM PRIMEIRO (R96). Antes, a consulta corria para toda a
     // gente e a resposta dizia se a sala tinha reunião agendada — a quem
     // apenas soubesse o código, e de outra organização. O código da sala é uma
@@ -1522,7 +1532,7 @@ pub async fn save_minutes_by_room(
          ORDER BY m.started_at DESC NULLS LAST, m.starts_at DESC LIMIT 1",
     )
     .bind(&code)
-    .bind(auth.user_id)
+    .bind(caller.user_id)
     .fetch_optional(&state.db)
     .await?;
     let Some((mid,)) = meeting else {
@@ -1531,7 +1541,7 @@ pub async fn save_minutes_by_room(
         // rotas de recurso já devolvem (ver R95).
         return Err(ApiError::NotFound);
     };
-    save_minutes(State(state), auth, Path(mid), Json(req)).await
+    store_minutes(&state, caller.user_id, mid, req).await
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
