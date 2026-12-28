@@ -25,8 +25,6 @@ use crate::{
 /// Convidados por reunião a quem se manda SMS. Um SMS custa dinheiro e estes
 /// não passam pelo limite por utilizador: o tecto é por reunião.
 pub const MAX_RECIPIENTS_PER_MEETING: usize = 50;
-/// Lembrete permitido, em minutos antes do início.
-pub const REMINDER_MIN_RANGE: std::ops::RangeInclusive<i32> = 5..=1440;
 /// Reivindicações por passo do varrimento.
 const REMINDER_BATCH: i64 = 20;
 
