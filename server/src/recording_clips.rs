@@ -36,13 +36,14 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, Utc};
-use delonix_meet_application::recording_clips::RecordingClipsService;
-use delonix_meet_core::{
-    jobs::{Lease, Queue},
-    page::PageRequest,
+use delonix_meet_application::{
+    clip_rendering::ClipRendering, recording_clips::RecordingClipsService,
 };
-use delonix_meet_domain::content::{clip as rules, recording_clips::ClipFiles};
+use delonix_meet_core::{page::PageRequest, DomainError};
+use delonix_meet_domain::content::{
+    clip as rules,
+    recording_clips::{ClipFiles, ClipRenderer, RenderJob},
+};
 use delonix_meet_facade::recording_clips::RecordingClips;
 pub use delonix_meet_facade::recording_clips::{Clip, ClipPage, CreateClipReq};
 use delonix_meet_store::content::{recording_clips::PgClips, recording_library::PgShelf};
@@ -52,55 +53,6 @@ use uuid::Uuid;
 use crate::{
     auth::AuthUser, error::ApiError, recordings::shelf, seiva_ports::AuditTrail, AppState,
 };
-
-// ---------- A fila ----------
-
-/// Declarada uma vez, com cada nome de coluna como literal (é o contrato do
-/// `core::jobs`).
-///
-/// A posse tem duas colunas, e a razão é um defeito medido: `running_at` é a
-/// MARCA (escrita uma vez pela reivindicação, exigida de volta na escrita
-/// final) e `lease_expires_at` é o PRAZO (renovado pelo sinal de vida). Com
-/// uma coluna só, o escritor de progresso mudava a marca a cada dois segundos
-/// e o `UPDATE … WHERE running_at = $2` final não casava — o render acabava
-/// bem e a linha ficava `processing` para sempre.
-///
-/// `{lease_secs}` vem do [`Lease`] que o `claim` recebe ([`rules::LEASE`]).
-const FILA_CLIPS: Queue = Queue {
-    name: "recording_clip",
-    table: "recording_clips",
-    id_column: "id",
-    ready_when: "status IN ('queued', 'processing') \
-                 AND attempts < {max_attempts} \
-                 AND (next_attempt_at IS NULL OR next_attempt_at <= now()) \
-                 AND (running_at IS NULL \
-                      OR lease_expires_at IS NULL \
-                      OR lease_expires_at <= now())",
-    claim_set: "status = 'processing', attempts = attempts + 1, \
-                next_attempt_at = NULL, running_at = now(), \
-                lease_expires_at = now() + make_interval(secs => {lease_secs})",
-    returning: "id, recording_id, created_by, kind, start_ms, end_ms, focus, captions_lang",
-    order_by: "created_at",
-    // A justiça é por quem pediu: um agente de uma organização a encher a fila
-    // não empurra os recortes das outras para trás. A coluna é a da pessoa
-    // porque é a que existe nesta tabela — a organização de uma gravação
-    // resolve-se pela sala, e isso é uma consulta por linha.
-    tenant_column: Some("created_by"),
-    batch: 2,
-};
-
-/// Um recorte reivindicado para compor.
-#[derive(sqlx::FromRow)]
-struct PorCompor {
-    id: Uuid,
-    recording_id: Uuid,
-    created_by: Uuid,
-    kind: String,
-    start_ms: i64,
-    end_ms: i64,
-    focus: String,
-    captions_lang: Option<String>,
-}
 
 // ---------- O que sai na API ----------
 
@@ -350,117 +302,31 @@ fn sanitiza(label: &str) -> String {
 
 // ---------- A fila: compor ----------
 
-/// Uma volta da fila. Reivindica até dois recortes e compõe-nos.
-pub async fn render_due(state: &Arc<AppState>) -> Result<usize, sqlx::Error> {
-    let levados: Vec<PorCompor> = crate::jobs::claim(
-        state,
-        &crate::jobs::Worker {
-            queue: FILA_CLIPS,
-            retry: rules::RETRY,
-            lease: Some(Lease {
-                duration: rules::LEASE,
-            }),
-        },
-    )
-    .await?;
-    let n = levados.len();
-    for job in levados {
-        // A marca desta reivindicação, lida DEPOIS do `claim_set` (a escolha e
-        // a marca são duas instruções da mesma transacção, por isso não vem no
-        // `returning`). É ela que a escrita final exige de volta.
-        let marca: Option<(DateTime<Utc>,)> =
-            sqlx::query_as("SELECT running_at FROM recording_clips WHERE id = $1")
-                .bind(job.id)
-                .fetch_optional(&state.db)
-                .await?;
-        let Some((running_at,)) = marca else {
-            tracing::warn!(clip = %job.id, "recorte reivindicado sem marca de posse");
-            continue;
-        };
-        // Um render por vez nesta volta, de propósito: o tecto de processos
-        // pesados é o do `fair_slots`, não o do tamanho do lote.
-        compoe_um(state, job, running_at).await;
-    }
-    Ok(n)
-}
+struct Ffmpeg<'a>(&'a Arc<AppState>);
 
-async fn compoe_um(state: &Arc<AppState>, job: PorCompor, running_at: DateTime<Utc>) {
-    match compoe(state, &job).await {
-        Ok((size, duration_ms)) => {
-            let fechou = sqlx::query(
-                "UPDATE recording_clips
-                    SET status = 'ready', progress = 1, size_bytes = $3, duration_ms = $4,
-                        filename = $5, ready_at = now(), error_code = NULL,
-                        lease_expires_at = NULL
-                  WHERE id = $1 AND running_at = $2",
-            )
-            .bind(job.id)
-            .bind(running_at)
-            .bind(size)
-            .bind(duration_ms)
-            .bind(format!("clip-{}.webm", job.id))
-            .execute(&state.db)
-            .await
-            .map(|r| r.rows_affected())
-            .unwrap_or(0);
-            if fechou > 0 {
-                tracing::info!(clip = %job.id, size, "recorte composto");
-            } else {
-                // Zero linhas tem DUAS causas, e só uma delas autoriza apagar.
-                // Se a linha do recorte ainda existe, a reivindicação é de
-                // outra volta (`running_at` mudou) e o ficheiro é dela — não se
-                // toca. Se já não existe, a gravação foi apagada enquanto o
-                // ffmpeg corria (a retenção ou uma cascata levaram o recorte) e
-                // o ficheiro que acabámos de escrever não tem dono nenhum: o
-                // `ffmpeg` escreve-o num descritor que a purga já não vê, logo
-                // sem isto ficava no disco para sempre.
-                let existe: Option<(i32,)> =
-                    sqlx::query_as("SELECT 1 FROM recording_clips WHERE id = $1")
-                        .bind(job.id)
-                        .fetch_optional(&state.db)
-                        .await
-                        .unwrap_or(None);
-                if existe.is_none() {
-                    tracing::warn!(clip = %job.id,
-                        "o recorte deixou de existir enquanto compunha — o ficheiro é descartado");
-                    crate::recording_artifacts::discard(
-                        &state.db,
-                        &state.config.recordings_dir,
-                        &state.metrics,
-                        &[clip_path(state, job.id), clip_vtt_path(state, job.id)],
-                    )
-                    .await;
-                } else {
-                    tracing::warn!(clip = %job.id,
-                        "a reivindicação já não é desta volta — o ficheiro fica para quem a tem");
-                }
-            }
-        }
-        Err(e) => {
+#[async_trait::async_trait]
+impl ClipRenderer for Ffmpeg<'_> {
+    async fn render(&self, job: &RenderJob) -> Result<i64, &'static str> {
+        compoe(self.0, job).await.map_err(|e| {
             let codigo = codigo_de_erro(&e);
             tracing::warn!(clip = %job.id, error = %e, codigo, "recorte falhou");
-            // `attempts` já foi contado pela reivindicação. Com tentativas a
-            // sobrar volta a `queued` com espera; na última fica `failed` — e
-            // em nenhum caso se apaga o que havia.
-            let _ = sqlx::query(
-                "UPDATE recording_clips
-                    SET status = CASE WHEN attempts >= $3 THEN 'failed' ELSE 'queued' END,
-                        error_code = $4,
-                        next_attempt_at = CASE WHEN attempts >= $3 THEN NULL
-                                               ELSE now() + make_interval(secs => $5) END,
-                        running_at = NULL, lease_expires_at = NULL
-                  WHERE id = $1 AND running_at = $2",
-            )
-            .bind(job.id)
-            .bind(running_at)
-            .bind(rules::RETRY.max_attempts)
-            .bind(codigo)
-            .bind(rules::RETRY.delays.first().copied().unwrap_or(300) as f64)
-            .execute(&state.db)
-            .await;
-            let _ = tokio::fs::remove_file(clip_path(state, job.id)).await;
-        }
+            codigo
+        })
     }
+
+    async fn drop_partial(&self, id: Uuid) {
+        let _ = tokio::fs::remove_file(clip_path(self.0, id)).await;
+    }
+}
+
+/// Uma volta da fila. Reivindica até dois recortes e compõe-nos.
+pub async fn render_due(state: &Arc<AppState>) -> Result<usize, DomainError> {
+    let rendering = ClipRendering {
+        queue: PgClips(state.db.clone()),
+        renderer: Ffmpeg(state),
+        files: DiskFiles(state),
+    };
+    rendering.render_due().await
 }
 
 /// O código ESTÁVEL que o cliente vê. O texto do erro NÃO sai: o stderr do
@@ -484,8 +350,9 @@ fn codigo_de_erro(e: &anyhow::Error) -> &'static str {
     }
 }
 
-/// Compõe um recorte. Devolve `(tamanho, duração em ms)`.
-async fn compoe(state: &Arc<AppState>, job: &PorCompor) -> anyhow::Result<(i64, i64)> {
+/// Compõe um recorte. Devolve o tamanho.
+async fn compoe(state: &Arc<AppState>, job: &RenderJob) -> anyhow::Result<i64> {
+    let clips = PgClips(state.db.clone());
     let src =
         crate::recording_artifacts::composed_path(&state.config.recordings_dir, job.recording_id);
     if !tokio::fs::try_exists(&src).await.unwrap_or(false) {
@@ -510,35 +377,21 @@ async fn compoe(state: &Arc<AppState>, job: &PorCompor) -> anyhow::Result<(i64, 
         anyhow::bail!("artefacto-nao-registado: {}", out.display());
     }
 
-    let kind = rules::Kind::parse(&job.kind).unwrap_or(rules::Kind::Clip);
-    let focus = rules::Focus::parse(&job.focus).unwrap_or_default();
-    let crop = if kind == rules::Kind::Short {
-        // A dimensão da origem já foi medida no upload/composição; se faltar,
-        // não se inventa: sem ela o short sai sem corte, e isso diz-se no erro
-        // em vez de produzir uma imagem distorcida.
-        let dim: Option<(Option<i32>, Option<i32>)> =
-            sqlx::query_as("SELECT width, height FROM recordings WHERE id = $1")
-                .bind(job.recording_id)
-                .fetch_optional(&state.db)
-                .await?;
-        match dim {
-            Some((Some(w), Some(h))) if w > 0 && h > 0 => {
-                Some(rules::vertical_crop(w as u32, h as u32, focus))
-            }
-            _ => anyhow::bail!("source-missing: dimensão da gravação desconhecida"),
+    // Sem a dimensão da origem não se inventa: diz-se no erro, em vez de
+    // produzir uma imagem distorcida.
+    let crop = match job.kind {
+        rules::Kind::Clip => None,
+        rules::Kind::Short => {
+            let size = clips.source_size(job.recording_id).await;
+            let Some((w, h)) = size.map_err(|e| anyhow::anyhow!(e.message))? else {
+                anyhow::bail!("source-missing: dimensão da gravação desconhecida");
+            };
+            Some(rules::vertical_crop(w, h, job.focus))
         }
-    } else {
-        None
     };
 
     let mut cmd = tokio::process::Command::new(&state.config.ffmpeg_bin);
-    cmd.args(clip_args(
-        &src,
-        &out,
-        job.start_ms,
-        job.end_ms - job.start_ms,
-        crop,
-    ));
+    cmd.args(clip_args(&src, &out, job.start_ms, job.duration_ms(), crop));
 
     let limite = std::time::Duration::from_secs(state.config.ffmpeg_timeout_secs);
     // Vaga ANTES de arrancar o ffmpeg: esperar a vez não conta como tempo de
@@ -549,25 +402,15 @@ async fn compoe(state: &Arc<AppState>, job: &PorCompor) -> anyhow::Result<(i64, 
         job.created_by,
         std::time::Duration::from_secs(20),
         || async {
-            // Sinal de vida enquanto espera vaga: renova o PRAZO e não a
-            // marca. Esperar a vez não pode fazer a linha parecer de outra
-            // reivindicação.
-            let _ = sqlx::query(
-                "UPDATE recording_clips
-                    SET lease_expires_at = now() + make_interval(secs => $2)
-                  WHERE id = $1 AND status = 'processing'",
-            )
-            .bind(job.id)
-            .bind(rules::LEASE.as_secs() as f64)
-            .execute(&state.db)
-            .await;
+            // Esperar a vez não pode fazer a linha parecer de outra posse.
+            let _ = clips.keep_alive(job.id, None).await;
         },
     )
     .await?;
 
     let (tx, rx) = tokio::sync::watch::channel(0i64);
-    let esperado = job.end_ms - job.start_ms;
-    let escritor = tokio::spawn(escreve_progresso(state.clone(), job.id, esperado, rx));
+    let clips = PgClips(state.db.clone());
+    let escritor = tokio::spawn(escreve_progresso(clips, job.id, job.duration_ms(), rx));
     let status = crate::recorder::run_bounded_progress(&mut cmd, limite, Some(tx)).await;
     escritor.abort();
     let status = status?;
@@ -579,13 +422,12 @@ async fn compoe(state: &Arc<AppState>, job: &PorCompor) -> anyhow::Result<(i64, 
         escreve_vtt(state, job, lang).await;
     }
 
-    let size = tokio::fs::metadata(&out).await?.len() as i64;
-    Ok((size, esperado))
+    Ok(tokio::fs::metadata(&out).await?.len() as i64)
 }
 
 /// Escreve o progresso lido do ffmpeg, no máximo a cada 2 s.
 async fn escreve_progresso(
-    state: Arc<AppState>,
+    clips: PgClips,
     id: Uuid,
     esperado_ms: i64,
     mut rx: tokio::sync::watch::Receiver<i64>,
@@ -602,19 +444,7 @@ async fn escreve_progresso(
         } else {
             0.0
         };
-        // O PRAZO renova-se com o progresso; a MARCA fica. Um render que anda
-        // não é reivindicado por outro nó, e a escrita final continua a
-        // reconhecer a sua própria reivindicação.
-        let _ = sqlx::query(
-            "UPDATE recording_clips
-                SET progress = $2, lease_expires_at = now() + make_interval(secs => $3)
-              WHERE id = $1 AND status = 'processing'",
-        )
-        .bind(id)
-        .bind(p)
-        .bind(rules::LEASE.as_secs() as f64)
-        .execute(&state.db)
-        .await;
+        let _ = clips.keep_alive(id, Some(p)).await;
     }
 }
 
@@ -623,19 +453,12 @@ async fn escreve_progresso(
 /// Falhar aqui **não** falha o recorte: o vídeo está composto, e um recorte sem
 /// o ficheiro de legendas é melhor do que nenhum recorte. O que não há é
 /// silêncio — fica no registo.
-async fn escreve_vtt(state: &Arc<AppState>, job: &PorCompor, lang: &str) {
+async fn escreve_vtt(state: &Arc<AppState>, job: &RenderJob, lang: &str) {
     // A legenda está guardada como WebVTT de TEXTO (migração 0059), não como
     // deixas em JSON: lê-se com o `parse_vtt` que já existe, em vez de um
     // segundo leitor de VTT nesta casa.
-    let linha: Result<Option<(String,)>, _> = sqlx::query_as(
-        "SELECT vtt FROM recording_captions
-          WHERE recording_id = $1 AND lang = $2 AND status IN ('draft', 'published')",
-    )
-    .bind(job.recording_id)
-    .bind(lang)
-    .fetch_optional(&state.db)
-    .await;
-    let Ok(Some((vtt_origem,))) = linha else {
+    let clips = PgClips(state.db.clone());
+    let Ok(Some(vtt_origem)) = clips.source_captions(job.recording_id, lang).await else {
         tracing::info!(clip = %job.id, lang, "recorte: sem legendas prontas nesta língua");
         return;
     };

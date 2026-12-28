@@ -2,9 +2,9 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use delonix_meet_core::DomainError;
+use delonix_meet_core::{jobs::Queue, DomainError};
 use delonix_meet_domain::content::recording_chapters::{
-    stale_after_secs, Generation, GenerationRepository,
+    stale_after_secs, ChapterQueue, Generation, GenerationRepository, RETRY,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -153,5 +153,94 @@ impl GenerationRepository for PgGenerations {
             .map_err(DomainError::internal)?;
         tx.commit().await.map_err(DomainError::internal)?;
         Ok(saved)
+    }
+}
+
+/// Varredura: capítulos automáticos para as gravações transcritas que ainda
+/// não os têm. Poucas por volta — é o mesmo LLM que resume as actas.
+/// A fila dos capítulos automáticos, declarada uma vez.
+///
+/// O `NOT EXISTS` é a defesa que já existia: uma resposta inutilizável do modelo
+/// (`ai.bad_response`) não se repete sozinha a cada volta — a gravação ficava à
+/// frente da fila para sempre. Volta-se a pedir à mão.
+///
+/// O que é NOVO é o tecto e a espera: o braço de erro e o `ai.timeout` não
+/// contavam nada, e uma gravação que estourasse o prazo do modelo era repetida
+/// a cada 5 min **para sempre**, a ocupar 1 das 2 vagas por volta.
+///
+/// `tenant_column: None`: a selecção é por `transcribed_at` e o lote é de dois;
+/// a justiça entre organizações aqui seria sobre a org da SALA, que exigiria
+/// uma junção — fica anotado como o que falta se isto algum dia saturar.
+const QUEUE: Queue = Queue {
+    name: "auto_chapters",
+    table: "recordings",
+    id_column: "id",
+    ready_when: "transcribed_at IS NOT NULL AND transcript_error IS NULL \
+                 AND chapters_generated_at IS NULL AND status = 'ready' \
+                 AND jsonb_array_length(transcript_segments) > 0 \
+                 AND chapters_attempts < {max_attempts} \
+                 AND (chapters_next_attempt_at IS NULL OR chapters_next_attempt_at <= now()) \
+                 AND NOT EXISTS (SELECT 1 FROM recording_chapter_generations g \
+                                  WHERE g.recording_id = recordings.id \
+                                    AND g.status = 'failed' AND g.error_code = 'ai.bad_response')",
+    claim_set: "chapters_attempts = chapters_attempts + 1, chapters_next_attempt_at = NULL",
+    returning: "id",
+    order_by: "transcribed_at",
+    tenant_column: None,
+    batch: 2,
+};
+
+/// A fila dos capítulos automáticos, sobre a própria tabela das gravações.
+pub struct PgChapterQueue(pub PgPool);
+
+#[async_trait]
+impl ChapterQueue for PgChapterQueue {
+    async fn claim(&self) -> Result<Vec<Uuid>, DomainError> {
+        let ids: Vec<(Uuid,)> = crate::jobs::claim(&self.0, &QUEUE, &RETRY, None)
+            .await
+            .map_err(DomainError::internal)?;
+        Ok(ids.into_iter().map(|(id,)| id).collect())
+    }
+
+    async fn give_back(&self, recording_id: Uuid) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE recordings SET chapters_attempts = GREATEST(chapters_attempts - 1, 0)
+              WHERE id = $1",
+        )
+        .bind(recording_id)
+        .execute(&self.0)
+        .await
+        .map(|_| ())
+        .map_err(DomainError::internal)
+    }
+
+    async fn postpone(&self, recording_id: Uuid) -> Result<(), DomainError> {
+        let attempts: Option<i32> =
+            sqlx::query_scalar("SELECT chapters_attempts FROM recordings WHERE id = $1")
+                .bind(recording_id)
+                .fetch_optional(&self.0)
+                .await
+                .map_err(DomainError::internal)?;
+        let Some(wait) = attempts.and_then(|n| RETRY.delay_after(n)) else {
+            // Tentativas esgotadas: o `ready_when` da fila já não a selecciona.
+            return Ok(());
+        };
+        let (lo, hi) = RETRY.jitter_range();
+        // Os `::float8` são obrigatórios: sem eles o Postgres não infere o tipo
+        // dos parâmetros dentro da aritmética do `random()`.
+        sqlx::query(
+            "UPDATE recordings
+                SET chapters_next_attempt_at = now() + make_interval(
+                        secs => $2::float8 * ($3::float8 + random() * $4::float8))
+              WHERE id = $1",
+        )
+        .bind(recording_id)
+        .bind(wait.as_secs() as f64)
+        .bind(lo)
+        .bind(hi - lo)
+        .execute(&self.0)
+        .await
+        .map(|_| ())
+        .map_err(DomainError::internal)
     }
 }

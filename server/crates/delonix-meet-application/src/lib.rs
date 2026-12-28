@@ -14,6 +14,7 @@ pub mod agenda;
 pub mod api_key;
 pub mod availability;
 pub mod bulk;
+pub mod clip_rendering;
 pub mod department;
 pub mod directory;
 pub mod directory_sync;

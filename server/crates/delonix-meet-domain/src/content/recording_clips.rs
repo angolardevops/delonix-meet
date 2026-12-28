@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use delonix_meet_core::DomainError;
 use uuid::Uuid;
 
-use super::clip::{ensure_downloadable, Request, Status};
+use super::clip::{ensure_downloadable, Focus, Kind, Request, Status};
 
 #[derive(Debug, Clone)]
 pub struct Clip {
@@ -71,4 +71,55 @@ pub trait ClipFiles: Send + Sync {
     /// O vídeo e as legendas. O que não se conseguir apagar fica registado,
     /// para a purga da gravação o levar.
     async fn discard(&self, id: Uuid);
+}
+
+/// Um recorte levado da fila, para compor.
+#[derive(Debug, Clone)]
+pub struct RenderJob {
+    pub id: Uuid,
+    pub recording_id: Uuid,
+    pub created_by: Uuid,
+    pub kind: Kind,
+    pub focus: Focus,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub captions_lang: Option<String>,
+    /// A marca desta posse: quem fecha tem de a apresentar. Uma posse velha
+    /// nunca fecha um render que já é de outra.
+    pub mark: DateTime<Utc>,
+}
+
+impl RenderJob {
+    pub fn duration_ms(&self) -> i64 {
+        self.end_ms - self.start_ms
+    }
+}
+
+/// Como ficou o fecho de um recorte composto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finish {
+    Done,
+    /// A posse já é de outra volta: o ficheiro é dela.
+    TakenOver,
+    /// O recorte foi apagado entretanto: o ficheiro não tem dono.
+    Gone,
+}
+
+#[async_trait]
+pub trait RenderQueue: Send + Sync {
+    /// Leva os próximos e conta uma tentativa a cada um.
+    async fn claim(&self) -> Result<Vec<RenderJob>, DomainError>;
+    async fn finish(&self, job: &RenderJob, size_bytes: i64) -> Result<Finish, DomainError>;
+    /// Volta à fila com espera; na última tentativa fica falhado, com `code`.
+    async fn fail(&self, job: &RenderJob, code: &'static str) -> Result<(), DomainError>;
+}
+
+/// Produz os ficheiros de um recorte.
+#[async_trait]
+pub trait ClipRenderer: Send + Sync {
+    /// O tamanho do vídeo, ou o código ESTÁVEL do erro (o texto não sai: traz
+    /// caminhos do servidor).
+    async fn render(&self, job: &RenderJob) -> Result<i64, &'static str>;
+    /// Tira do disco um vídeo por acabar.
+    async fn drop_partial(&self, id: Uuid);
 }

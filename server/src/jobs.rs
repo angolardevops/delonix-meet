@@ -39,14 +39,15 @@ pub struct Worker {
 /// no topo do ciclo, não a meio de uma reivindicação. Quem precisa de mais do
 /// que isso — esperar que o trabalho despachado termine — tem de o contar num
 /// gauge e esperá-lo no drain, como o `recorder` faz com as composições.
-pub async fn run<F, Fut>(
+pub async fn run<F, Fut, E>(
     nome: &'static str,
     every: Duration,
     stop: CancellationToken,
     mut uma_volta: F,
 ) where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<usize, sqlx::Error>>,
+    Fut: std::future::Future<Output = Result<usize, E>>,
+    E: std::fmt::Display,
 {
     let mut ticker = tokio::time::interval(every);
     // `Skip` e não `Delay`: uma volta que demorou mais do que o período não
@@ -88,10 +89,11 @@ impl Filas {
     }
 
     /// Levanta uma fila. O `nome` é o que aparece nos registos.
-    pub fn levanta<F, Fut>(&mut self, nome: &'static str, every: Duration, uma_volta: F)
+    pub fn levanta<F, Fut, E>(&mut self, nome: &'static str, every: Duration, uma_volta: F)
     where
         F: FnMut() -> Fut + Send + 'static,
-        Fut: std::future::Future<Output = Result<usize, sqlx::Error>> + Send + 'static,
+        Fut: std::future::Future<Output = Result<usize, E>> + Send + 'static,
+        E: std::fmt::Display + 'static,
     {
         let stop = self.stop.clone();
         self.tarefas.spawn(run(nome, every, stop, uma_volta));
@@ -160,7 +162,7 @@ mod tests {
                     // pode cortar.
                     tokio::time::sleep(Duration::from_millis(60)).await;
                     a.fetch_add(1, Ordering::SeqCst);
-                    Ok(0)
+                    Ok::<_, sqlx::Error>(0)
                 }
             },
         ));
@@ -208,7 +210,7 @@ mod tests {
         let mut filas = Filas::new();
         filas.levanta("presa", Duration::from_millis(5), || async {
             tokio::time::sleep(Duration::from_secs(3600)).await;
-            Ok(0)
+            Ok::<_, sqlx::Error>(0)
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         let inicio = std::time::Instant::now();
