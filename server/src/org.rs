@@ -8,30 +8,37 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::sync::Arc;
 use uuid::Uuid;
 
 use delonix_meet_application::{
+    domain_proof::DomainProofService,
     member::{dto as member_dto, MemberService},
     profile::OrganizationService,
     role_assignment::AssignmentGuard,
+    sso_settings::SsoSettingsService,
     structure::StructureService,
 };
 use delonix_meet_domain::identity::registration::{upgrade_to_company, OrgKind, UpgradeRequest};
 use delonix_meet_domain::organization::member::{Member, MemberRepository, NewMember};
 use delonix_meet_domain::organization::profile;
+use delonix_meet_facade::domain_proof::{DomainProof, DomainVerificationStatus};
 pub use delonix_meet_facade::member::Employee;
 use delonix_meet_facade::member::{AddEmployeeReq, AddEmployeeResp, Members, UpdateEmployeeReq};
 use delonix_meet_facade::profile::{
     CreateOrgReq, OrgSettingsReq, OrgSettingsUpdated, OrgSummary, Organization, Organizations,
     UpgradeOrgReq,
 };
+use delonix_meet_facade::sso_settings::{SsoConfigPublic, SsoConfigReq, SsoSettings};
 use delonix_meet_facade::structure::{
     Branch, CreateBranchReq, CreateGroupReq, CreateMeetingRoomReq, Group, MeetingRoom, Structure,
 };
 use delonix_meet_facade::Caller;
-use delonix_meet_store::{identity::role::PgRoles, organization::structure::PgStructure};
+use delonix_meet_store::{
+    identity::role::PgRoles,
+    organization::{domain_proof::PgClaims, sso_settings::PgSsoSettings, structure::PgStructure},
+};
 
 use crate::{auth::AuthUser, error::ApiError, AppState};
 
@@ -1349,25 +1356,26 @@ pub(crate) async fn member_phones_of_user(
 
 // ---------- SSO Config (admin) ----------
 
-#[derive(Debug, Serialize, utoipa::ToSchema, sqlx::FromRow)]
-pub struct SsoConfigPublic {
-    pub org_id: Uuid,
-    pub issuer_url: String,
-    pub client_id: String,
-    pub enforce_sso: bool,
-    /// Há `client_secret` guardado? (o segredo nunca é devolvido).
-    pub has_client_secret: bool,
+/// A guarda de saída e a cifra em repouso deste servidor.
+struct Safeguards(Arc<AppState>);
+
+#[async_trait::async_trait]
+impl delonix_meet_domain::organization::sso_settings::SsoSafeguards for Safeguards {
+    async fn check_issuer(&self, url: &str) -> Result<(), DomainError> {
+        let checked = self.0.outbound.check_tenant_config_url(url).await;
+        checked.map(|_| ()).map_err(crate::sessions::to_domain)
+    }
+
+    fn seal(&self, org_id: Uuid, secret: &str) -> Result<String, DomainError> {
+        seal_sso_client_secret(&self.0.config, org_id, secret).map_err(crate::sessions::to_domain)
+    }
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct SsoConfigReq {
-    pub issuer_url: String,
-    pub client_id: String,
-    /// Vazio → mantém o segredo existente (no-op em update sem nova rotação).
-    /// Guarda-se cifrado; não vazio sem `DATA_ENCRYPTION_KEYS` → `422`.
-    #[serde(default)]
-    pub client_secret: String,
-    pub enforce_sso: bool,
+fn sso_settings(state: &Arc<AppState>) -> SsoSettingsService<PgSsoSettings, Safeguards> {
+    SsoSettingsService {
+        repository: PgSsoSettings::new(state.db.clone()),
+        safeguards: Safeguards(state.clone()),
+    }
 }
 
 /// `GET /api/orgs/:org_id/sso` — lê a config OIDC (sem devolver o segredo).
@@ -1389,15 +1397,8 @@ pub async fn get_sso_config(
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<Option<SsoConfigPublic>>, ApiError> {
     require_admin(&state, org_id, auth.user_id).await?;
-    let row: Option<SsoConfigPublic> = sqlx::query_as(
-        "SELECT org_id, issuer_url, client_id, enforce_sso,
-                client_secret <> '' AS has_client_secret
-         FROM org_sso_configs WHERE org_id = $1",
-    )
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await?;
-    Ok(Json(row))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(sso_settings(&state).get(&caller).await?))
 }
 
 /// `PUT /api/orgs/:org_id/sso` — cria ou atualiza a config OIDC.
@@ -1423,66 +1424,10 @@ pub async fn upsert_sso_config(
     Json(req): Json<SsoConfigReq>,
 ) -> Result<Json<Option<SsoConfigPublic>>, ApiError> {
     require_admin(&state, org_id, auth.user_id).await?;
-
-    let issuer = req.issuer_url.trim().to_string();
-    let client_id = req.client_id.trim().to_string();
-    if issuer.is_empty() || client_id.is_empty() {
-        return Err(ApiError::BadRequest(
-            "issuer_url e client_id são obrigatórios".into(),
-        ));
-    }
-    if !issuer.starts_with("https://") {
-        return Err(ApiError::BadRequest(
-            "issuer_url deve começar por https://".into(),
-        ));
-    }
-    // O servidor vai buscar a descoberta OIDC a este URL: guarda anti-SSRF já
-    // ao gravar, para o erro chegar a quem configura e não a quem tenta entrar.
-    state.outbound.check_tenant_config_url(&issuer).await?;
-
-    if req.client_secret.trim().is_empty() {
-        // Atualizar sem tocar no segredo (rotação lazy).
-        sqlx::query(
-            "INSERT INTO org_sso_configs (org_id, issuer_url, client_id, client_secret, enforce_sso)
-             VALUES ($1, $2, $3, '', $4)
-             ON CONFLICT (org_id) DO UPDATE
-             SET issuer_url = EXCLUDED.issuer_url,
-                 client_id  = EXCLUDED.client_id,
-                 enforce_sso = EXCLUDED.enforce_sso,
-                 updated_at = now()",
-        )
-        .bind(org_id)
-        .bind(&issuer)
-        .bind(&client_id)
-        .bind(req.enforce_sso)
-        .execute(&state.db)
-        .await?;
-    } else {
-        sqlx::query(
-            "INSERT INTO org_sso_configs (org_id, issuer_url, client_id, client_secret, enforce_sso)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (org_id) DO UPDATE
-             SET issuer_url     = EXCLUDED.issuer_url,
-                 client_id      = EXCLUDED.client_id,
-                 client_secret  = EXCLUDED.client_secret,
-                 enforce_sso    = EXCLUDED.enforce_sso,
-                 updated_at     = now()",
-        )
-        .bind(org_id)
-        .bind(&issuer)
-        .bind(&client_id)
-        .bind(seal_sso_client_secret(
-            &state.config,
-            org_id,
-            req.client_secret.trim(),
-        )?)
-        .bind(req.enforce_sso)
-        .execute(&state.db)
-        .await?;
-    }
-
-    tracing::info!(%org_id, %issuer, "SSO config upserted");
-    get_sso_config(State(state), auth, Path(org_id)).await
+    let caller = Caller::verified(auth.user_id, org_id);
+    let saved = sso_settings(&state).save(&caller, req).await?;
+    tracing::info!(%org_id, "SSO config upserted");
+    Ok(Json(saved))
 }
 
 /// `aad` do `client_secret` do SSO de uma org (a linha é a org).
@@ -1519,66 +1464,22 @@ pub async fn delete_sso_config(
     Path(org_id): Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
     require_admin(&state, org_id, auth.user_id).await?;
-    let res = sqlx::query("DELETE FROM org_sso_configs WHERE org_id = $1")
-        .bind(org_id)
-        .execute(&state.db)
-        .await?;
-    if res.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
+    let caller = Caller::verified(auth.user_id, org_id);
+    sso_settings(&state).delete(&caller).await?;
     tracing::info!(%org_id, "SSO config deleted");
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 // ---------- Prova de posse do domínio (A3, revisão de segurança 2026-10-09) ----------
 
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct DomainVerificationStatus {
-    pub domain: String,
-    /// Nome e valor do registo TXT que o admin tem de publicar.
-    pub record_name: String,
-    pub record_value: String,
-    pub verified: bool,
-    pub verified_at: Option<chrono::DateTime<Utc>>,
-}
-
-async fn domain_verification_row(
+fn domain_proof(
     state: &AppState,
-    org_id: Uuid,
-) -> Result<(String, String, Option<DateTime<Utc>>), ApiError> {
-    let row: Option<(String, Option<String>, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "SELECT email_domain, email_domain_verify_token, email_domain_verified_at
-         FROM organizations WHERE id = $1",
-    )
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some((domain, token, verified_at)) = row else {
-        return Err(ApiError::NotFound);
-    };
-    if domain.is_empty() {
-        return Err(DomainError::precondition(
-            "org.no_email_domain",
-            "esta organização ainda não tem domínio de email -- regista-te ou \
-             converte a conta com um email desse domínio primeiro",
-        )
-        .into());
+) -> DomainProofService<PgClaims, crate::domain_verify::Dns, crate::seiva_ports::AuditTrail> {
+    DomainProofService {
+        repository: PgClaims::new(state.db.clone()),
+        lookup: crate::domain_verify::Dns,
+        audit: crate::seiva_ports::AuditTrail::new(state.db.clone()),
     }
-    // O token nasce aqui, lazy, na primeira vez que alguém pede o estado --
-    // não há motivo para o gerar antes de haver domínio para provar.
-    let token = match token {
-        Some(t) if !t.is_empty() => t,
-        _ => {
-            let t = crate::domain_verify::new_token();
-            sqlx::query("UPDATE organizations SET email_domain_verify_token = $1 WHERE id = $2")
-                .bind(&t)
-                .bind(org_id)
-                .execute(&state.db)
-                .await?;
-            t
-        }
-    };
-    Ok((domain, token, verified_at))
 }
 
 /// `GET /api/orgs/:org_id/domain-verification` — o registo TXT a publicar e
@@ -1601,14 +1502,8 @@ pub async fn get_domain_verification(
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<DomainVerificationStatus>, ApiError> {
     require_admin(&state, org_id, auth.user_id).await?;
-    let (domain, token, verified_at) = domain_verification_row(&state, org_id).await?;
-    Ok(Json(DomainVerificationStatus {
-        record_name: crate::domain_verify::record_name(&domain),
-        record_value: crate::domain_verify::expected_value(&token),
-        verified: verified_at.is_some(),
-        verified_at,
-        domain,
-    }))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(domain_proof(&state).status(&caller).await?))
 }
 
 /// `POST /api/orgs/:org_id/domain-verification/check` — consulta o DNS TXT
@@ -1632,30 +1527,8 @@ pub async fn check_domain_verification(
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<DomainVerificationStatus>, ApiError> {
     require_admin(&state, org_id, auth.user_id).await?;
-    let (domain, token, mut verified_at) = domain_verification_row(&state, org_id).await?;
-    if verified_at.is_none() && crate::domain_verify::verify(&domain, &token).await? {
-        sqlx::query("UPDATE organizations SET email_domain_verified_at = now() WHERE id = $1")
-            .bind(org_id)
-            .execute(&state.db)
-            .await?;
-        verified_at = Some(Utc::now());
-        tracing::info!(%org_id, %domain, "domínio verificado por DNS TXT");
-        crate::audit::log(
-            &state.db,
-            Some(org_id),
-            auth.user_id,
-            "org.domain_verified",
-            &domain,
-        )
-        .await;
-    }
-    Ok(Json(DomainVerificationStatus {
-        record_name: crate::domain_verify::record_name(&domain),
-        record_value: crate::domain_verify::expected_value(&token),
-        verified: verified_at.is_some(),
-        verified_at,
-        domain,
-    }))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(domain_proof(&state).check(&caller).await?))
 }
 
 /// A org `org_id` tem o domínio de email provado por DNS TXT? É a pergunta
