@@ -7,5 +7,6 @@ pub mod invitation;
 pub mod seats;
 pub mod slug;
 pub mod storage_quota;
+pub mod tenant;
 
 pub mod search;
