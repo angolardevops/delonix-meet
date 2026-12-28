@@ -5,6 +5,7 @@ pub mod availability;
 pub mod invitation;
 pub mod meeting_change;
 pub mod meeting_reading;
+pub mod meeting_start;
 pub mod minutes;
 pub mod quarantine;
 pub mod session_options;
