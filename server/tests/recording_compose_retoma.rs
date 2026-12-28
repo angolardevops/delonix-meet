@@ -254,6 +254,36 @@ async fn os_segmentos_orfaos_sao_apagados_e_os_reclamados_poupados(db: sqlx::PgP
     );
 }
 
+/// Se a base não disser quem tem dono, não se apaga nada. A lista vazia de uma
+/// consulta falhada levava os segmentos de gravações que ainda iam ser retomadas.
+#[sqlx::test(migrations = "./migrations")]
+async fn sem_resposta_da_base_nao_se_apaga_nenhum_segmento(db: sqlx::PgPool) {
+    let app = TestApp::spawn(db).await;
+    let dir = segmentos(&app).await;
+    let envelhecido = std::process::Command::new("touch")
+        .args(["-t", "202001010000"])
+        .arg(&dir)
+        .status()
+        .unwrap();
+    assert!(envelhecido.success());
+    let rename =
+        |from: &str, to: &str| format!("ALTER TABLE recordings RENAME COLUMN {from} TO {to}");
+    let partida = rename("compose_manifest", "fora");
+    sqlx::query(&partida).execute(&app.db).await.unwrap();
+    assert_eq!(
+        delonix_server::recording_sweep_orphan_segments(&app.state).await,
+        0
+    );
+    assert!(dir.exists(), "apagou sem saber de quem era");
+    // Com a base de volta, é mesmo um órfão.
+    let reposta = rename("fora", "compose_manifest");
+    sqlx::query(&reposta).execute(&app.db).await.unwrap();
+    assert_eq!(
+        delonix_server::recording_sweep_orphan_segments(&app.state).await,
+        1
+    );
+}
+
 /// **A prova que o CI não pode dar:** uma composição interrompida chega a
 /// `ready` quando outro processo a retoma, com ffmpeg a sério e segmentos a
 /// sério. `#[ignore]` porque o CI não tem ffmpeg
