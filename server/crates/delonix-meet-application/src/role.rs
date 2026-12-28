@@ -189,7 +189,7 @@ where
     }
 
     /// As regras de segregação que o papel, sozinho, já viola.
-    async fn warnings(
+    pub(crate) async fn warnings(
         &self,
         org_id: Uuid,
         set: &RoleSet,
@@ -386,23 +386,23 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use authz::{RoleDef, RoleLimits, RoleScope, Subject, SystemRole};
     use chrono::Utc;
     use delonix_meet_domain::identity::segregation as sod;
     use seiva_core::testing::RecordingAuditSink;
 
-    const OWNER: Uuid = Uuid::from_u128(1);
-    const ADMIN: Uuid = Uuid::from_u128(2);
-    const MANAGER: Uuid = Uuid::from_u128(3);
-    const MEMBER: Uuid = Uuid::from_u128(4);
-    const GUEST: Uuid = Uuid::from_u128(5);
+    pub(crate) const OWNER: Uuid = Uuid::from_u128(1);
+    pub(crate) const ADMIN: Uuid = Uuid::from_u128(2);
+    pub(crate) const MANAGER: Uuid = Uuid::from_u128(3);
+    pub(crate) const MEMBER: Uuid = Uuid::from_u128(4);
+    pub(crate) const GUEST: Uuid = Uuid::from_u128(5);
     const SALES: Uuid = Uuid::from_u128(20);
-    const ANA: Uuid = Uuid::from_u128(30);
+    pub(crate) const ANA: Uuid = Uuid::from_u128(30);
 
     /// Uma organização com um papel personalizado, limitado às Vendas.
-    struct World;
+    pub(crate) struct World;
 
     #[async_trait::async_trait]
     impl rules::RoleRepository for World {
@@ -455,9 +455,14 @@ mod tests {
             unreachable!("nenhum papel tem grupo do Odoo")
         }
         async fn subject(&self, _: Uuid, user_id: Uuid) -> Result<Option<Subject>, DomainError> {
-            Ok((user_id == ANA).then_some(Subject {
-                role_id: MANAGER,
-                department_id: Some(SALES),
+            let (role_id, department_id) = match user_id {
+                ANA => (MANAGER, Some(SALES)),
+                OWNER => (OWNER, None),
+                _ => return Ok(None),
+            };
+            Ok(Some(Subject {
+                role_id,
+                department_id,
             }))
         }
         async fn own(
@@ -469,7 +474,7 @@ mod tests {
         }
     }
 
-    struct NoRules;
+    pub(crate) struct NoRules;
 
     #[async_trait::async_trait]
     impl SegregationRepository for NoRules {
@@ -513,7 +518,7 @@ mod tests {
         }
     }
 
-    fn service() -> RoleService<World, World, NoRules, RecordingAuditSink> {
+    pub(crate) fn service() -> RoleService<World, World, NoRules, RecordingAuditSink> {
         RoleService {
             repository: World,
             holders: World,
@@ -522,13 +527,13 @@ mod tests {
         }
     }
 
-    fn caller() -> Caller {
-        Caller::verified(OWNER, Uuid::new_v4())
+    pub(crate) fn caller(user_id: Uuid) -> Caller {
+        Caller::verified(user_id, Uuid::new_v4())
     }
 
     #[tokio::test]
     async fn the_pages_follow_the_order_without_repeating() {
-        let (s, caller) = (service(), caller());
+        let (s, caller) = (service(), caller(OWNER));
         let mut seen = Vec::new();
         let mut token = None;
         loop {
@@ -548,7 +553,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_department_role_only_decides_in_its_department() {
-        let (s, caller) = (service(), caller());
+        let (s, caller) = (service(), caller(OWNER));
         let ask = |user_id, department_id| EvaluationReq {
             user_id,
             capability: Some("admin.manage_accounts".into()),
@@ -562,7 +567,7 @@ mod tests {
             let found = s.evaluate(&caller, ask(ANA, department)).await.unwrap();
             assert_eq!(found.items[0].decision, decision);
         }
-        let stranger = s.evaluate(&caller, ask(OWNER, None)).await;
+        let stranger = s.evaluate(&caller, ask(Uuid::new_v4(), None)).await;
         assert_eq!(stranger.err().unwrap().code, "member.not_found");
         let outsider = s.own_capabilities(caller.org_id(), OWNER).await;
         assert_eq!(outsider.err().unwrap().code, "not_found");
@@ -570,7 +575,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_spreadsheet_never_runs_a_role_name() {
-        let csv = service().matrix_csv(&caller()).await.unwrap();
+        let csv = service().matrix_csv(&caller(OWNER)).await.unwrap();
         let head = csv.lines().next().unwrap();
         assert!(head.contains(",\"'=Gestor, Vendas\","));
         assert_eq!(csv.lines().count(), 1 + Capability::ALL.len());

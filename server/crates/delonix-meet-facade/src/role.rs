@@ -315,7 +315,7 @@ pub struct RoleAssignment {
     pub changed: bool,
 }
 
-/// Ler os papéis. As escritas são do adaptador HTTP até à fatia seguinte.
+/// Ler os papéis, a matriz e o que cada pessoa pode.
 #[facade(version = "v1")]
 pub trait Roles {
     #[requires("admin.manage_roles")]
@@ -353,4 +353,49 @@ pub trait Roles {
         org_id: Uuid,
         user_id: Uuid,
     ) -> Result<MyCapabilities, DomainError>;
+}
+
+/// Escrever os papéis personalizados. Os de sistema não se alteram nem se
+/// apagam, e ninguém dá a um papel o que não tem.
+#[facade(version = "v1")]
+pub trait RolesAdmin {
+    #[requires("admin.manage_roles")]
+    async fn create(
+        &self,
+        caller: &Caller,
+        cmd: CreateRoleReq,
+    ) -> Result<RoleWithWarnings, DomainError>;
+
+    #[requires("admin.manage_roles")]
+    async fn update(
+        &self,
+        caller: &Caller,
+        role_id: Uuid,
+        cmd: UpdateRoleReq,
+    ) -> Result<RoleWithWarnings, DomainError>;
+
+    /// Com pessoas ou convites pendentes, só com `reassign_to`.
+    #[requires("admin.manage_roles")]
+    async fn delete(
+        &self,
+        caller: &Caller,
+        role_id: Uuid,
+        query: DeleteRoleQuery,
+    ) -> Result<(), DomainError>;
+
+    #[requires("admin.manage_roles")]
+    async fn duplicate(
+        &self,
+        caller: &Caller,
+        role_id: Uuid,
+        cmd: DuplicateRoleReq,
+    ) -> Result<RoleWithWarnings, DomainError>;
+
+    #[requires("admin.manage_roles")]
+    async fn put_capabilities(
+        &self,
+        caller: &Caller,
+        role_id: Uuid,
+        cmd: PutCapabilitiesReq,
+    ) -> Result<RoleCapabilities, DomainError>;
 }

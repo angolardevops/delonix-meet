@@ -3644,6 +3644,27 @@ pub(crate) async fn expire_guests(state: &AppState) -> Result<u64, ApiError> {
     Ok(n)
 }
 
+/// A pertença vista por quem apaga um papel.
+pub(crate) struct PgRoleMembers;
+
+#[async_trait::async_trait]
+impl delonix_meet_store::identity::role_write::RoleMembers for PgRoleMembers {
+    async fn reassign(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        org_id: Uuid,
+        from: Uuid,
+        to: Uuid,
+    ) -> Result<Vec<Uuid>, DomainError> {
+        let moved = reassign_role_tx(tx, org_id, from, to).await;
+        moved.map_err(crate::sessions::to_domain)
+    }
+
+    fn refused(&self, e: sqlx::Error) -> DomainError {
+        crate::sessions::to_domain(map_member_write_error(e))
+    }
+}
+
 /// Quem tem os papéis, visto por eles.
 pub(crate) struct PgRoleHolders(pub Arc<AppState>);
 
