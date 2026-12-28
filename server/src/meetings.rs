@@ -10,6 +10,7 @@ use axum::{
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use delonix_meet_application::agenda::AgendaService;
 use delonix_meet_application::meeting_reading::{invitee as invitee_dto, MeetingReadingService};
+use delonix_meet_application::quarantine::QuarantineService;
 use delonix_meet_domain::scheduling::calendar;
 pub(crate) use delonix_meet_domain::scheduling::calendar::Method as IcsMethod;
 use delonix_meet_domain::scheduling::meeting_reading::MeetingReader;
@@ -18,7 +19,11 @@ pub use delonix_meet_facade::agenda::MeetingItem;
 use delonix_meet_facade::meeting_reading::{
     ExternalInvitee, InviteeResponse, MeetingMinutes, MeetingReading, RoomNotes,
 };
-use delonix_meet_store::scheduling::{agenda::PgAgenda, meeting_reading::PgMeetingReader};
+use delonix_meet_facade::quarantine::{Quarantine, QuarantineRow};
+use delonix_meet_facade::Caller;
+use delonix_meet_store::scheduling::{
+    agenda::PgAgenda, meeting_reading::PgMeetingReader, quarantine::PgQuarantine,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -458,33 +463,6 @@ pub async fn quarantine_sweep(db: &sqlx::PgPool) -> Result<u64, ApiError> {
                  WHERE q.user_id = i.user_id AND q.meeting_id = i.meeting_id)
          ON CONFLICT DO NOTHING",
     )
-    .execute(db)
-    .await?;
-    Ok(res.rows_affected())
-}
-
-/// A mesma marcação, limitada ao que `quarantine_analytics` lê: membros da
-/// organização e reuniões começadas nos últimos `days` dias. Deixa a
-/// analítica exacta sem esperar pela tarefa de fundo, a um custo que depende
-/// da organização e não da base inteira (5-26 ms nas orgs maiores da base
-/// semeada).
-async fn quarantine_sweep_org(db: &sqlx::PgPool, org_id: Uuid, days: i32) -> Result<u64, ApiError> {
-    let in_org = crate::org::quarantine_subject_in_org_sql("$1", "i.user_id");
-    let res = sqlx::query(&format!(
-        "INSERT INTO meet_quarantine (user_id, meeting_id)
-         SELECT i.user_id, i.meeting_id FROM meeting_invitees i
-         JOIN meetings m ON m.id = i.meeting_id
-         WHERE i.status = 'pending'
-           AND m.starts_at >= now() - make_interval(days => $2)
-           AND m.starts_at < now()
-           AND {in_org}
-           AND NOT EXISTS (
-                 SELECT 1 FROM meet_quarantine q
-                 WHERE q.user_id = i.user_id AND q.meeting_id = i.meeting_id)
-         ON CONFLICT DO NOTHING"
-    ))
-    .bind(org_id)
-    .bind(days)
     .execute(db)
     .await?;
     Ok(res.rows_affected())
@@ -2534,13 +2512,6 @@ pub async fn respond(
 
 // ---------- analytics de quarentena ----------
 
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct QuarantineRow {
-    pub user_id: Uuid,
-    pub username: String,
-    pub count: i64,
-}
-
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct AnalyticsQuery {
@@ -2573,31 +2544,12 @@ pub async fn quarantine_analytics(
     axum::extract::Query(q): axum::extract::Query<AnalyticsQuery>,
 ) -> Result<Json<Vec<QuarantineRow>>, ApiError> {
     crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let days: i32 = match q.period.as_str() {
-        "week" => 7,
-        "month" => 30,
-        "quarter" => 90,
-        "year" => 365,
-        _ => 30,
+    let service = QuarantineService {
+        repository: PgQuarantine::new(state.db.clone(), crate::org::quarantine_subject_in_org_sql),
     };
-    // Depois da autorização: quem não é admin da org não põe a base a escrever.
-    quarantine_sweep_org(&state.db, org_id, days).await?;
-    let in_org = crate::org::quarantine_subject_in_org_sql("$2", "u.id");
-    let rows: Vec<QuarantineRow> = sqlx::query_as(&format!(
-        "SELECT u.id AS user_id, u.username, COUNT(*) AS count
-         FROM meet_quarantine mq
-         JOIN users u ON u.id = mq.user_id
-         JOIN meetings m ON m.id = mq.meeting_id
-         WHERE m.starts_at >= now() - make_interval(days => $1::int)
-           AND {in_org}
-         GROUP BY u.id, u.username
-         ORDER BY count DESC, u.username
-         LIMIT 100"
-    ))
-    .bind(days)
-    .bind(org_id)
-    .fetch_all(&state.db)
-    .await?;
+    // Só depois da autorização: quem não é admin da org não põe a base a escrever.
+    let caller = Caller::verified(auth.user_id, org_id);
+    let rows = service.ranking(&caller, &q.period).await?;
     Ok(Json(rows))
 }
 
