@@ -15,6 +15,7 @@ use delonix_meet_application::meeting_minutes::MinutesWritingService;
 use delonix_meet_application::meeting_options::{self, MeetingOptionsService};
 use delonix_meet_application::meeting_start::MeetingStartService;
 use delonix_meet_application::quarantine::QuarantineService;
+use delonix_meet_application::recurrence;
 use delonix_meet_application::{
     meeting_invitation::MeetingInvitationService, meeting_reading::MeetingReadingService,
 };
@@ -25,7 +26,6 @@ pub(crate) use delonix_meet_domain::scheduling::calendar::Method as IcsMethod;
 use delonix_meet_domain::scheduling::invitation::{external_emails, InvitationNotices};
 use delonix_meet_domain::scheduling::meeting_change::MeetingChangeNotices;
 use delonix_meet_domain::scheduling::meeting_start::{MeetingRooms, StartSignal};
-use delonix_meet_domain::scheduling::recurrence::Rule;
 use delonix_meet_domain::scheduling::session_options::Options;
 use delonix_meet_facade::agenda::Agenda;
 pub use delonix_meet_facade::agenda::MeetingItem;
@@ -54,6 +54,7 @@ use delonix_meet_store::scheduling::{
     meeting_start::PgScheduledMeetings,
     minutes::PgMinutes,
     quarantine::PgQuarantine,
+    recurrence::PgSeries,
     session_options::PgSessionOptions,
 };
 use serde::{Deserialize, Serialize};
@@ -497,14 +498,10 @@ pub async fn create(
     // Depois do commit: HTTP para fora, notificações e as instâncias filhas não
     // seguram locks. As recorrentes já eram escritas à parte (cada instância é
     // uma linha própria) — ficam onde estavam em efeito, só mais abaixo.
-    if meeting.recurrence_freq.is_some() {
-        let invitees: Vec<Uuid> = req
-            .invitee_ids
-            .iter()
-            .filter(|u| **u != auth.user_id)
-            .copied()
-            .collect();
-        generate_instances(&state.db, &meeting, &invitees).await;
+    // Uma falha não derruba o pedido: a passagem diária volta a tentar.
+    let series = PgSeries::new(state.db.clone());
+    if let Err(e) = recurrence::fill(&series, meeting.id, Utc::now()).await {
+        tracing::warn!(meeting_id = %meeting.id, error = %e, "série: ocorrências por gerar");
     }
     crate::webhooks::envia(&state, "meeting.created", fila).await;
     crate::notifications::meeting_invited(&state, &meeting, auth.user_id, &req.invitee_ids).await;
@@ -1875,141 +1872,10 @@ pub async fn quarantine_analytics(
 
 // ─── Recorrência ─────────────────────────────────────────────────────────────
 
-/// Gera as instâncias que faltam a uma reunião recorrente, até 6 meses no
-/// futuro. Uma falha não derruba quem chama: a passagem diária volta a tentar.
-pub async fn generate_instances(db: &sqlx::PgPool, parent: &Meeting, invitee_ids: &[Uuid]) {
-    if let Err(e) = write_missing_instances(db, parent, invitee_ids).await {
-        tracing::warn!(meeting_id = %parent.id, error = %e, "série: instâncias por gerar");
-    }
-}
-
-async fn write_missing_instances(
-    db: &sqlx::PgPool,
-    parent: &Meeting,
-    invitee_ids: &[Uuid],
-) -> Result<(), sqlx::Error> {
-    let Some(freq) = parent.recurrence_freq.as_deref() else {
-        return Ok(());
-    };
-    let rule = Rule {
-        freq,
-        interval: parent.recurrence_interval,
-        until: parent.recurrence_until,
-        count: parent.recurrence_count,
-        byday: parent.recurrence_byday.as_deref(),
-    };
-    let horizon = Utc::now() + ChronoDuration::days(183);
-    let occurrences = rule.occurrences(parent.starts_at, horizon);
-
-    let mut tx = db.begin().await?;
-    // A mãe fica trancada: duas réplicas a arrancar ao mesmo tempo geravam a
-    // série duas vezes. Nada na base impede duas instâncias à mesma hora.
-    sqlx::query("SELECT 1 FROM meetings WHERE id = $1 FOR UPDATE")
-        .bind(parent.id)
-        .execute(&mut *tx)
-        .await?;
-    // Só o que vem DEPOIS da última que já existe: gerar tudo outra vez
-    // duplicava a série em cada passagem, e trazia de volta a ocorrência que o
-    // anfitrião cancelou.
-    let last: Option<DateTime<Utc>> =
-        sqlx::query_scalar("SELECT max(starts_at) FROM meetings WHERE recurrence_parent_id = $1")
-            .bind(parent.id)
-            .fetch_one(&mut *tx)
-            .await?;
-    for starts_at in occurrences.into_iter().filter(|t| Some(*t) > last) {
-        let child_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO meetings (owner_id, title, description, kind, starts_at, duration_min, room_ref,
-                                   recurrence_freq, recurrence_interval, recurrence_until, recurrence_count,
-                                   recurrence_byday, recurrence_parent_id, org_id, room_code)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-             RETURNING id",
-        )
-        .bind(parent.owner_id)
-        .bind(&parent.title)
-        .bind(&parent.description)
-        .bind(&parent.kind)
-        .bind(starts_at)
-        .bind(parent.duration_min)
-        .bind(parent.room_ref)
-        .bind(&parent.recurrence_freq)
-        .bind(parent.recurrence_interval)
-        .bind(parent.recurrence_until)
-        .bind(parent.recurrence_count)
-        .bind(&parent.recurrence_byday)
-        .bind(parent.id)
-        // A ocorrência herda a organização da reunião-mãe (migração 0104) —
-        // a mesma organização, nunca uma inferida de novo.
-        .bind(parent.org_id)
-        // E herda a SALA: uma série semanal tem UM link, como no Zoom e no
-        // Teams. Criar uma sala por ocorrência daria 26 códigos diferentes
-        // para a mesma reunião de equipa — e 26 salas que ninguém abriria.
-        // Quem desempata a ocorrência que acabou é o `started_at`
-        // (`on_room_emptied`).
-        .bind(&parent.room_code)
-        .fetch_one(&mut *tx)
-        .await?;
-        sqlx::query(
-            "INSERT INTO meeting_invitees (meeting_id, user_id)
-             SELECT $1, u FROM unnest($2::uuid[]) u ON CONFLICT DO NOTHING",
-        )
-        .bind(child_id)
-        .bind(invitee_ids)
-        .execute(&mut *tx)
-        .await?;
-    }
-    // As ocorrências herdam as opções de sessão da reunião-mãe.
-    sqlx::query(
-        "UPDATE meetings c SET format = p.format, waiting_room = p.waiting_room,
-                auto_record = p.auto_record, record_quality = p.record_quality
-         FROM meetings p
-         WHERE p.id = $1 AND c.recurrence_parent_id = p.id",
-    )
-    .bind(parent.id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await
-}
-
-/// Cron diário: para cada reunião recorrente (pai) ainda ativa, garante que
-/// existem instâncias filhas para os próximos 6 meses.
+/// Cron diário: empurra o horizonte das séries activas.
 pub async fn extend_recurrence_horizon(db: &sqlx::PgPool) {
-    // Pais com recorrência ativa (sem data de fim ou com data futura)
-    let parents: Vec<Meeting> = sqlx::query_as(&format!(
-        "SELECT {MEETING_COLUMNS}
-         FROM meetings
-         WHERE recurrence_freq IS NOT NULL
-           AND recurrence_parent_id IS NULL
-           AND (recurrence_until IS NULL OR recurrence_until > now()::date)"
-    ))
-    .fetch_all(db)
-    .await
-    .unwrap_or_default();
-
-    for parent in parents {
-        // Conta instâncias filhas já existentes
-        let existing: (i64,) =
-            sqlx::query_as("SELECT COUNT(*) FROM meetings WHERE recurrence_parent_id = $1")
-                .bind(parent.id)
-                .fetch_one(db)
-                .await
-                .unwrap_or((0,));
-
-        // Invitees do pai
-        let invitees: Vec<Uuid> =
-            sqlx::query_scalar("SELECT user_id FROM meeting_invitees WHERE meeting_id = $1")
-                .bind(parent.id)
-                .fetch_all(db)
-                .await
-                .unwrap_or_default();
-
-        // Se count limitado e já gerámos tudo, skip
-        if let Some(max) = parent.recurrence_count {
-            if existing.0 >= (max - 1) as i64 {
-                continue;
-            }
-        }
-
-        generate_instances(db, &parent, &invitees).await;
+    if let Err(e) = recurrence::extend_all(&PgSeries::new(db.clone()), Utc::now()).await {
+        tracing::warn!(error = %e, "séries: a passagem diária falhou");
     }
 }
 

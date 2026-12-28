@@ -8,4 +8,5 @@ pub mod meeting_reading;
 pub mod meeting_start;
 pub mod minutes;
 pub mod quarantine;
+pub mod recurrence;
 pub mod session_options;
