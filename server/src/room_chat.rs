@@ -225,7 +225,7 @@ pub async fn retention_sweep(state: &crate::AppState) -> Result<u64, sqlx::Error
     }
     // Legal hold (A-08): as mensagens retidas ficam. Por mensagem e não por
     // sala — um hold sobre UMA pessoa guarda o que ela escreveu, não a sala
-    // inteira. O gatilho da 0129 recusaria o DELETE de qualquer forma; filtrar
+    // inteira. O gatilho da 0134 recusaria o DELETE de qualquer forma; filtrar
     // aqui é o que deixa a varredura apagar o resto em vez de falhar inteira.
     let r = sqlx::query(
         "DELETE FROM room_chat_messages

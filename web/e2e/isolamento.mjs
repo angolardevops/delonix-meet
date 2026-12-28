@@ -434,6 +434,25 @@ if (caixaB.status === 201 && caixaB.json?.id && typeof caixaB.json?.token === 's
   else nok('e a caixa da B CONTINUA LÁ, activa e inalterada', `${depoisG.status}: ${JSON.stringify(depoisG.json).slice(0, 120)}`)
 } else nok('B cria uma caixa de captura', `${caixaB.status}: ${JSON.stringify(caixaB.json).slice(0, 160)}`)
 
+console.log('\n--- páginas de emissão (link próprio) da org B ---')
+const paginasB = `/api/orgs/${B.orgId}/live-pages`
+const paginaB = await req(paginasB, { token: B.token, method: 'POST', body: { title: 'Só da B', visibility: 'organization' } })
+if (paginaB.status === 201 && paginaB.json?.id) {
+  ok('B cria uma página de emissão → 201')
+  const p = `/api/orgs/${B.orgId}/live-pages/${paginaB.json.id}`
+  await recusadoNaPorta('A lista as páginas da org B', paginasB, { token: A.token })
+  await recusadoNaPorta('A cria uma página na org B', paginasB, { token: A.token, method: 'POST', body: { title: 'intrusa' } })
+  await recusadoNaPorta('A altera uma página da org B', p, { token: A.token, method: 'PATCH', body: { visibility: 'link' } })
+  await recusadoNaPorta('A apaga uma página da org B', p, { token: A.token, method: 'DELETE' })
+  const peloDaA = `/api/orgs/${A.orgId}/live-pages/${paginaB.json.id}`
+  await recusado('A altera a página da B pelo caminho da org A', peloDaA, { token: A.token, method: 'PATCH', body: { visibility: 'link' } })
+  await recusado('A apaga a página da B pelo caminho da org A', peloDaA, { token: A.token, method: 'DELETE' })
+  await recusado('A vê uma emissão que é só da org B', `/api/live/${paginaB.json.slug}`, { token: A.token })
+  const vista = await req(`/api/live/${paginaB.json.slug}`, { token: B.token })
+  if (vista.status === 200 && vista.json?.title === 'Só da B') ok('e a página da B CONTINUA LÁ, inalterada')
+  else nok('e a página da B CONTINUA LÁ, inalterada', `${vista.status}: ${JSON.stringify(vista.json).slice(0, 120)}`)
+} else nok('B cria uma página de emissão', `${paginaB.status}: ${JSON.stringify(paginaB.json).slice(0, 160)}`)
+
 console.log('\n--- destinos de directo guardados da org B ---')
 await recusado('A lista destinos de emissão da org B', `/api/orgs/${B.orgId}/stream-destinations`, { token: A.token })
 const CHAVE_DESTINO_B = `chave-secreta-da-b-${marca}`

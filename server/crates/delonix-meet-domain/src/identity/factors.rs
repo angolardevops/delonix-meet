@@ -9,7 +9,11 @@
 //! `require_mfa`. É a leitura mais restritiva — uma pessoa em duas
 //! organizações cumpre a regra da mais exigente.
 
+use async_trait::async_trait;
 use delonix_meet_core::DomainError;
+use uuid::Uuid;
+
+use super::api_key::RepositoryError;
 
 pub const LAST_FACTOR_REQUIRED: &str = "security.last_factor_required";
 
@@ -34,6 +38,12 @@ impl Factors {
     pub fn any(&self) -> bool {
         self.count() > 0
     }
+}
+
+/// Os segundos factores que uma conta tem agora.
+#[async_trait]
+pub trait FactorSource: Send + Sync {
+    async fn factors(&self, user_id: Uuid) -> Result<Factors, RepositoryError>;
 }
 
 pub fn check_removal(

@@ -32,6 +32,11 @@ struct IdpAnswer {
     email: String,
     /// Nonce do pedido de autorização em curso (lido do `Location`).
     nonce: String,
+    /// `sub` a afirmar; `None` = `sub-{email}` (uma pessoa por email).
+    subject: Option<String>,
+    /// `email_verified` a afirmar; `None` = `true`. Um IdP que não verifica
+    /// emails (o Odoo) diz `false`.
+    email_verified: Option<bool>,
 }
 
 struct FakeIdp {
@@ -64,20 +69,27 @@ async fn idp_jwks(State(s): State<IdpState>) -> Json<Value> {
 }
 
 async fn idp_token(State(s): State<IdpState>) -> Json<Value> {
-    let (email, nonce) = {
+    let (email, nonce, subject, email_verified) = {
         let a = s.answer.lock().unwrap();
-        (a.email.clone(), a.nonce.clone())
+        (
+            a.email.clone(),
+            a.nonce.clone(),
+            a.subject
+                .clone()
+                .unwrap_or_else(|| format!("sub-{}", a.email)),
+            a.email_verified.unwrap_or(true),
+        )
     };
     let now = chrono::Utc::now().timestamp();
     let claims = json!({
         "iss": s.issuer,
-        "sub": format!("sub-{email}"),
+        "sub": subject,
         "aud": CLIENT_ID,
         "iat": now,
         "exp": now + 300,
         "nonce": nonce,
         "email": email,
-        "email_verified": true,
+        "email_verified": email_verified,
         "name": format!("Pessoa {email}"),
     });
     let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256);
@@ -1174,6 +1186,216 @@ async fn em_producao_sem_endereco_publico_o_sso_recusa(db: sqlx::PgPool) {
 }
 
 // ---------------------------------------------------------------------------
+//  Lacuna 7 (medida pelo Delonix 360, 2026-12-08): o SSO não guardava para
+//  onde voltar. Quem abria o link de uma sala sem sessão e entrava pelo IdP
+//  acabava no Início, sem a sala. O `next` vai no `authorize`, fica no
+//  servidor com o `state` do pedido, e volta no fim do fluxo.
+// ---------------------------------------------------------------------------
+
+fn enc(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+/// `authorize` com a query dada; devolve o `state` e o `nonce` do pedido.
+async fn sso_authorize(app: &TestApp, query: &str) -> (String, String) {
+    let r = app
+        .raw(
+            reqwest::Method::GET,
+            &format!("/api/auth/sso/authorize?{query}"),
+            &[],
+            None,
+        )
+        .await;
+    // Um `next` inválido nunca é um erro: o pedido segue para o IdP.
+    assert_eq!(r.status, 302, "sso/authorize?{query}: {}", r.text);
+    let location = url::Url::parse(&r.header("location").unwrap()).unwrap();
+    let q = |k: &str| {
+        location
+            .query_pairs()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.to_string())
+            .unwrap()
+    };
+    (q("state"), q("nonce"))
+}
+
+/// O callback do pedido `(state, nonce)`, com o IdP a afirmar `email` e
+/// `extra` acrescentado à query; devolve o `Location`.
+async fn sso_callback_location(
+    app: &TestApp,
+    idp: &FakeIdp,
+    (state, nonce): &(String, String),
+    email: &str,
+    extra: &str,
+) -> String {
+    {
+        let mut a = idp.answer.lock().unwrap();
+        a.email = email.to_string();
+        a.nonce = nonce.clone();
+    }
+    let r = app
+        .raw(
+            reqwest::Method::GET,
+            &format!("/api/auth/sso/callback?code=codigo-falso&state={state}{extra}"),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, 302, "callback: {}", r.text);
+    r.header("location").unwrap()
+}
+
+/// O `next` que o frontend recebe no fragmento (`#/sso-complete?next=…&…`).
+fn next_in_fragment(location: &str) -> Option<String> {
+    let fragment = location.split_once('#').map(|(_, f)| f).unwrap_or("");
+    let query = fragment.split_once('?').map(|(_, q)| q).unwrap_or("");
+    url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == "next")
+        .map(|(_, v)| v.into_owned())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn sso_next_returns_to_the_room(db: sqlx::PgPool) {
+    let app = TestApp::spawn_with(db, &[("OUTBOUND_ALLOW_HOSTS", "127.0.0.1")]).await;
+    let admin = app.new_org("next-sala.test").await;
+    let idp = FakeIdp::start().await;
+    wire_sso(&app, &admin, &idp).await;
+
+    for sala in ["/#/r/abc-DEF_123", "/#/r/abc-DEF_123?voice"] {
+        let pedido =
+            sso_authorize(&app, &format!("domain=next-sala.test&next={}", enc(sala))).await;
+        let loc = sso_callback_location(&app, &idp, &pedido, &admin.email, "").await;
+        assert!(loc.contains("/#/sso-complete?next="), "{loc}");
+        assert_eq!(next_in_fragment(&loc).as_deref(), Some(sala), "{loc}");
+        // A sessão abre-se na mesma: o token continua no fragmento, e é desta pessoa.
+        let token = loc.split("token=").nth(1).expect("token no fragmento");
+        assert_eq!(jwt_claims(token)["sub"], admin.user_id);
+    }
+
+    // Controlo: sem `next`, o fim do fluxo é o de sempre (o Início).
+    let pedido = sso_authorize(&app, "domain=next-sala.test").await;
+    let loc = sso_callback_location(&app, &idp, &pedido, &admin.email, "").await;
+    assert!(loc.contains("/#/sso-complete?token="), "{loc}");
+    assert_eq!(next_in_fragment(&loc), None);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn sso_next_ignores_unsafe_destinations(db: sqlx::PgPool) {
+    let app = TestApp::spawn_with(db, &[("OUTBOUND_ALLOW_HOSTS", "127.0.0.1")]).await;
+    let admin = app.new_org("next-mau.test").await;
+    let idp = FakeIdp::start().await;
+    wire_sso(&app, &admin, &idp).await;
+
+    let enorme = format!("/#/r/{}", "a".repeat(5000));
+    for mau in [
+        "//evil.com",
+        "//evil.com/#/r/abc",
+        "https://evil.com/#/r/abc",
+        "/\\evil.com",
+        "javascript:alert(document.domain)",
+        "/#/r/abc\r\nLocation: https://evil.com",
+        "/#/sso-complete?token=roubado",
+        enorme.as_str(),
+    ] {
+        let pedido = sso_authorize(&app, &format!("domain=next-mau.test&next={}", enc(mau))).await;
+        // Nem chega à base: o que fica com o `state` é NULL.
+        let guardado: Option<String> =
+            sqlx::query_scalar("SELECT next FROM sso_pending_states WHERE state = $1")
+                .bind(&pedido.0)
+                .fetch_one(&app.db)
+                .await
+                .unwrap();
+        assert_eq!(guardado, None, "{mau:?} ficou guardado");
+        let loc = sso_callback_location(&app, &idp, &pedido, &admin.email, "").await;
+        // A pessoa entra na mesma, e vai para o Início.
+        assert!(loc.contains("/#/sso-complete?token="), "{mau:?} → {loc}");
+        assert_eq!(next_in_fragment(&loc), None, "{mau:?} → {loc}");
+        assert!(!loc.contains("evil"), "{mau:?} → {loc}");
+    }
+}
+
+/// O `next` está preso ao `state` do SEU pedido: nem outro pedido o aproveita,
+/// nem um `next` posto no callback (que o browser controla) conta.
+#[sqlx::test(migrations = "./migrations")]
+async fn sso_next_of_another_request_is_not_reused(db: sqlx::PgPool) {
+    let app = TestApp::spawn_with(db, &[("OUTBOUND_ALLOW_HOSTS", "127.0.0.1")]).await;
+    let admin = app.new_org("next-outro.test").await;
+    let idp = FakeIdp::start().await;
+    wire_sso(&app, &admin, &idp).await;
+
+    let a = sso_authorize(
+        &app,
+        &format!("domain=next-outro.test&next={}", enc("/#/r/sala-a")),
+    )
+    .await;
+    let b = sso_authorize(&app, "domain=next-outro.test").await;
+    let c = sso_authorize(
+        &app,
+        &format!("domain=next-outro.test&next={}", enc("/#/r/sala-c")),
+    )
+    .await;
+
+    // B não pediu destino: nem o de A, nem o de C, nem o que vier no callback.
+    let extra = format!("&next={}", enc("/#/r/intruso"));
+    let loc = sso_callback_location(&app, &idp, &b, &admin.email, &extra).await;
+    assert_eq!(next_in_fragment(&loc), None, "{loc}");
+    assert!(!loc.contains("intruso") && !loc.contains("sala-"), "{loc}");
+
+    // Cada um volta ao SEU, e um `next` no callback não o troca.
+    let loc = sso_callback_location(&app, &idp, &c, &admin.email, &extra).await;
+    assert_eq!(
+        next_in_fragment(&loc).as_deref(),
+        Some("/#/r/sala-c"),
+        "{loc}"
+    );
+    let loc = sso_callback_location(&app, &idp, &a, &admin.email, "").await;
+    assert_eq!(
+        next_in_fragment(&loc).as_deref(),
+        Some("/#/r/sala-a"),
+        "{loc}"
+    );
+
+    // E o `state` de A, gasto, não devolve o destino a mais ninguém.
+    let r = app
+        .raw(
+            reqwest::Method::GET,
+            &format!("/api/auth/sso/callback?code=codigo-falso&state={}", a.0),
+            &[],
+            None,
+        )
+        .await;
+    assert_eq!(r.status, 401, "state reutilizado: {}", r.text);
+}
+
+/// Com um segundo factor local, o destino segue com o desafio (`#/sso-mfa`).
+#[sqlx::test(migrations = "./migrations")]
+async fn sso_next_survives_the_local_mfa_challenge(db: sqlx::PgPool) {
+    let app = TestApp::spawn_with(db, &[("OUTBOUND_ALLOW_HOSTS", "127.0.0.1")]).await;
+    let admin = app.new_org("next-mfa.test").await;
+    enable_mfa(&app, &admin.token).await;
+    let idp = FakeIdp::start().await;
+    wire_sso(&app, &admin, &idp).await;
+
+    let pedido = sso_authorize(
+        &app,
+        &format!("domain=next-mfa.test&next={}", enc("/#/r/sala-mfa")),
+    )
+    .await;
+    let loc = sso_callback_location(&app, &idp, &pedido, &admin.email, "").await;
+    assert!(loc.contains("/#/sso-mfa?next="), "{loc}");
+    assert!(loc.contains("&mfa_token="), "{loc}");
+    assert!(
+        !loc.contains("token=ey") || loc.contains("mfa_token=ey"),
+        "{loc}"
+    );
+    assert_eq!(
+        next_in_fragment(&loc).as_deref(),
+        Some("/#/r/sala-mfa"),
+        "{loc}"
+    );
+}
+
+// ---------------------------------------------------------------------------
 //  A provisão pelo operador dá o domínio por provado (decisão do dono,
 //  2026-10-10) — e o domínio que muda sem prova perde-a (migração 0113).
 // ---------------------------------------------------------------------------
@@ -1291,4 +1513,228 @@ async fn o_dominio_que_muda_sem_prova_perde_a_prova(db: sqlx::PgPool) {
     .await
     .unwrap();
     assert!(provado(&app, admin.org().to_string()).await);
+}
+
+/// IdP Odoo, 2026-10-26 — uma conta ainda POR LIGAR (local, nunca entrou por
+/// SSO) achava-se pelo email e ficava presa ao (iss, sub) de quem o IdP
+/// afirmasse ter esse email. Num IdP que não verifica emails -- o Odoo deixa
+/// cada utilizador mudar o seu nas preferências -- um colega punha lá o
+/// email da vítima e ficava com a conta dela, para sempre. Ligar por email
+/// passa a exigir `email_verified: true`.
+#[sqlx::test(migrations = "./migrations")]
+async fn sso_does_not_link_an_unbound_account_by_an_unverified_email(db: sqlx::PgPool) {
+    let app = TestApp::spawn_with(db, &[("OUTBOUND_ALLOW_HOSTS", "127.0.0.1")]).await;
+    let admin = app.new_org("teta.test").await;
+    let vitima = app.add_member(&admin, "vitima", "member").await;
+    let idp = FakeIdp::start().await;
+    wire_sso(&app, &admin, &idp).await;
+    app.verify_domain(admin.org()).await;
+
+    // O ataque: o colega entra com a SUA identidade no IdP (sub próprio), com
+    // o email da vítima nas preferências; o IdP não verifica emails.
+    {
+        let mut a = idp.answer.lock().unwrap();
+        a.subject = Some("sub-colega".into());
+        a.email_verified = Some(false);
+    }
+    let (st, sub, body) = sso_flow(&app, &idp, "teta.test", &vitima.email).await;
+    assert_eq!(
+        (st, sub.as_deref()),
+        (403, None),
+        "conta da vítima entregue por um email que o IdP não verificou: {body}"
+    );
+    assert_eq!(body["code"], "sso.link_unproven", "{body}");
+    let bound: String = sqlx::query_scalar("SELECT sso_subject FROM users WHERE id = $1::uuid")
+        .bind(&vitima.user_id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(bound, "", "a conta da vítima ficou ligada ao colega");
+
+    // Controlo positivo: um IdP que GARANTE o email liga a conta existente à
+    // identidade da própria pessoa (a migração de conta local para SSO).
+    {
+        let mut a = idp.answer.lock().unwrap();
+        a.subject = Some("sub-vitima".into());
+        a.email_verified = Some(true);
+    }
+    let (st, sub, body) = sso_flow(&app, &idp, "teta.test", &vitima.email).await;
+    assert_eq!(st, 302, "ligação com email verificado: {body}");
+    assert_eq!(sub.as_deref(), Some(vitima.user_id.as_str()));
+}
+
+/// IdP Odoo, 2026-10-26 — a conta encontra-se pela identidade federada
+/// (iss, sub) antes do email. Procurar pelo email primeiro partia a conta de
+/// quem mudasse de email no IdP: o callback não a achava e criava outra.
+#[sqlx::test(migrations = "./migrations")]
+async fn sso_finds_the_account_by_subject_when_the_idp_email_changes(db: sqlx::PgPool) {
+    let app = TestApp::spawn_with(db, &[("OUTBOUND_ALLOW_HOSTS", "127.0.0.1")]).await;
+    let admin = app.new_org("iota.test").await;
+    let idp = FakeIdp::start().await;
+    wire_sso(&app, &admin, &idp).await;
+    app.verify_domain(admin.org()).await;
+    {
+        let mut a = idp.answer.lock().unwrap();
+        a.subject = Some("sub-ana".into());
+        a.email_verified = Some(false);
+    }
+
+    // Primeira entrada: a conta nasce por JIT, ligada a (iss, sub-ana).
+    let (st, primeira, body) = sso_flow(&app, &idp, "iota.test", "ana@iota.test").await;
+    assert_eq!(st, 302, "JIT: {body}");
+    assert!(primeira.is_some());
+
+    // A Ana muda de email no IdP; o sub é o mesmo.
+    let (st, segunda, body) = sso_flow(&app, &idp, "iota.test", "ana.silva@iota.test").await;
+    assert_eq!(st, 302, "a mesma pessoa, com outro email: {body}");
+    assert_eq!(segunda, primeira, "abriu outra conta em vez da da Ana");
+    assert_eq!(
+        user_id_by_email(&app, "ana.silva@iota.test").await,
+        None,
+        "criou uma segunda conta para a mesma identidade"
+    );
+}
+
+/// Duas contas presas à mesma identidade (herança do tempo em que se
+/// procurava pelo email) não se resolvem escolhendo uma -- seria autoridade
+/// por sorteio (invariante 9). Recusa-se.
+#[sqlx::test(migrations = "./migrations")]
+async fn sso_refuses_an_identity_bound_to_two_accounts(db: sqlx::PgPool) {
+    let app = TestApp::spawn_with(db, &[("OUTBOUND_ALLOW_HOSTS", "127.0.0.1")]).await;
+    let admin = app.new_org("kappa.test").await;
+    let idp = FakeIdp::start().await;
+    wire_sso(&app, &admin, &idp).await;
+    app.verify_domain(admin.org()).await;
+    idp.answer.lock().unwrap().subject = Some("sub-bia".into());
+
+    // Controlo positivo: a primeira entrada abre a conta da Bia.
+    let (st, sub, body) = sso_flow(&app, &idp, "kappa.test", "bia@kappa.test").await;
+    assert_eq!(st, 302, "{body}");
+    assert!(sub.is_some());
+
+    // Uma segunda conta com a mesma identidade federada.
+    sqlx::query(
+        "INSERT INTO users (email, username, password_hash, sso_provider, sso_subject)
+         VALUES ('bia.antiga@kappa.test', 'bia-antiga', 'x', $1, 'sub-bia')",
+    )
+    .bind(&idp.issuer)
+    .execute(&app.db)
+    .await
+    .unwrap();
+
+    let (st, sub, body) = sso_flow(&app, &idp, "kappa.test", "bia@kappa.test").await;
+    assert_eq!(
+        (st, sub.as_deref()),
+        (403, None),
+        "escolheu uma de duas contas: {body}"
+    );
+    assert_eq!(body["code"], "sso.identity_ambiguous", "{body}");
+}
+
+async fn set_org_odoo(app: &TestApp, org_id: &str, odoo_url: &str) {
+    sqlx::query("UPDATE organizations SET odoo_enabled = TRUE, odoo_url = $1 WHERE id = $2::uuid")
+        .bind(odoo_url)
+        .bind(org_id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+}
+
+async fn make_odoo_managed(app: &TestApp, user_id: &str, odoo_org_id: &str, odoo_uid: i32) {
+    sqlx::query(
+        "UPDATE users SET odoo_org_id = $1::uuid, odoo_uid = $2, odoo_managed = TRUE
+         WHERE id = $3::uuid",
+    )
+    .bind(odoo_org_id)
+    .bind(odoo_uid)
+    .bind(user_id)
+    .execute(&app.db)
+    .await
+    .unwrap();
+}
+
+/// IdP Odoo, 2026-10-26 — as contas que o directório do Odoo sincroniza nascem
+/// por ligar, e o Odoo não garante emails. Sem outra prova ficavam sem SSO (e
+/// sem entrada nenhuma com `enforce_sso`). A prova é o próprio directório: a
+/// conta é gerida pelo Odoo desta org, e esse Odoo, como IdP, afirma o
+/// `odoo_uid` dela.
+#[sqlx::test(migrations = "./migrations")]
+async fn sso_links_a_directory_account_when_its_own_odoo_asserts_its_uid(db: sqlx::PgPool) {
+    let app = TestApp::spawn_with(db, &[("OUTBOUND_ALLOW_HOSTS", "127.0.0.1")]).await;
+    let admin = app.new_org("lambda.test").await;
+    let membro = app.add_member(&admin, "rui", "member").await;
+    let idp = FakeIdp::start().await;
+    wire_sso(&app, &admin, &idp).await;
+    app.verify_domain(admin.org()).await;
+    make_odoo_managed(&app, &membro.user_id, admin.org(), 41).await;
+    idp.answer.lock().unwrap().email_verified = Some(false);
+
+    // O Odoo da org é OUTRO (outra origem): o directório não prova nada.
+    set_org_odoo(&app, admin.org(), "https://outro-odoo.lambda.test").await;
+    idp.answer.lock().unwrap().subject = Some("41".into());
+    let (st, _sub, body) = sso_flow(&app, &idp, "lambda.test", &membro.email).await;
+    assert_eq!(
+        st, 403,
+        "ligou pela palavra de um Odoo que não gere a conta: {body}"
+    );
+    assert_eq!(body["code"], "sso.link_unproven", "{body}");
+
+    // O Odoo certo, mas um colega (outro uid) com o email do Rui.
+    set_org_odoo(&app, admin.org(), &idp.issuer).await;
+    idp.answer.lock().unwrap().subject = Some("42".into());
+    let (st, _sub, body) = sso_flow(&app, &idp, "lambda.test", &membro.email).await;
+    assert_eq!(st, 403, "o colega ficou com a conta do Rui: {body}");
+    assert_eq!(body["code"], "sso.link_unproven", "{body}");
+
+    // O próprio Rui: o seu Odoo afirma o seu uid.
+    idp.answer.lock().unwrap().subject = Some("41".into());
+    let (st, sub, body) = sso_flow(&app, &idp, "lambda.test", &membro.email).await;
+    assert_eq!(
+        st, 302,
+        "a conta sincronizada não se ligou ao seu Odoo: {body}"
+    );
+    assert_eq!(sub.as_deref(), Some(membro.user_id.as_str()));
+}
+
+/// Invariante 9 — uma conta gerida pelo Odoo de OUTRA org não se liga pelo IdP
+/// desta, nem com o email garantido: seria uma segunda autoridade.
+#[sqlx::test(migrations = "./migrations")]
+async fn sso_does_not_link_an_account_managed_by_another_orgs_odoo(db: sqlx::PgPool) {
+    let app = TestApp::spawn_with(db, &[("OUTBOUND_ALLOW_HOSTS", "127.0.0.1")]).await;
+    let admin = app.new_org("mu.test").await;
+    let outra = app.new_org("nu.test").await;
+    let membro = app.add_member(&admin, "eva", "member").await;
+    let idp = FakeIdp::start().await;
+    wire_sso(&app, &admin, &idp).await;
+    app.verify_domain(admin.org()).await;
+    make_odoo_managed(&app, &membro.user_id, outra.org(), 7).await;
+    {
+        let mut a = idp.answer.lock().unwrap();
+        a.subject = Some("sub-eva".into());
+        a.email_verified = Some(true);
+    }
+
+    let (st, sub, body) = sso_flow(&app, &idp, "mu.test", &membro.email).await;
+    assert_eq!(
+        (st, sub.as_deref()),
+        (403, None),
+        "a conta de outra autoridade foi ligada: {body}"
+    );
+    assert_eq!(body["code"], "sso.link_unproven", "{body}");
+
+    // Nem pelo directório: o Odoo desta org afirma o uid certo, mas a conta é
+    // gerida pelo Odoo da OUTRA.
+    set_org_odoo(&app, admin.org(), &idp.issuer).await;
+    {
+        let mut a = idp.answer.lock().unwrap();
+        a.subject = Some("7".into());
+        a.email_verified = Some(false);
+    }
+    let (st, sub, body) = sso_flow(&app, &idp, "mu.test", &membro.email).await;
+    assert_eq!(
+        (st, sub.as_deref()),
+        (403, None),
+        "o directório de uma org ligou uma conta gerida por outra: {body}"
+    );
+    assert_eq!(body["code"], "sso.link_unproven", "{body}");
 }

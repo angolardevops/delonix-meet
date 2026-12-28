@@ -218,3 +218,61 @@ async fn reivindicacao_recente_nao_e_retomada(db: sqlx::PgPool) {
     assert_eq!(n, 0, "uma reivindicação recente foi retomada");
     assert_eq!(r.fake.calls(), 0, "o Ollama foi chamado sem necessidade");
 }
+
+/// **Quem sai a meio não fica com a acta de todos.** O primeiro a sair grava o
+/// que ouviu e o resumo faz-se com isso; quem fica até ao fim grava mais, e o
+/// resumo refaz-se com a reunião inteira. Quem entrou tarde e grava menos não
+/// tira nada a ninguém.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_acta_mais_longa_fica_e_resume_se_de_novo(db: sqlx::PgPool) {
+    let r = setup(db, Reply::Answer(RESUMO.into())).await;
+    let (app, a, id) = (&r.app, &r.a, r.meeting_id.clone());
+    let gravar = |minutes: &'static str, transcript: String| {
+        let id = id.clone();
+        async move {
+            let (st, body) = app
+                .put(
+                    &format!("/api/meetings/{id}/minutes"),
+                    Some(&a.token),
+                    json!({"minutes": minutes, "transcript": transcript}),
+                )
+                .await;
+            assert_eq!(st, 204, "{body}");
+        }
+    };
+    let guardado = || async {
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT minutes, transcript FROM meetings WHERE id = $1::uuid",
+        )
+        .bind(&id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        delonix_server::mom_summary_due(&app.state).await.unwrap(),
+        1
+    );
+    assert!(estado(app, &id).await.2, "o resumo da primeira metade");
+
+    let inteira = format!("{TRANSCRIPT} A Marta fica com o orçamento até sexta.");
+    gravar("ata por regras, inteira", inteira.clone()).await;
+    assert!(
+        !estado(app, &id).await.2,
+        "o resumo de meia reunião deixa de valer"
+    );
+    assert_eq!(
+        delonix_server::mom_summary_due(&app.state).await.unwrap(),
+        1
+    );
+    assert_eq!(guardado().await, (RESUMO.to_string(), inteira.clone()));
+
+    // Entrou tarde, ouviu menos.
+    gravar("ata de quem entrou tarde", "Até à próxima.".into()).await;
+    assert_eq!(guardado().await, (RESUMO.to_string(), inteira.clone()));
+
+    // A mesma transcrição: uma correcção à mão, que não se resume por cima.
+    gravar("ata corrigida à mão", inteira.clone()).await;
+    assert_eq!(guardado().await.0, "ata corrigida à mão");
+    assert!(estado(app, &id).await.2);
+}

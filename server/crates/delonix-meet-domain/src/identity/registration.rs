@@ -9,10 +9,12 @@
 //! `saas` + `open` + `multi`, e continua igual (mesmas mensagens, mesmos
 //! códigos HTTP).
 
+use async_trait::async_trait;
 use delonix_meet_core::edition::{Edition, RegistrationMode, TenancyMode};
 use delonix_meet_core::DomainError;
 use uuid::Uuid;
 
+use super::sign_in::Account;
 use super::validation;
 
 #[derive(Debug, Clone)]
@@ -71,6 +73,38 @@ pub enum RegistrationPlan {
     },
     /// Cria a conta e junta-a à organização única da instalação.
     JoinOrganization { org_id: Uuid, as_admin: bool },
+}
+
+/// Uma conta por criar. Sem `Debug`: leva o hash da palavra-passe.
+pub struct NewAccount {
+    pub email: String,
+    pub username: String,
+    pub password_hash: String,
+}
+
+/// O que ficou criado.
+#[derive(Clone, Debug)]
+pub struct Registered {
+    pub account: Account,
+    pub org_id: Uuid,
+}
+
+/// A decisão sobre um retrato da instalação, já com a política e o pedido.
+pub type Decision<'a> =
+    &'a (dyn Fn(&InstallationSnapshot) -> Result<RegistrationPlan, DomainError> + Send + Sync);
+
+#[async_trait]
+pub trait RegistrationRepository: Send + Sync {
+    /// O retrato de agora, sem trinco: serve para recusar cedo.
+    async fn snapshot(&self, email: &str) -> Result<InstallationSnapshot, DomainError>;
+    /// Cria a conta e a organização numa transação com trinco, e decide outra
+    /// vez lá dentro: duas contas a nascer ao mesmo tempo numa instalação vazia
+    /// não são ambas «a primeira».
+    async fn register(
+        &self,
+        account: &NewAccount,
+        decide: Decision<'_>,
+    ) -> Result<(Registered, RegistrationPlan), DomainError>;
 }
 
 /// Decide o registo. Os erros de forma mantêm as mensagens que o web já

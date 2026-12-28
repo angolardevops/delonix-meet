@@ -157,7 +157,12 @@ async fn sem_proibicao_nao_se_envia_politica_nenhuma(db: sqlx::PgPool) {
     let a = app.new_org("permite-google.ao").await;
     let code = sala(&app, &a).await;
 
-    // Por omissão (migração 0127) a organização permite: nada a dizer.
+    // Uma organização nova nasce com a proibição (migração 0131).
+    let tipos = tipos_ate_ao_joined(&app, &code, &a).await;
+    assert!(tipos.iter().any(|t| t == "caption-policy"), "{tipos:?}");
+
+    // Quem a levanta deixa de receber a política: nada a dizer.
+    politica(&app, &a, true).await;
     let tipos = tipos_ate_ao_joined(&app, &code, &a).await;
     assert!(
         !tipos.iter().any(|t| t == "caption-policy"),
@@ -185,9 +190,10 @@ async fn sem_proibicao_nao_se_envia_politica_nenhuma(db: sqlx::PgPool) {
     assert_eq!(
         acoes,
         vec![
+            "org.web_speech_allowed".to_string(),
             "org.web_speech_forbidden".to_string(),
             "org.web_speech_allowed".to_string()
         ],
-        "as duas decisões ficam na auditoria, por ordem"
+        "as três decisões ficam na auditoria, por ordem"
     );
 }

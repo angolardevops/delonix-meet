@@ -5,6 +5,7 @@
 //! Portado de `web/e2e/isolamento.mjs` (secção «reuniões, gravações e quadros»).
 mod common;
 
+use chrono::Datelike;
 use chrono::{Duration, Utc};
 use common::{assert_denied, TestApp, INVENTED_ID};
 use serde_json::{json, Value};
@@ -226,6 +227,71 @@ async fn recurring_meeting_current_behavior_count_off_by_one(db: sqlx::PgPool) {
             .count(),
         3
     );
+}
+
+/// Uma série mensal a partir do dia 31 punha o servidor num ciclo sem fim: a
+/// data seguinte (31 de Fevereiro) não existe, e a conta ficava parada.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_monthly_series_on_the_31st_is_created(db: sqlx::PgPool) {
+    let app = TestApp::spawn(db).await;
+    let a = app.new_org("alfa.test").await;
+    // O próximo dia 31 seguido de um mês sem dia 31.
+    let start = (1..)
+        .map(|d| chrono::Utc::now() + chrono::Duration::days(d))
+        .find(|t| t.day() == 31 && !matches!(t.month(), 7 | 12))
+        .unwrap();
+    let create = app.post(
+        "/api/meetings",
+        Some(&a.token),
+        json!({"title": "Fecho", "starts_at": start.to_rfc3339(), "recurrence_freq": "monthly"}),
+    );
+    let (st, m) = tokio::time::timeout(std::time::Duration::from_secs(20), create)
+        .await
+        .expect("a criação da série não acabou");
+    assert_eq!(st, 200, "{m}");
+    let (_, list) = app.get("/api/meetings", Some(&a.token)).await;
+    let months: std::collections::BTreeSet<&str> = (list.as_array().unwrap().iter())
+        .map(|x| &x["starts_at"].as_str().unwrap()[..7])
+        .collect();
+    assert_eq!(months.len(), list.as_array().unwrap().len(), "uma por mês");
+    assert!(months.len() > 2, "{months:?}");
+}
+
+/// A passagem que estende as séries corre em cada arranque e todos os dias: não
+/// pode repetir o que já lá está nem trazer de volta o que se cancelou.
+#[sqlx::test(migrations = "./migrations")]
+async fn extending_a_series_neither_duplicates_nor_revives(db: sqlx::PgPool) {
+    let app = TestApp::spawn(db).await;
+    let a = app.new_org("alfa.test").await;
+    let (st, m) = app
+        .post(
+            "/api/meetings",
+            Some(&a.token),
+            json!({"title": "Semanal", "starts_at": in_hours(1),
+                   "recurrence_freq": "weekly", "recurrence_byday": "MON"}),
+        )
+        .await;
+    assert_eq!(st, 200, "{m}");
+    let children = |list: &serde_json::Value| -> Vec<String> {
+        let list = list.as_array().unwrap().iter();
+        list.filter(|x| x["recurrence_parent_id"] == m["id"])
+            .map(|x| x["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (_, list) = app.get("/api/meetings", Some(&a.token)).await;
+    let mut before = children(&list);
+    assert!(before.len() > 20, "{}", before.len());
+
+    let cancelled = before.remove(3);
+    sqlx::query("DELETE FROM meetings WHERE id = $1::uuid")
+        .bind(&cancelled)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let dup = delonix_server::extend_recurrence_horizon(&app.db);
+    tokio::join!(dup, delonix_server::extend_recurrence_horizon(&app.db));
+    let (_, list) = app.get("/api/meetings", Some(&a.token)).await;
+    assert_eq!(children(&list), before);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1338,4 +1404,69 @@ async fn quarantine_sweeper_runs_and_stops_on_cancel(db: sqlx::PgPool) {
         .await
         .expect("a tarefa não parou com o cancelamento")
         .unwrap();
+}
+
+/// A pré-verificação não é uma janela para a agenda alheia: de outra
+/// organização não diz nada, e de um colega diz que está ocupado, não com quê.
+#[sqlx::test(migrations = "./migrations")]
+async fn conflicts_never_show_other_organisations_nor_foreign_titles(db: sqlx::PgPool) {
+    let app = TestApp::spawn(db).await;
+    let a = app.new_org("alfa.test").await;
+    let c = app.add_member(&a, "carla", "member").await;
+    let b = app.new_org("beta.test").await;
+    let (st, room) = app
+        .post(
+            &format!("/api/orgs/{}/meeting-rooms", a.org()),
+            Some(&a.token),
+            json!({"name": "Sala Grande"}),
+        )
+        .await;
+    assert!(st == 200 || st == 201, "{room}");
+    let slot = json!({"title": "Fusão secreta", "starts_at": in_hours(3), "duration_min": 60,
+                      "room_ref": room["id"]});
+    let (st, m) = app
+        .post("/api/meetings", Some(&a.token), slot.clone())
+        .await;
+    assert_eq!(st, 200, "{m}");
+    let ask = json!({"starts_at": in_hours(3), "duration_min": 30,
+                     "invitee_ids": [a.user_id, c.user_id], "room_ref": room["id"]});
+    let check = "/api/meetings/check-conflicts";
+
+    // De outra organização: nem pessoas, nem sala.
+    let (st, body) = app.post(check, Some(&b.token), ask.clone()).await;
+    assert_eq!((st, &body), (200, &json!({"participants": [], "room": []})));
+
+    // Um colega que não participa: ocupado, sem o título.
+    let (st, body) = app.post(check, Some(&c.token), ask.clone()).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["participants"][0]["user_id"], json!(a.user_id));
+    assert_eq!(body["participants"][0]["meeting_title"], "");
+    assert_eq!(body["room"][0]["meeting_title"], "");
+
+    // Quem participa continua a ver com quê.
+    let (_, body) = app.post(check, Some(&a.token), ask.clone()).await;
+    assert_eq!(body["participants"][0]["meeting_title"], "Fusão secreta");
+    assert_eq!(body["room"][0]["meeting_title"], "Fusão secreta");
+
+    // Criar por cima: a sala continua a bloquear, e a recusa não diz o título.
+    for who in [&b, &c] {
+        let mut mine = slot.clone();
+        mine["title"] = json!("Outra");
+        let (st, body) = app.post("/api/meetings", Some(&who.token), mine).await;
+        assert_eq!(st, 409, "{body}");
+        assert!(!body.to_string().contains("Fusão"), "{body}");
+    }
+    let mine = json!({"title": "Outra", "starts_at": in_hours(3), "invitee_ids": [a.user_id]});
+    let (st, body) = app.post("/api/meetings", Some(&b.token), mine).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["conflicts"]["participants"], json!([]));
+
+    // Quem saiu da organização deixa de ver a agenda dela.
+    sqlx::query("UPDATE org_members SET archived_at = now() WHERE user_id = $1::uuid")
+        .bind(&c.user_id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let (st, body) = app.post(check, Some(&c.token), ask).await;
+    assert_eq!((st, body), (200, json!({"participants": [], "room": []})));
 }

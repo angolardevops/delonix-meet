@@ -20,3 +20,6 @@ chrono-tz = "0.10"
 # Portas assíncronas da telefonia (ADR-0009): traits com `dyn` — sem IO.
 async-trait = "0.1"
 thiserror.workspace = true
+# O TOTP do RFC 6238 é HMAC-SHA-1.
+hmac = "0.12"
+sha1 = "0.10"

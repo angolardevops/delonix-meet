@@ -23,12 +23,14 @@ mod dlp;
 mod domain_verify;
 mod dubbing;
 mod email_verification;
+mod entry;
 mod error;
 mod extension_pin;
 mod extension_provisioning;
 mod fair_slots;
 pub mod grpc;
 mod guests;
+mod live_pages;
 mod mail;
 mod mcp;
 mod media_probe;
@@ -77,6 +79,7 @@ mod rooms;
 mod scim;
 mod search;
 pub mod secrets_at_rest;
+mod seiva_ports;
 mod sessions;
 mod sfu;
 #[cfg(test)]
@@ -120,6 +123,11 @@ pub use ai::{mom_summary_due, MOM_STALE_AFTER_SECS};
 /// integração sem abrir o módulo — pelo mesmo motivo do `webhook_retry_due`.
 pub use data_exports::run_queue as data_export_run_queue;
 pub use dial_outs::caller_of_call as dial_outs_caller_of_call;
+/// A varredura de lugares expirados (R91) e o aviso de sala vazia que ela
+/// dispara — exposta pelo mesmo motivo: `TestApp` não arranca o cron de
+/// `run()`, e esperar por um temporizador real tornaria os testes lentos e
+/// pouco deterministas.
+pub use live_pages::sweep_orphans as live_pages_sweep_orphans;
 /// A espinha do correio, exposta aos testes de integração (D7, ADR-0025): a
 /// caixa de saída e as duas filas provam-se contra Postgres real, com um relay
 /// que não existe de propósito — o comportamento da fila não depende de haver
@@ -128,10 +136,8 @@ pub use mail::{
     enabled as mail_enabled, enqueue as mail_enqueue, send_due as mail_send_due,
     sweep as mail_sweep, Outgoing as MailOutgoing, Purpose as MailPurpose,
 };
-/// A varredura de lugares expirados (R91) e o aviso de sala vazia que ela
-/// dispara — exposta pelo mesmo motivo: `TestApp` não arranca o cron de
-/// `run()`, e esperar por um temporizador real tornaria os testes lentos e
-/// pouco deterministas.
+/// A extensão diária das séries, exposta aos testes de integração.
+pub use meetings::extend_recurrence_horizon;
 pub use meetings::sweep_expired_seats;
 /// A varredura da quarentena, exposta aos testes de integração sem abrir o
 /// módulo inteiro (os handlers já não a chamam — ver `meetings::quarantine_sweep`).
@@ -209,13 +215,17 @@ const DIAGRAM_BODY_LIMIT: usize = 4 * 1024 * 1024;
 /// Cabeçalhos de segurança nas respostas da API (defesa-em-profundidade;
 /// a CSP completa da SPA é definida no Nginx — ver deploy/nginx-delonix.conf).
 async fn security_headers(req: axum::extract::Request, next: middleware::Next) -> Response {
+    // Só `/embed` se deixa embeber, e a CSP dele diz por quem (`ui.rs`).
+    let embebida = req.uri().path() == ui::EMBED_PATH;
     let mut res = next.run(req).await;
     let h = res.headers_mut();
     h.insert(
         "X-Content-Type-Options",
         HeaderValue::from_static("nosniff"),
     );
-    h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    if !embebida {
+        h.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    }
     h.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
     h.insert(
         "Strict-Transport-Security",
@@ -248,6 +258,8 @@ pub struct AppState {
     pub dub: Arc<dubbing::Registo>,
     /// Emissões em directo a decorrer neste pod (ADR-0003).
     pub directos: Arc<broadcast::Registo>,
+    /// Páginas de emissão lidas há pouco, para servir segmentos sem ir à base.
+    pub live_pages: live_pages::PageCache,
     /// Estúdio de TV: fontes, tally e comandos das salas deste pod (ADR-0014).
     pub studio: studio_realtime::StudioHub,
     /// Resgate de códigos de emparelhamento por IP (rota pública, ADR-0014 §2.1).
@@ -303,28 +315,6 @@ pub struct AppState {
     /// Vagas de composição de gravação (`FFMPEG_MAX_CONCURRENT`): o `ffmpeg`
     /// de uma gravação só arranca com uma vaga. Ver `recorder::wait_for_slot`.
     pub compose_slots: fair_slots::FairSlots,
-}
-
-impl AppState {
-    /// Abre uma transação com o CONTEXTO DE TENANT do utilizador para as
-    /// políticas Row-Level Security (RLS). Define `app.user_id` (LOCAL à
-    /// transação) — as políticas filtram por `org_id IN (orgs do utilizador)`.
-    /// FAIL-CLOSED: numa tabela com RLS FORCE, uma query fora deste contexto
-    /// (sem `app.user_id`) devolve ZERO linhas em vez de vazar cross-org.
-    /// Ver docs/adr/0002-tenant-isolation-rls.md e a migração 0024. As queries
-    /// a tabelas com RLS TÊM de correr nesta `tx` (e no fim `tx.commit()`).
-    pub async fn tenant_tx(
-        &self,
-        user_id: uuid::Uuid,
-    ) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, sqlx::Error> {
-        let mut tx = self.db.begin().await?;
-        // set_config(name, value, is_local=true) — parametrizado (sem injeção).
-        sqlx::query("SELECT set_config('app.user_id', $1, true)")
-            .bind(user_id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        Ok(tx)
-    }
 }
 
 /// Rotas de máquina e de observação. Com `INTERNAL_BIND_ADDR` vivem SÓ no
@@ -447,6 +437,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/rooms", post(apikeys::v1_create_room))
         .route("/rooms/{room_code}", get(apikeys::v1_get_room))
         .route("/rooms/{room_code}/bots", post(apikeys::v1_join_bot_room))
+        .route("/rooms/{room_code}/entry-tickets", post(entry::issue))
         .route("/recordings", get(apikeys::v1_recordings))
         // O POST/PATCH/DELETE vive em `meetings_v1.rs`: cria a REUNIÃO (com
         // anfitrião humano e convidados), não só uma sala solta.
@@ -828,6 +819,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(broadcast::estado_directo),
         )
         .route("/api/rooms/{room_code}/join", post(rooms::join_room))
+        // A sala embebida noutro produto troca aqui o bilhete (ADR-0033).
+        .route("/api/entry", post(entry::redeem))
         // Anfitrião/co-anfitrião espreita a sala de espera antes de entrar
         // (`?room={code}` é a chave de afinidade do balanceador).
         .route("/api/rooms/{room_code}/waiting", get(rooms::room_waiting))
@@ -1612,6 +1605,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // servidor remultiplexa para RTMP (ADR-0003). Autenticada pelo token de
         // sala na query, como o /ws — um WebSocket não leva cabeçalhos nossos.
         .route("/api/rooms/{room_code}/live", get(broadcast::ws_directo))
+        // ---- Páginas de emissão: o link próprio de um directo ----
+        .route(
+            "/api/orgs/{org_id}/live-pages",
+            get(live_pages::list).post(live_pages::create),
+        )
+        .route(
+            "/api/orgs/{org_id}/live-pages/{page_id}",
+            axum::routing::patch(live_pages::update).delete(live_pages::delete),
+        )
+        .route("/api/live/{slug}", get(live_pages::watch))
+        .route(
+            "/api/live/{slug}/hls/{access}/{run_id}/{file}",
+            get(live_pages::media),
+        )
         // ---- Estúdio de TV (ADR-0014) ----
         .route(
             "/api/orgs/{org_id}/studios",
@@ -1674,9 +1681,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         })
         .fallback({
             let ui_dir = state.config.ui_dir.clone();
+            let embed_origins = Arc::new(state.config.embed_origins.clone());
             move |req: axum::extract::Request| async move {
                 match ui_dir {
-                    Some(dir) => ui::serve(dir, req).await,
+                    Some(dir) => ui::serve(dir, &embed_origins, req).await,
                     None => axum::http::StatusCode::NOT_FOUND.into_response(),
                 }
             }
@@ -1861,6 +1869,7 @@ pub async fn build_state(config: Config, db: sqlx::PgPool) -> Arc<AppState> {
         hub,
         breakouts: dashmap::DashMap::new(),
         directos: Arc::new(broadcast::Registo::default()),
+        live_pages: live_pages::PageCache::default(),
         studio: studio_realtime::StudioHub::default(),
         studio_pairing_limiter: RateLimiter::new(30, Duration::from_secs(60)),
         dub: Arc::new(dubbing::Registo::default()),
@@ -2284,6 +2293,11 @@ pub async fn run() {
                 // antes de apagar a linha, e isto apanha o que ninguém mandou
                 // apagar. Não olha para o disco: a lista sai da tabela.
                 recording_artifacts::sweep_orphans(&state).await;
+                // As pastas de emissões que um pod morto a meio deixou.
+                match live_pages::sweep_orphans(&state).await {
+                    0 => {}
+                    n => tracing::info!(apagadas = n, "pastas de emissão órfãs apagadas"),
+                }
             }
         });
     }

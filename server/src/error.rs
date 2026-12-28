@@ -163,7 +163,7 @@ impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
         match &e {
             sqlx::Error::RowNotFound => ApiError::NotFound,
-            // Legal hold (A-08): o gatilho da migração 0129 recusa o DELETE de
+            // Legal hold (A-08): o gatilho da migração 0134 recusa o DELETE de
             // uma gravação ou mensagem retida, venha da rota que vier — uma
             // cascata de sala ou de conta incluída. Sai como 409 com razão, e
             // não como um 500 que esconderia a ordem legal.

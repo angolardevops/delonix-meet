@@ -1,7 +1,7 @@
 //! Camada `facade` — o contrato público de cada contexto (modelo de cinco
 //! camadas do Seiva; ver `docs/padrao-seiva-no-delonix-meet.md`).
 //!
-//! Um `#[seiva::facade]` é um trait anotado: cada método declara, no código, a
+//! Um `#[seiva_core::facade]` é um trait anotado: cada método declara, no código, a
 //! permissão que exige (`#[requires("…")]`), e o macro gera um DESCRITOR que o
 //! bordo HTTP lê em vez de repetir a cadeia à mão. Uma permissão esquecida é
 //! erro de compilação, não um buraco.
@@ -12,7 +12,50 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agenda;
+pub mod api_key;
+pub mod availability;
+pub mod bulk;
 pub mod caller;
+pub mod department;
+pub mod directory;
+pub mod directory_sync;
+pub mod domain_proof;
+pub mod email_proof;
+pub mod entry_rules;
+pub mod import;
+pub mod invitation;
+pub mod live_page;
+pub mod meeting_booking;
+pub mod meeting_change;
+pub mod meeting_invitation;
+pub mod meeting_minutes;
+pub mod meeting_options;
+pub mod meeting_reading;
+pub mod meeting_start;
+pub mod member;
+pub mod mfa;
+pub mod own_account;
+pub mod passkeys;
+pub mod password_recovery;
+pub mod password_reset;
+pub mod profile;
+pub mod provisioning;
+pub mod quarantine;
+pub mod recording_notes;
+pub mod registration;
+pub mod role;
+pub mod role_conflict;
+pub mod seats;
+pub mod segregation;
+pub mod session;
+pub mod session_tokens;
+pub mod sign_in;
+pub mod sso;
+pub mod sso_settings;
+pub mod stats;
+pub mod structure;
+pub mod tenant;
 pub mod tv_channel;
 
 pub use caller::Caller;

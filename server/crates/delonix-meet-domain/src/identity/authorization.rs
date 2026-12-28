@@ -226,8 +226,9 @@ impl Capability {
                 "broadcast.go_live",
                 B,
                 "Pôr canais no ar",
-                "pedir e parar emissões de um canal (separada de preparar o canal)",
+                "pedir e parar emissões de um canal, e emitir numa página própria (separada de preparar o canal)",
                 &[
+                    "/api/orgs/{org_id}/live-pages",
                     "POST /api/orgs/{org_id}/tv/channels/{channel_id}/broadcasts",
                     "POST /api/orgs/{org_id}/tv/channels/{channel_id}/broadcasts/{broadcast_id}/stop",
                 ],
@@ -412,6 +413,24 @@ pub enum RoleScope {
     },
 }
 
+impl RoleScope {
+    #[must_use]
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Organization => "organization",
+            Self::Department { .. } => "department",
+        }
+    }
+
+    #[must_use]
+    pub fn department_id(self) -> Option<Uuid> {
+        match self {
+            Self::Organization => None,
+            Self::Department { department_id } => department_id,
+        }
+    }
+}
+
 /// Âmbito do RECURSO sobre o qual se decide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -513,6 +532,17 @@ pub enum Decision {
     Deny,
 }
 
+impl Decision {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+            Self::RequiresApproval => "requires_approval",
+        }
+    }
+}
+
 /// Porque é que a decisão é esta.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -525,6 +555,18 @@ pub enum Reason {
     OutOfScopeMember,
     /// Nenhum papel da cadeia define a capacidade.
     NotGranted,
+}
+
+impl Reason {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RoleValue => "role_value",
+            Self::Inherited => "inherited",
+            Self::OutOfScopeMember => "out_of_scope_member",
+            Self::NotGranted => "not_granted",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

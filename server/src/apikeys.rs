@@ -14,22 +14,32 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, AppState};
+use crate::{auth::AuthUser, error::ApiError, seiva_ports::AuditTrail, AppState};
 
+use delonix_meet_application::api_key::ApiKeyService;
 use delonix_meet_core::crypto::{ct_eq, sha256_hex};
+use delonix_meet_facade::api_key::{ApiKeyInfo, ApiKeys, ApiKeysFacade, CreateKeyReq, CreatedKey};
+use delonix_meet_facade::Caller;
+use delonix_meet_store::identity::api_key::PgApiKeys;
+use seiva_core::contract::Facade;
 
 // ---------- Autenticação por chave de API (extractor) ----------
 
 use delonix_meet_domain::identity::api_key as policy;
 pub use delonix_meet_domain::identity::api_key::Scope;
-use delonix_meet_store::identity::api_key as store;
+use delonix_meet_domain::identity::authorization::{Capability, ResourceScope};
+
+fn service(state: &AppState) -> ApiKeyService<PgApiKeys, AuditTrail> {
+    ApiKeyService {
+        repository: PgApiKeys::new(state.db.clone()),
+        audit: AuditTrail::new(state.db.clone()),
+    }
+}
 
 /// A linha de uma chave `dlx_` tal como está na base de dados. Procurada UMA
 /// vez por pedido: o `v1_rate_limit` precisa dela para escolher o balde, e o
-/// extractor reutiliza-a (vai nas extensões do pedido). O tipo e a consulta
-/// vivem em `delonix-meet-store` (ADR-0006 §6 linha D) — aqui fica só o
-/// alias, para não mexer em todas as outras referências deste módulo.
-pub use delonix_meet_store::identity::api_key::StoredKey as KeyRecord;
+/// extractor reutiliza-a (vai nas extensões do pedido).
+pub use delonix_meet_domain::identity::api_key::StoredKey as KeyRecord;
 
 /// Resultado da procura da chave, guardado nas extensões do pedido. `None`
 /// quando não havia chave `dlx_` ou ela não existe.
@@ -52,8 +62,7 @@ pub async fn lookup_key(state: &AppState, headers: &HeaderMap) -> Result<KeyLook
     let Some(raw) = raw_key(headers) else {
         return Ok(KeyLookup(None));
     };
-    let row = store::find_by_hash(&state.db, &sha256_hex(&raw)).await?;
-    Ok(KeyLookup(row))
+    Ok(KeyLookup(service(state).find(&raw).await?))
 }
 
 /// Pedido autenticado por chave de API: transporta a organização, o
@@ -94,17 +103,9 @@ impl FromRequestParts<Arc<AppState>> for ApiKeyAuth {
         let now = chrono::Utc::now();
         policy::ensure_not_expired(key.expires_at, now)?;
 
-        // Registo de uso: no máximo uma escrita por minuto por chave. A guarda
-        // repete-se no SQL para que dois nós com a mesma leitura antiga não
-        // escrevam os dois.
-        if policy::should_record_use(key.last_used_at, now) {
-            if let Err(e) =
-                store::touch_last_used(&state.db, key.id, policy::LAST_USED_THROTTLE_SECS as f64)
-                    .await
-            {
-                // Não falha o pedido: o uso é informação, não autorização.
-                tracing::warn!(error = %e, key_id = %key.id, "last_used_at não registado");
-            }
+        if let Err(e) = service(state).record_use(&key, now).await {
+            // Não falha o pedido: o uso é informação, não autorização.
+            tracing::warn!(error = %e, key_id = %key.id, "last_used_at não registado");
         }
         Ok(ApiKeyAuth {
             org_id: key.org_id,
@@ -158,89 +159,26 @@ pub struct V1ApiDoc;
 
 // ---------- Gestão das chaves (admin, sessão) ----------
 
-/// Chave de API como a lista a mostra. Nunca leva a chave nem o hash.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct ApiKeyInfo {
-    pub id: Uuid,
-    pub name: String,
-    pub prefix: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    /// Actualizado no máximo uma vez por minuto por chave.
-    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
-    /// Escopos concedidos (`org:read`, `rooms:read`, `rooms:write`, `bots:join`,
-    /// `meetings:read`, `meetings:write`, `recordings:read`).
-    pub scopes: Vec<String>,
-    /// Ausente ⇒ não expira.
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-impl From<store::KeySummary> for ApiKeyInfo {
-    fn from(k: store::KeySummary) -> Self {
-        Self {
-            id: k.id,
-            name: k.name,
-            prefix: k.prefix,
-            created_at: k.created_at,
-            last_used_at: k.last_used_at,
-            scopes: k.scopes,
-            expires_at: k.expires_at,
-        }
-    }
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateKeyReq {
-    /// Rótulo (cortado a 60 caracteres).
-    #[serde(default)]
-    pub name: String,
-    /// Escopos do catálogo (`org:read`, `rooms:read`, `rooms:write`,
-    /// `bots:join`, `meetings:read`, `meetings:write`, `recordings:read`).
-    /// **Omisso ⇒ o catálogo inteiro** (compatibilidade com os clientes que
-    /// já criam chaves sem escopos); `[]` é recusado.
-    #[serde(default)]
-    pub scopes: Option<Vec<String>>,
-    /// Expiração opcional: no futuro e a no máximo dois anos. Omissa ⇒ não
-    /// expira.
-    #[serde(default)]
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct CreatedKey {
-    pub id: Uuid,
-    pub name: String,
-    pub prefix: String,
-    /// A chave completa — só devolvida AGORA, não fica guardada em claro.
-    pub key: String,
-    pub scopes: Vec<String>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
-}
-
-/// Grava uma chave nova e devolve `(id, chave completa, prefixo)`. Um só
-/// sítio para a geração: a BFF e o provisionamento chamam isto.
-async fn insert_key(
+/// Autoriza pela permissão que o método declara no descritor da facade.
+async fn caller(
     state: &AppState,
     org_id: Uuid,
-    name: &str,
-    created_by: Uuid,
-    scopes: &[Scope],
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<(Uuid, String, String), ApiError> {
-    let key = delonix_meet_core::crypto::prefixed_token("dlx_"); // 256 bits de entropia
-    let prefix = key.chars().take(12).collect::<String>();
-    let scopes: Vec<&str> = scopes.iter().map(|s| s.as_str()).collect();
-    let id = store::insert(
-        &state.db,
+    user_id: Uuid,
+    method: &str,
+) -> Result<Caller, ApiError> {
+    let requires = <ApiKeysFacade as Facade>::DESCRIPTOR
+        .method(method)
+        .map(|m| m.requires)
+        .ok_or_else(|| ApiError::internal(format!("a facade ApiKeys não declara «{method}»")))?;
+    crate::org::require_capability(
+        state,
         org_id,
-        name,
-        &prefix,
-        &sha256_hex(&key),
-        created_by,
-        &scopes,
-        expires_at,
+        user_id,
+        Capability::parse(requires)?,
+        ResourceScope::Organization,
     )
     .await?;
-    Ok((id, key, prefix))
+    Ok(Caller::verified(user_id, org_id))
 }
 
 /// Chaves de API da organização (só admin). Nunca devolve a chave nem o hash,
@@ -261,9 +199,8 @@ pub async fn list(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<Vec<ApiKeyInfo>>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let keys = store::list_for_org(&state.db, org_id).await?;
-    Ok(Json(keys.into_iter().map(ApiKeyInfo::from).collect()))
+    let who = caller(&state, org_id, auth.user_id, "list").await?;
+    Ok(Json(service(&state).list(&who).await?))
 }
 
 /// Emite uma chave `dlx_` nova (só admin). A chave completa só aparece nesta
@@ -287,28 +224,8 @@ pub async fn create(
     Path(org_id): Path<Uuid>,
     Json(req): Json<CreateKeyReq>,
 ) -> Result<Json<CreatedKey>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let scopes = policy::scopes_for_new_key(req.scopes.as_deref())?;
-    policy::validate_expiry(req.expires_at, chrono::Utc::now())?;
-    let name = req.name.trim().chars().take(60).collect::<String>();
-    let (id, key, prefix) =
-        insert_key(&state, org_id, &name, auth.user_id, &scopes, req.expires_at).await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "apikey.created",
-        &name,
-    )
-    .await;
-    Ok(Json(CreatedKey {
-        id,
-        name,
-        prefix,
-        key,
-        scopes: scopes.iter().map(|s| s.as_str().to_string()).collect(),
-        expires_at: req.expires_at,
-    }))
+    let who = caller(&state, org_id, auth.user_id, "create").await?;
+    Ok(Json(service(&state).create(&who, req).await?))
 }
 
 /// Revoga (apaga) uma chave (só admin). `204`; uma chave que não existe — ou
@@ -330,19 +247,8 @@ pub async fn revoke(
     auth: AuthUser,
     Path((org_id, key_id)): Path<(Uuid, Uuid)>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let deleted = store::delete(&state.db, key_id, org_id).await?;
-    if !deleted {
-        return Err(delonix_meet_core::DomainError::not_found("api_key.not_found").into());
-    }
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "apikey.revoked",
-        &key_id.to_string(),
-    )
-    .await;
+    let who = caller(&state, org_id, auth.user_id, "revoke").await?;
+    service(&state).revoke(&who, key_id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -555,6 +461,7 @@ pub async fn v1_join_bot_room(
             lobby: None,
             wr: None,
             guest: false,
+            embed: false,
             sid: None, // um bot não tem sessão de pessoa
         },
     )?;
@@ -654,6 +561,8 @@ pub struct V1MeetingSummary {
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// Presente ⇒ a ata AI já foi gerada.
     pub minutes_ai_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Quando a sala ficou vazia; `null` enquanto a reunião decorre.
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Opções de sessão (R184): `meeting|training|broadcast|hybrid`.
     pub format: String,
     pub waiting_room: bool,
@@ -699,6 +608,7 @@ pub async fn v1_meetings(
         room_code: Option<String>,
         created_at: chrono::DateTime<chrono::Utc>,
         minutes_ai_at: Option<chrono::DateTime<chrono::Utc>>,
+        ended_at: Option<chrono::DateTime<chrono::Utc>>,
         format: String,
         waiting_room: bool,
         auto_record: bool,
@@ -711,7 +621,7 @@ pub async fn v1_meetings(
     // organização atribuída pelo backfill, e mesmo aí exige pertença ACTIVA.
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT m.id, m.title, m.description, m.kind, m.starts_at, m.duration_min,
-                m.room_code, m.created_at, m.minutes_ai_at,
+                m.room_code, m.created_at, m.minutes_ai_at, m.ended_at,
                 m.format, m.waiting_room, m.auto_record, m.record_quality
          FROM meetings m
          WHERE (
@@ -741,6 +651,7 @@ pub async fn v1_meetings(
             room_code: r.room_code,
             created_at: r.created_at,
             minutes_ai_at: r.minutes_ai_at,
+            ended_at: r.ended_at,
             format: r.format,
             waiting_room: r.waiting_room,
             auto_record: r.auto_record,
@@ -760,6 +671,9 @@ pub struct V1MeetingNotes {
     /// Transcrição bruta.
     pub transcript: String,
     pub minutes_ai_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Quando a sala ficou vazia. `null`: a reunião ainda decorre, ou é de
+    /// antes de isto se guardar.
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// `GET /api/v1/meetings/{id}/minutes` — ata (MoM) + transcrição (ata bruta).
@@ -782,17 +696,20 @@ pub async fn v1_meeting_notes(
     Path(id): Path<Uuid>,
 ) -> Result<Json<V1MeetingNotes>, ApiError> {
     key.require(Scope::MeetingsRead)?;
-    let row: Option<(
-        String,
-        String,
-        String,
-        Option<chrono::DateTime<chrono::Utc>>,
-    )> = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        title: String,
+        minutes: String,
+        transcript: String,
+        minutes_ai_at: Option<chrono::DateTime<chrono::Utc>>,
+        ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    }
+    let row: Option<Row> = sqlx::query_as(
         // `m.org_id` (migração 0104) é a fonte da verdade — mesma correcção
         // de `meetings_v1::meeting_in_org` e de `v1_meetings` acima; o `OR`
         // com `org_id IS NULL` é só defesa em profundidade para a reunião
         // legada sem organização atribuída, e exige pertença ACTIVA mesmo aí.
-        "SELECT m.title, m.minutes, m.transcript, m.minutes_ai_at
+        "SELECT m.title, m.minutes, m.transcript, m.minutes_ai_at, m.ended_at
              FROM meetings m
              WHERE m.id = $1
                AND (
@@ -807,15 +724,14 @@ pub async fn v1_meeting_notes(
     .bind(key.org_id)
     .fetch_optional(&state.db)
     .await?;
-    let Some((title, minutes, transcript, minutes_ai_at)) = row else {
-        return Err(ApiError::NotFound);
-    };
+    let r = row.ok_or(ApiError::NotFound)?;
     Ok(Json(V1MeetingNotes {
         id,
-        title,
-        minutes,
-        transcript,
-        minutes_ai_at,
+        title: r.title,
+        minutes: r.minutes,
+        transcript: r.transcript,
+        minutes_ai_at: r.minutes_ai_at,
+        ended_at: r.ended_at,
     }))
 }
 
@@ -1187,23 +1103,16 @@ pub async fn v1_provision_org(
     // `meetings:write` (criar/alterar/cancelar/tocar), e o provisionamento é
     // a única forma de ele obter a chave — uma chave provisionada mais pobre
     // partia a integração sem ninguém mudar nada do lado de lá.
-    let key_name: String = req
-        .key_name
-        .clone()
-        .unwrap_or_else(|| "Integration".into())
-        .trim()
-        .chars()
-        .take(60)
-        .collect();
-    let (_, key, _) = insert_key(
-        &state,
-        org_id,
-        &key_name,
-        service_user_id,
-        &key_scopes,
-        None,
-    )
-    .await?;
+    let key = service(&state)
+        .issue(
+            org_id,
+            service_user_id,
+            req.key_name.as_deref().unwrap_or("Integration"),
+            key_scopes,
+            None,
+        )
+        .await?
+        .key;
 
     // Domínio de email (best-effort — o índice único pode colidir com outra
     // org; nesse caso fica por definir e o admin resolve).
@@ -1389,6 +1298,7 @@ mod tests {
                     room_code: None,
                     created_at: t0,
                     minutes_ai_at: Some(t0),
+                    ended_at: Some(t0),
                     format: "meeting".into(),
                     waiting_room: true,
                     auto_record: false,
@@ -1399,7 +1309,7 @@ mod tests {
             serde_json::json!({"meetings": [{
                 "id": id, "title": "t", "description": "d", "kind": "video",
                 "starts_at": t0, "duration_min": 30, "room_code": null,
-                "created_at": t0, "minutes_ai_at": t0,
+                "created_at": t0, "minutes_ai_at": t0, "ended_at": t0,
                 "format": "meeting", "waiting_room": true, "auto_record": false,
                 "record_quality": "1080p",
             }]})
@@ -1411,9 +1321,10 @@ mod tests {
                 minutes: "m".into(),
                 transcript: "x".into(),
                 minutes_ai_at: None,
+                ended_at: None,
             })
             .unwrap(),
-            serde_json::json!({"id": id, "title": "t", "minutes": "m", "transcript": "x", "minutes_ai_at": null})
+            serde_json::json!({"id": id, "title": "t", "minutes": "m", "transcript": "x", "minutes_ai_at": null, "ended_at": null})
         );
         assert_eq!(
             serde_json::to_value(V1Org {

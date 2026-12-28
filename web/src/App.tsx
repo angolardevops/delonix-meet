@@ -8,8 +8,10 @@ import { Icon } from './ui/icons'
 import { Empty, Spinner } from './ui/kit'
 import { getAppName } from './branding'
 import { chaveDoTitulo, destinoNoRail, parseHash, type Route } from './rota'
+import { takeReturnPath } from './returnPath'
 import { fonteDe } from './fonteDoEstudio'
 import { useTrabalhoEmCurso } from './trabalhoEmCurso'
+import { destinoDoSso, nextDoEndereco } from './ssoDestino'
 
 // ---------------------------------------------------------------------------
 //  Corte por rota. EAGER ficam só os dois ecrãs de entrada — Entrar e Início
@@ -41,6 +43,7 @@ const Status = lazy(() => import('./pages/Status'))
 const ApiDocs = lazy(() => import('./pages/ApiDocs'))
 const Legal = lazy(() => import('./pages/Legal'))
 const SharePage = lazy(() => import('./pages/SharePage'))
+const Live = lazy(() => import('./pages/Live'))
 const VerificarEmail = lazy(() => import('./pages/VerificarEmail'))
 const OAuthConsent = lazy(() => import('./pages/OAuthConsent'))
 const ReporPassword = lazy(() => import('./pages/ReporPassword'))
@@ -86,6 +89,9 @@ export default function App() {
   const [route, setRoute] = useState<Route>(parseHash())
   // Desafio MFA devolvido pelo SSO (A4) — ver o `useEffect` de `#/sso-mfa`.
   const [ssoMfaToken, setSsoMfaToken] = useState<string | null>(null)
+  // Para onde ia quem entrou por SSO com segundo factor local: o `next` que o
+  // servidor devolveu com o desafio (`#/sso-mfa?next=…`), já validado.
+  const [ssoDestino, setSsoDestino] = useState<string | null>(null)
   const trabalhoEmCurso = useTrabalhoEmCurso()
 
   /**
@@ -115,7 +121,7 @@ export default function App() {
   // Já com sessão, `#/login` não é um ecrã: volta-se ao Início em vez de
   // mostrar «este endereço não existe».
   useEffect(() => {
-    if (user && route.kind === 'login') location.hash = '/'
+    if (user && route.kind === 'login') location.hash = takeReturnPath() ?? '/'
   }, [user, route.kind])
   useEffect(() => {
     const onHash = () => setRoute(parseHash())
@@ -149,6 +155,7 @@ export default function App() {
     if (location.hash.startsWith('#/sso-mfa')) {
       const m = location.hash.match(/mfa_token=([^&]+)/)
       setSsoMfaToken(m ? m[1] : null)
+      setSsoDestino(destinoDoSso(nextDoEndereco(location.hash)))
       location.hash = '/login'
     }
   }, [])
@@ -172,6 +179,8 @@ export default function App() {
   if (location.hash.startsWith('#/api-docs')) return <RouteFallback><ApiDocs /></RouteFallback>
   if (location.hash.startsWith('#/legal')) return <RouteFallback><Legal /></RouteFallback>
   if (route.kind === 'share') return <RouteFallback><SharePage token={route.token} /></RouteFallback>
+  // Ver uma emissão não pede conta; a página é que diz se é só para membros.
+  if (route.kind === 'live') return <RouteFallback><Live key={route.slug} slug={route.slug} /></RouteFallback>
   // A prova do email abre-se sem sessão: o link chega muitas vezes a outro aparelho.
   if (route.kind === 'verificar-email') return <RouteFallback><VerificarEmail token={route.token} /></RouteFallback>
   // A reposição também: quem a usa está fora da conta.
@@ -196,7 +205,10 @@ export default function App() {
   if (!user) {
     const aoEntrar = (u: User) => {
       setUser(u)
-      if (location.hash.startsWith('#/login')) location.hash = '/'
+      if (ssoDestino) {
+        setSsoDestino(null)
+        location.hash = ssoDestino
+      } else if (location.hash.startsWith('#/login')) location.hash = '/'
     }
     // Um link de SALA sem sessão é a entrada de convidado: um nome, e o
     // anfitrião admite. A moderação e o telemóvel-câmara continuam a pedir conta.
@@ -209,6 +221,8 @@ export default function App() {
     return (
       <Login
         pendingRoom={route.kind === 'lobby' || route.kind === 'telemovel' ? route.code : null}
+        // A sala de espera e o telemóvel-câmara voltam ao mesmo endereço depois do SSO.
+        ssoNext={route.kind === 'lobby' || route.kind === 'telemovel' ? `/${location.hash}` : null}
         onLogin={aoEntrar}
         initialMfaToken={ssoMfaToken}
       />

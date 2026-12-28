@@ -15,11 +15,12 @@
  */
 import { ReactNode, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Alert, Button, cx, Dialog, Field, IconButton, TextInput } from '../ui/kit'
-import { temChave as temChaveDoDestino } from './destinosGuardados'
+import { Alert, Button, cx, Dialog, Field, IconButton, TextInput, Toggle } from '../ui/kit'
+import { linkDaPagina, lugarNaEmissao, temChave as temChaveDoDestino } from './destinosGuardados'
 import { contagemDosDestinos, estadoDoCartao, ORDEM_DA_CONTAGEM } from './destinosLocais'
 import type { EstadoDoCartao } from './destinosLocais'
 import { plataformaDoUrl } from './palco'
+import type { LivePageVisibility } from '../api'
 import type { Destino, EstadoDoDestino, EstadoDoDirecto, Rede } from './directo'
 
 const CHAVE_DO_ESTADO: Record<EstadoDoCartao, string> = {
@@ -186,6 +187,116 @@ function CartaoDoDestino({
 }
 
 /**
+ * O link próprio: a nossa página de emissão, ao lado das plataformas. Muda de
+ * visibilidade mesmo no ar — fechar uma emissão aberta por engano não espera.
+ */
+function CartaoDaPagina({
+  page,
+  rotulo,
+  fase,
+  live,
+  accoes,
+}: {
+  page: NonNullable<Destino['page']>
+  rotulo: string
+  fase: EstadoDoDirecto['fase']
+  live?: EstadoDoDestino
+  accoes: AccoesDaPagina
+}) {
+  const { t } = useTranslation()
+  const [copia, setCopia] = useState<'' | 'feita' | 'falhou'>('')
+  const [aApagar, setAApagar] = useState(false)
+  const estado = estadoDoCartao(fase, true)
+  const link = linkDaPagina(page.slug)
+
+  async function copiar() {
+    try {
+      await navigator.clipboard.writeText(link)
+      setCopia('feita')
+      setTimeout(() => setCopia(''), 2000)
+    } catch {
+      setCopia('falhou')
+    }
+  }
+
+  return (
+    <li className={cx('st-dest', `st-dest--${estado}`)} data-studio="pagina" data-estado={estado}>
+      <div className="st-dest__head">
+        <span className="st-dest__tag dx-num">{t('studio.directo.pagina.tag')}</span>
+        <span className="st-dest__who">
+          <strong className="st-dest__name">{rotulo}</strong>
+          <a className="st-dest__url dx-num" href={link} target="_blank" rel="noreferrer" data-studio="pagina-link">
+            {link}
+          </a>
+        </span>
+        <span className="st-dest__state dx-num" data-studio="pagina-estado">
+          {t(`studio.directo.estados.${CHAVE_DO_ESTADO[estado]}`)}
+        </span>
+      </div>
+      {live?.motivo && (
+        <div className="st-dest__retry dx-num">
+          {t('studio.directo.tentativa', { n: live.tentativas })} · {live.motivo}
+        </div>
+      )}
+      {copia === 'falhou' && <div className="st-dest__retry">{t('studio.directo.pagina.erroCopiar')}</div>}
+      <Toggle
+        label={t('studio.directo.pagina.soOrganizacao')}
+        hint={page.visibility === 'link' ? t('studio.directo.pagina.qualquerPessoa') : undefined}
+        checked={page.visibility === 'organization'}
+        data-studio="pagina-privada"
+        onChange={(e) => accoes.onVisibilidade(e.target.checked ? 'organization' : 'link')}
+      />
+      <div className="st-dest__foot dx-num">
+        <button type="button" className="st-dest__edit" data-studio="pagina-copiar" onClick={() => void copiar()}>
+          {copia === 'feita' ? t('studio.directo.pagina.copiado') : t('studio.directo.pagina.copiar')}
+        </button>
+        <button
+          type="button"
+          className="st-dest__edit"
+          disabled={fase === 'no-ar' || fase === 'a-ligar'}
+          data-studio="pagina-apagar"
+          onClick={() => setAApagar(true)}
+        >
+          {t('studio.directo.pagina.apagar')}
+        </button>
+      </div>
+      {aApagar && (
+        <Dialog
+          title={t('studio.directo.pagina.apagar')}
+          onClose={() => setAApagar(false)}
+          footer={
+            <>
+              <span className="dx-spacer" />
+              <Button variant="ghost" onClick={() => setAApagar(false)}>
+                {t('studio.directo.cancelar')}
+              </Button>
+              <Button
+                variant="danger"
+                data-studio="pagina-apagar-sim"
+                onClick={() => {
+                  setAApagar(false)
+                  accoes.onApagar()
+                }}
+              >
+                {t('studio.directo.pagina.apagar')}
+              </Button>
+            </>
+          }
+        >
+          <p>{t('studio.directo.pagina.apagarPergunta')}</p>
+        </Dialog>
+      )}
+    </li>
+  )
+}
+
+export interface AccoesDaPagina {
+  onCriar: () => void
+  onVisibilidade: (v: LivePageVisibility) => void
+  onApagar: () => void
+}
+
+/**
  * A coluna direita do DelonixStudio: «Destinos simultâneos», a gravação local
  * (`children`) e, no fundo, «Adicionar destino» e «Parar emissão».
  */
@@ -262,6 +373,7 @@ export default function LivePanel({
   maximo,
   estado,
   podeEmitir,
+  pagina,
   onMudar,
   onAdicionar,
   onRemover,
@@ -283,6 +395,8 @@ export default function LivePanel({
   estado: EstadoDoDirecto
   /** Há imagem para emitir (ecrã ou câmara). */
   podeEmitir: boolean
+  /** O link próprio; ausente para quem não pode emitir pela organização. */
+  pagina?: AccoesDaPagina
   onMudar: (i: number, d: Destino) => void
   /** Acrescenta um destino vazio e devolve o índice dele (para o abrir). */
   onAdicionar: () => number
@@ -328,18 +442,31 @@ export default function LivePanel({
         ) : (
           <>
             <ul className="st-dests">
-              {destinos.map((d, i) => (
-                <CartaoDoDestino
-                  key={i}
-                  d={d}
-                  i={i}
-                  fase={estado.fase}
-                  bloqueado={bloqueado}
-                  live={porDestino.find((p) => p.dest === i)}
-                  onEditar={() => setAEditar(i)}
-                />
-              ))}
+              {destinos.map((d, i) => {
+                const lugar = lugarNaEmissao(destinos, i)
+                const live = porDestino.find((p) => p.dest === lugar)
+                return d.page ? (
+                  pagina && (
+                    <CartaoDaPagina key={d.page.id} page={d.page} rotulo={d.rotulo ?? ''} fase={estado.fase} live={live} accoes={pagina} />
+                  )
+                ) : (
+                  <CartaoDoDestino key={i} d={d} i={i} fase={estado.fase} bloqueado={bloqueado} live={live} onEditar={() => setAEditar(i)} />
+                )
+              })}
             </ul>
+            {pagina && !destinos.some((d) => d.page) && (
+              <Button
+                size="sm"
+                icon="link"
+                block
+                disabled={bloqueado || destinos.length >= maximo}
+                title={destinos.length >= maximo ? t('studio.directo.limite', { maximo }) : t('studio.directo.pagina.criarDica')}
+                data-studio="pagina-criar"
+                onClick={pagina.onCriar}
+              >
+                {t('studio.directo.pagina.criar')}
+              </Button>
+            )}
             {/* Marca para os e2e: a emissão foi aceite. */}
             {noAr && <span data-studio="no-ar" hidden />}
             {noAr && <Estatisticas rede={rede} kbps={kbps} porDestino={porDestino} destinos={destinos} />}
@@ -397,7 +524,7 @@ export default function LivePanel({
         <DialogoDoDestino
           d={emEdicao}
           nome={emEdicao.rotulo?.trim() || t('studio.directo.destino', { n: aEditar + 1 })}
-          podeRemover={destinos.length > 1}
+          podeRemover={destinos.filter((d) => !d.page).length > 1}
           onFechar={() => setAEditar(null)}
           onGuardar={(d) => {
             onMudar(aEditar, d)

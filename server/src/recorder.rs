@@ -2934,7 +2934,7 @@ pub async fn retention_sweep(state: &Arc<AppState>) -> usize {
          WHERE o.retention_days > 0
            AND r.created_at < now() - make_interval(days => o.retention_days)
            -- Legal hold (A-08): o que está retido por ordem legal não se apaga.
-           -- Filtra-se AQUI, antes da purga dos ficheiros: o gatilho da 0129
+           -- Filtra-se AQUI, antes da purga dos ficheiros: o gatilho da 0134
            -- recusaria o DELETE da linha, mas os ficheiros já teriam ido.
            AND NOT recording_on_legal_hold(r.room_id, r.uploader_id)",
     )

@@ -20,6 +20,7 @@ import '@fontsource/dm-mono/400.css'
 import '@fontsource/dm-mono/500.css'
 import { initLanguage } from './i18n'
 import { currentUser } from './api'
+import { embebida } from './embebida'
 
 for (const href of [sans400, sans600]) {
   const link = document.createElement('link')
@@ -38,14 +39,17 @@ void import('./branding').then((b) => (document.title = b.getAppName())).catch((
 // O idioma resolve-se ANTES do primeiro render (sem flash de português). O
 // locale guardado na conta ganha ao do browser — sincroniza dispositivos.
 void initLanguage(currentUser()?.locale).finally(() => {
-  createRoot(document.getElementById('root')!).render(<App />)
+  const raiz = createRoot(document.getElementById('root')!)
+  // A sala embebida noutro produto não traz a consola atrás (ADR-0033).
+  if (embebida()) void import('./pages/Embebida').then(({ default: Embebida }) => raiz.render(<Embebida />))
+  else raiz.render(<App />)
 })
 
 // PWA: instalável, e o Estúdio funciona sem rede depois do primeiro arranque.
 // Regista-se em qualquer contexto seguro (incluindo http://localhost), mas
 // nunca no servidor de desenvolvimento — um SW a guardar módulos do Vite dá
 // uma app que serve código velho sem ninguém perceber porquê.
-if ('serviceWorker' in navigator && window.isSecureContext && !import.meta.env.DEV) {
+if ('serviceWorker' in navigator && window.isSecureContext && !import.meta.env.DEV && !embebida()) {
   window.addEventListener('load', () => {
     navigator.serviceWorker.register('/sw.js').catch(() => {
       /* certificado não confiável / offline — a app funciona sem PWA */

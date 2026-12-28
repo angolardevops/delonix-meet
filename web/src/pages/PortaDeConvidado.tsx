@@ -16,6 +16,7 @@ import type { User } from '../api'
 import { PresencaAusente } from '../components/PresenceProvider'
 import { convidadoDe, esquecerConvidado, type SessaoDeConvidado } from '../convidado'
 import { Signaling } from '../signaling'
+import { nextDaSala } from '../ssoDestino'
 import { Button, Spinner } from '../ui/kit'
 import '../ui/auth.css'
 import EntradaDeConvidado from './auth/EntradaDeConvidado'
@@ -34,7 +35,9 @@ export default function PortaDeConvidado({ code, voice, onLogin }: { code: strin
     return guardada ? { fase: 'sala', sessao: guardada } : { fase: 'entrada' }
   })
 
-  if (estado.fase === 'conta') return <Login pendingRoom={code} onLogin={onLogin} />
+  // Quem é de uma organização com SSO vai ao fornecedor e volta: a sala vai
+  // como `next`, senão o fim do SSO levava-o ao Início (lacuna 7).
+  if (estado.fase === 'conta') return <Login pendingRoom={code} ssoNext={nextDaSala(code, voice)} onLogin={onLogin} />
 
   if (estado.fase === 'sala') {
     return (

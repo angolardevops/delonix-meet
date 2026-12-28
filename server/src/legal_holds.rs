@@ -13,7 +13,7 @@
 //! **Onde vale:** na BASE, não aqui. As varreduras de retenção saltam o que está
 //! retido (`recorder::retention_sweep`, `room_chat::retention_sweep`) e um
 //! gatilho recusa o `DELETE` de uma gravação ou mensagem retida venha de onde
-//! vier (migração 0129) — uma cascata, uma rota futura, um `psql`. Este módulo
+//! vier (migração 0134) — uma cascata, uma rota futura, um `psql`. Este módulo
 //! só abre, lista e levanta.
 //!
 //! **Um hold nunca se apaga:** levanta-se, e fica o registo de quem o abriu,

@@ -326,3 +326,28 @@ async fn room_emptying_does_not_requeue_within_the_grace_period(db: sqlx::PgPool
         "não devia ter reenfileirado dentro do tempo de graça"
     );
 }
+
+/// A hora do fim fica escrita e lê-se pela `/api/v1`: é por ela que quem guarda
+/// a acta noutro sistema sabe que a reunião acabou.
+#[sqlx::test(migrations = "./migrations")]
+async fn the_end_of_a_meeting_is_kept(db: sqlx::PgPool) {
+    let app = spawn_app(db).await;
+    let a = app.new_org("alfa.test").await;
+    let m = app.new_meeting(&a, "Reunião com fim", &[]).await;
+    let meeting_id = m["id"].as_str().unwrap().to_string();
+    let code = start_meeting(&app, &a, &meeting_id).await;
+    let ended = || async {
+        sqlx::query_scalar::<_, Option<chrono::DateTime<chrono::Utc>>>(
+            "SELECT ended_at FROM meetings WHERE id = $1::uuid",
+        )
+        .bind(&meeting_id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap()
+    };
+    let ws = join_room_socket(&app, &code, &a).await;
+    assert!(ended().await.is_none(), "ainda há gente na sala");
+    drop(ws);
+    assert_eq!(sweep_until_expired(&app).await, 1);
+    assert!(ended().await.is_some());
+}

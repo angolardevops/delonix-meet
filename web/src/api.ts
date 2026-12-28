@@ -1,3 +1,5 @@
+import { destinoDoSso, nextDoEndereco } from './ssoDestino'
+
 export interface User {
   id: string
   email: string
@@ -26,9 +28,18 @@ export interface AuthOk {
   user: User
 }
 
-let accessToken: string | null = localStorage.getItem('dx_access')
+/** Na sala embebida não há conta: a sessão que este browser tenha no Meet é de outra história. */
+const naSalaEmbebida = typeof location !== 'undefined' && location.pathname === '/embed'
+
+let accessToken: string | null = naSalaEmbebida ? null : localStorage.getItem('dx_access')
+
+/** O token da sala embebida (`embebida.ts`). Vive só em memória. */
+export function renovarComToken(token: string | null) {
+  accessToken = token
+}
 
 export function currentUser(): User | null {
+  if (naSalaEmbebida) return null
   const raw = localStorage.getItem('dx_user')
   return raw ? JSON.parse(raw) : null
 }
@@ -134,7 +145,7 @@ async function request<T>(path: string, options: RequestInit = {}, retry = true)
   if (accessToken) headers['Authorization'] = `Bearer ${accessToken}`
   const res = await fetch(path, { ...options, headers, credentials: 'same-origin' })
   // 401 + temos utilizador em sessão → tenta renovar via cookie de refresh.
-  if (res.status === 401 && retry && localStorage.getItem('dx_user')) {
+  if (res.status === 401 && retry && !naSalaEmbebida && localStorage.getItem('dx_user')) {
     await refreshSession()
     return request<T>(path, options, false)
   }
@@ -245,9 +256,14 @@ export async function ssoCheck(domain: string): Promise<SsoCheckResult> {
   return res.json()
 }
 
-/** Redireciona o browser para o IdP OIDC da organização. */
-export function ssoRedirect(domain: string) {
-  window.location.href = `/api/auth/sso/authorize?domain=${encodeURIComponent(domain)}`
+/**
+ * Redireciona o browser para o IdP OIDC da organização. Com `next` (um link de
+ * sala, `/#/r/<código>`), o servidor guarda-o com o pedido e devolve-o no fim
+ * do fluxo — ver `ssoDestino.ts`.
+ */
+export function ssoRedirect(domain: string, next?: string | null) {
+  const destino = next ? `&next=${encodeURIComponent(next)}` : ''
+  window.location.href = `/api/auth/sso/authorize?domain=${encodeURIComponent(domain)}${destino}`
 }
 
 /**
@@ -257,7 +273,9 @@ export function ssoRedirect(domain: string) {
  */
 export async function completeSsoLogin(): Promise<User | null> {
   const hash = window.location.hash
-  const match = hash.match(/token=([^&]+)/)
+  // O destino guardado pelo servidor com o pedido (lacuna 7); sem ele, o Início.
+  const destino = destinoDoSso(nextDoEndereco(hash)) ?? '/'
+  const match = hash.match(/(?:^|[?&])token=([^&]+)/)
   if (!match) return null
   const token = match[1]
   accessToken = token
@@ -266,8 +284,8 @@ export async function completeSsoLogin(): Promise<User | null> {
   try {
     const user = await request<User>('/api/users/me')
     localStorage.setItem('dx_user', JSON.stringify(user))
-    // Limpar o hash para não expor o token na URL.
-    window.location.hash = '#/'
+    // Limpar o hash para não expor o token na URL — e ir para onde a pessoa ia.
+    window.location.hash = `#${destino}`
     return user
   } catch {
     return null
@@ -391,11 +409,13 @@ export interface ParticipantConflict {
   user_id: string
   username: string
   meeting_id: string
+  /** Vazio quando não participas nessa reunião. */
   meeting_title: string
   starts_at: string
 }
 export interface RoomConflict {
   meeting_id: string
+  /** Vazio quando não participas nessa reunião. */
   meeting_title: string
   starts_at: string
 }
@@ -2303,6 +2323,51 @@ export async function deleteStreamDestination(orgId: string, id: string): Promis
     throw new ApiError(res.status, body, body?.error ?? res.statusText ?? 'request failed')
   }
 }
+
+// ---------- Páginas de emissão: o link próprio de um directo ----------
+
+export type LivePageVisibility = 'link' | 'organization'
+export type LivePageState = 'waiting' | 'live' | 'ended'
+
+export interface LivePage {
+  id: string
+  org_id: string
+  slug: string
+  title: string
+  visibility: LivePageVisibility
+  state: LivePageState
+  created_by: string
+  created_at: string
+  started_at?: string | null
+  ended_at?: string | null
+}
+
+/** O que um espectador recebe — sem dizer quem criou nem de que organização. */
+export interface WatchLivePage {
+  title: string
+  state: LivePageState
+  started_at?: string
+  /** A playlist HLS, só com a emissão no ar. Muda a cada emissão. */
+  playlist_url?: string
+}
+
+/** As páginas de quem pede. `403` = sem a capacidade de emitir. */
+export const listMyLivePages = (orgId: string, signal?: AbortSignal) =>
+  request<{ items: LivePage[]; next_page_token?: string }>(`/api/orgs/${orgId}/live-pages?mine=true`, { signal })
+
+export const createLivePage = (orgId: string, title: string) =>
+  request<LivePage>(`/api/orgs/${orgId}/live-pages`, { method: 'POST', body: JSON.stringify({ title }) })
+
+export const updateLivePage = (orgId: string, id: string, patch: Partial<Pick<LivePage, 'title' | 'visibility'>>) =>
+  request<LivePage>(`/api/orgs/${orgId}/live-pages/${id}`, { method: 'PATCH', body: JSON.stringify(patch) })
+
+/** `409 live.page.on_air` com a emissão a decorrer. */
+export const deleteLivePage = (orgId: string, id: string) =>
+  requestEmpty(`/api/orgs/${orgId}/live-pages/${id}`, { method: 'DELETE' })
+
+/** Pública. `401` numa página só para membros; `404` se não existe para quem pede. */
+export const watchLivePage = (slug: string, signal?: AbortSignal) =>
+  request<WatchLivePage>(`/api/live/${encodeURIComponent(slug)}`, { signal })
 
 // ---------- frontend/l1-consola ----------
 

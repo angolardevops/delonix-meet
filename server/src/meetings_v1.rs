@@ -33,9 +33,17 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
+use delonix_meet_domain::scheduling::{
+    meeting_booking::{NewMeeting, Recurrence, DESCRIPTION_MAX_CHARS},
+    session_options::Options,
+};
+use delonix_meet_store::scheduling::meeting_booking;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
+
+use delonix_meet_application::meeting_options;
+use delonix_meet_domain::scheduling::session_options::refuse_auto_record_on_e2ee;
 
 use crate::{
     apikeys::{ApiKeyAuth, Scope},
@@ -267,6 +275,23 @@ async fn unique_username(db: &sqlx::PgPool, base: &str) -> String {
     // Último recurso: sufixo aleatório (colisão é praticamente impossível e o
     // INSERT trata a corrida na mesma).
     format!("{base} {}", delonix_meet_core::crypto::random_hex(4))
+}
+
+/// A pessoa da organização com este email, ou porque não serve. A mesma regra
+/// do anfitrião de uma reunião.
+pub(crate) async fn org_person(
+    state: &AppState,
+    org_id: Uuid,
+    email: &str,
+    name: Option<&str>,
+) -> Result<Uuid, ApiError> {
+    match resolve_org_user(state, org_id, email, name).await? {
+        Resolved::User(id) => Ok(id),
+        Resolved::Invalid => Err(ApiError::BadRequest("email inválido".into())),
+        Resolved::ForeignOrg | Resolved::OutsideDomain => {
+            Err(ApiError::Conflict("a pessoa não é da organização".into()))
+        }
+    }
 }
 
 /// Resolve um email para um utilizador membro de `org_id`, criando-o se ainda
@@ -604,8 +629,8 @@ pub async fn create(
         return Err(ApiError::BadRequest("máximo de 200 convidados".into()));
     }
     // A mesma validação das opções que a BFF usa (regra 8).
-    req.options.validate()?;
-    crate::meetings::refuse_auto_record_on_e2ee(req.options.auto_record, req.e2ee)?;
+    meeting_options::validate(&req.options)?;
+    refuse_auto_record_on_e2ee(req.options.auto_record, req.e2ee)?;
     let external_ref: Option<String> = req
         .external_ref
         .as_deref()
@@ -683,26 +708,38 @@ pub async fn create(
     // a partir de quem o anfitrião é membro de quê. É exactamente o que
     // `meeting_in_org` (e as equivalentes em `apikeys.rs`) passam a exigir
     // (migração 0104) em vez de pertença do dono.
-    let meeting: Meeting = sqlx::query_as(&format!(
-        "INSERT INTO meetings (owner_id, title, description, kind, starts_at, duration_min, room_code,
-                               format, waiting_room, auto_record, record_quality, org_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-         RETURNING {MEETING_COLS}"
-    ))
-    .bind(host_id)
-    .bind(&title)
-    .bind(req.description.trim().chars().take(4000).collect::<String>())
-    .bind(&req.kind)
-    .bind(req.starts_at)
-    .bind(req.duration_min)
-    .bind(&room.code)
-    .bind(&req.options.format)
-    .bind(req.options.waiting_room)
-    .bind(req.options.auto_record)
-    .bind(&req.options.record_quality)
-    .bind(key.org_id)
-    .fetch_one(&state.db)
-    .await?;
+    let new = NewMeeting {
+        host: host_id,
+        org_id: Some(key.org_id),
+        title: title.clone(),
+        description: req
+            .description
+            .trim()
+            .chars()
+            .take(DESCRIPTION_MAX_CHARS)
+            .collect(),
+        kind: req.kind.clone(),
+        starts_at: req.starts_at,
+        duration_min: req.duration_min,
+        room_ref: None,
+        room_code: room.code.clone(),
+        recurrence: Recurrence::none(),
+        options: Options {
+            format: req.options.format.clone(),
+            waiting_room: req.options.waiting_room,
+            auto_record: req.options.auto_record,
+            record_quality: req.options.record_quality.clone(),
+        },
+        sms_reminder_min: None,
+        // Entram a seguir, por email.
+        invitees: vec![],
+        external_emails: vec![],
+    };
+    let mut tx = state.db.begin().await?;
+    let id = meeting_booking::insert(&mut tx, &new).await?;
+    let meeting = crate::meetings::load_meeting(&mut *tx, id).await?;
+    let meeting = meeting.ok_or(ApiError::NotFound)?;
+    tx.commit().await?;
 
     if let Some(ext) = &external_ref {
         let res = sqlx::query(
@@ -845,7 +882,7 @@ pub async fn patch(
     // Validar tudo antes de escrever o que quer que seja: antes, o tecto de
     // convidados só era verificado DEPOIS de gravar título, datas e opções, e um
     // `400` deixava a reunião meio alterada.
-    req.options.validate()?;
+    meeting_options::validate_patch(&req.options)?;
     // A mesma função do `PATCH` da BFF: reunião e sala (regra 8).
     crate::meetings::patch_session_options(&state, id, &req.options).await?;
 

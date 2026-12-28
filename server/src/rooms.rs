@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::{sign_jwt, AuthUser, Claims},
+    entry::RoomCaller,
     error::ApiError,
     AppState,
 };
@@ -122,15 +123,7 @@ pub struct CreateRoomReq {
 /// Formatos de sala aceites.
 pub const ROOM_FORMATS: &[&str] = &["normal", "training", "broadcast", "hybrid"];
 
-/// Formato de reunião agendada (`meetings.format`) → formato da sala.
-pub(crate) fn room_format_for_meeting(format: &str) -> &'static str {
-    match format {
-        "training" => "training",
-        "broadcast" => "broadcast",
-        "hybrid" => "hybrid",
-        _ => "normal",
-    }
-}
+pub(crate) use delonix_meet_domain::scheduling::session_options::room_format as room_format_for_meeting;
 
 /// O que o gravador do servidor tem de cumprir nesta sala (migração 0059).
 pub(crate) async fn set_recording_options(
@@ -627,6 +620,16 @@ pub(crate) async fn find_room(db: &sqlx::PgPool, code: &str) -> Result<Option<Ro
     )
 }
 
+/// A sala com este id (o de um token ou de um bilhete, nunca do cliente).
+pub(crate) async fn room_by_id(db: &sqlx::PgPool, id: Uuid) -> Result<Option<Room>, ApiError> {
+    Ok(
+        sqlx::query_as(&format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = $1"))
+            .bind(id)
+            .fetch_optional(db)
+            .await?,
+    )
+}
+
 /// Metadados de uma sala. O código é a credencial: qualquer sessão válida que
 /// o conheça lê os metadados (o controlo de entrada faz-se no `join`). O código
 /// é normalizado para minúsculas.
@@ -890,18 +893,34 @@ pub async fn join_room(
         .bind(code.to_lowercase())
         .fetch_one(&state.db)
         .await?;
+    enter(&state, auth.user_id, auth.session_id, false, room)
+        .await
+        .map(Json)
+}
+
+/// A entrada de uma pessoa COM conta numa sala: regista a participação e
+/// assina o token de sala. Um só sítio decide quem entra directo, quem espera
+/// e quem admite — pela sessão do Meet (`join_room`) ou por um bilhete de
+/// outro produto (`entry::redeem`, sem sessão: `sid` vazio e `embed`).
+pub(crate) async fn enter(
+    state: &AppState,
+    user_id: Uuid,
+    sid: Option<Uuid>,
+    embed: bool,
+    room: Room,
+) -> Result<JoinRoomResp, ApiError> {
     // Quem tem o código pode entrar (link-join estilo Meet), MAS só entra DIRETO
     // quem é dono ou está na AGENDA da reunião (convidado explícito). Um colega
     // de organização que apenas recebeu o link — ou um externo — vai para a SALA
     // DE ESPERA e é admitido pelo anfitrião (ou por um co-anfitrião promovido).
     // Isto reconcilia o isolamento multi-tenant com a partilha por link.
-    let mut access = room_access(&state, auth.user_id, &room).await?;
-    if state.presence.is_invited(&room.code, auth.user_id) {
+    let mut access = room_access(state, user_id, &room).await?;
+    if state.presence.is_invited(&room.code, user_id) {
         access.authorized = true;
         access.direct = true;
     }
     let authorized = access.authorized;
-    let user = crate::users::fetch_public(&state.db, auth.user_id).await?;
+    let user = crate::users::fetch_public(&state.db, user_id).await?;
 
     // Só regista participação (acesso a gravações/atas) para membros/convidados —
     // um convidado externo não ganha acesso ao histórico só por ter o link.
@@ -911,7 +930,7 @@ pub async fn join_room(
              ON CONFLICT (room_id, user_id) DO NOTHING",
         )
         .bind(room.id)
-        .bind(auth.user_id)
+        .bind(user_id)
         .execute(&state.db)
         .await?;
     }
@@ -920,13 +939,13 @@ pub async fn join_room(
     // no token: o cliente não tem como se declarar «sso» nem inventar um cargo.
     let origin = if !authorized {
         "guest"
-    } else if crate::users::is_sso_account(&state.db, auth.user_id).await {
+    } else if crate::users::is_sso_account(&state.db, user_id).await {
         "sso"
     } else {
         "password"
     };
     let title = if authorized {
-        crate::org::title_alongside(&state, room.owner_id, auth.user_id).await
+        crate::org::title_alongside(state, room.owner_id, user_id).await
     } else {
         None
     };
@@ -935,14 +954,14 @@ pub async fn join_room(
     let room_token = sign_jwt(
         &state.config.jwt_secret,
         &Claims {
-            sub: auth.user_id,
+            sub: user_id,
             typ: "room".into(),
             iat: now,
             exp: now + state.config.room_token_ttl_secs,
             room: Some(room.id),
             name: Some(user.username),
             topo: Some(room.topology.clone()),
-            owner: room.owner_id == auth.user_id,
+            owner: room.owner_id == user_id,
             wait: room.waiting_room || !access.direct, // sem entrada direta → sala de espera
             adm: access.admitter, // anfitrião ou co-anfitrião persistido pode admitir
             is_bot: false,        // join normal de utilizador humano
@@ -951,8 +970,9 @@ pub async fn join_room(
             lobby: Some(!access.direct),
             wr: Some(room.waiting_room),
             guest: false,
+            embed,
             // A sessão de onde se entra: terminá-la fecha também este /ws.
-            sid: auth.session_id,
+            sid,
         },
     )?;
 
@@ -965,16 +985,16 @@ pub async fn join_room(
             .fetch_one(&state.db)
             .await?;
 
-    let join_preferences = crate::account::load_join_preferences(&state.db, auth.user_id)
+    let join_preferences = crate::account::load_join_preferences(&state.db, user_id)
         .await?
         .into();
-    Ok(Json(JoinRoomResp {
+    Ok(JoinRoomResp {
         room,
         ws_path: format!("/ws?token={room_token}"),
         room_token,
         scheduled,
         join_preferences,
-    }))
+    })
 }
 
 /// Time-limited TURN credentials (coturn `use-auth-secret` / REST API spec):
@@ -1079,7 +1099,7 @@ pub struct ChatMessage {
 )]
 pub async fn room_chat(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    caller: RoomCaller,
     Path(code): Path<String>,
 ) -> Result<Json<Vec<ChatMessage>>, ApiError> {
     let room: Room = sqlx::query_as(&format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE code = $1"))
@@ -1087,8 +1107,9 @@ pub async fn room_chat(
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::NotFound)?;
+    caller.ensure_room(room.id)?;
 
-    if !can_access_room(&state, auth.user_id, &room).await? {
+    if !can_access_room(&state, caller.user_id, &room).await? {
         return Err(ApiError::Forbidden);
     }
 
@@ -1112,7 +1133,7 @@ pub async fn room_chat(
          ) ultimas ORDER BY created_at ASC",
     )
     .bind(room.id)
-    .bind(auth.user_id)
+    .bind(caller.user_id)
     .fetch_all(&state.db)
     .await?;
 
@@ -1141,7 +1162,7 @@ pub async fn room_chat(
 )]
 pub async fn room_waiting(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    caller: RoomCaller,
     Path(code): Path<String>,
 ) -> Result<Json<Vec<crate::signaling::WaitingView>>, ApiError> {
     let room: Room = sqlx::query_as(&format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE code = $1"))
@@ -1149,8 +1170,9 @@ pub async fn room_waiting(
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::NotFound)?;
-    let access = room_access(&state, auth.user_id, &room).await?;
-    let em_sala = state.hub.user_admits(room.id, auth.user_id);
+    caller.ensure_room(room.id)?;
+    let access = room_access(&state, caller.user_id, &room).await?;
+    let em_sala = state.hub.user_admits(room.id, caller.user_id);
     if !access.admitter && !em_sala {
         return Err(if access.authorized {
             ApiError::Forbidden
@@ -1379,7 +1401,7 @@ pub struct TimingsReq {
 )]
 pub async fn post_timings(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    caller: RoomCaller,
     Path(code): Path<String>,
     Json(t): Json<TimingsReq>,
 ) -> Result<axum::http::StatusCode, ApiError> {
@@ -1388,7 +1410,8 @@ pub async fn post_timings(
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::NotFound)?;
-    if !can_access_room(&state, auth.user_id, &room).await? {
+    caller.ensure_room(room.id)?;
+    if !can_access_room(&state, caller.user_id, &room).await? {
         return Err(ApiError::Forbidden);
     }
 
@@ -1403,7 +1426,7 @@ pub async fn post_timings(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
     )
     .bind(room.id)
-    .bind(auth.user_id)
+    .bind(caller.user_id)
     .bind(join)
     .bind(clamp_opt(t.ws_ms, MAX_MS))
     .bind(clamp_opt(t.ice_gathering_ms, MAX_MS))
@@ -1447,7 +1470,7 @@ pub async fn post_timings(
 )]
 pub async fn post_qos(
     State(state): State<Arc<AppState>>,
-    auth: AuthUser,
+    caller: RoomCaller,
     Path(code): Path<String>,
     Json(s): Json<QosSample>,
 ) -> Result<axum::http::StatusCode, ApiError> {
@@ -1456,8 +1479,9 @@ pub async fn post_qos(
         .fetch_optional(&state.db)
         .await?
         .ok_or(ApiError::NotFound)?;
+    caller.ensure_room(room.id)?;
 
-    if !can_access_room(&state, auth.user_id, &room).await? {
+    if !can_access_room(&state, caller.user_id, &room).await? {
         return Err(ApiError::Forbidden);
     }
 
@@ -1481,7 +1505,7 @@ pub async fn post_qos(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
     )
     .bind(room.id)
-    .bind(auth.user_id)
+    .bind(caller.user_id)
     .bind(rtt)
     .bind(loss)
     .bind(up)

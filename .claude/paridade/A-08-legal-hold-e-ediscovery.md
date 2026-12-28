@@ -35,7 +35,7 @@ Portões em risco: `check-isolamento-cobertura.sh` (rotas novas com escopo de or
 
 O prompt mandava fazer **o hold primeiro**, porque é barato e é o que impede uma perda irreversível. Foi o que entrou.
 
-**Onde vale: na BASE** (migração `0129_legal_holds.sql`):
+**Onde vale: na BASE** (migração `0134_legal_holds.sql`):
 - A tabela `legal_holds` tem âmbito `org`, `user` ou `room` e uma razão obrigatória (a ordem legal). Nunca se apaga: levanta-se.
 - As duas funções (`recording_on_legal_hold`, `chat_on_legal_hold`) decidem o que está coberto. Uma ordem sobre a organização cobre também os ex-membros.
 - Há gatilhos `BEFORE DELETE` em `recordings`, `room_chat_messages` e `rooms`, que recusam o `DELETE` de uma linha retida venha de onde vier. O de `rooms` existe porque, numa cascata, o gatilho das mensagens já não vê a sala. Medido: sem ele, apagar uma sala com chat retido passava (204).

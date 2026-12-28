@@ -31,7 +31,7 @@ use axum::{
 };
 use delonix_meet_core::{DomainError, ErrorKind};
 use delonix_meet_domain::identity::authorization::{Capability, ResourceScope};
-use seiva::contract::Facade;
+use seiva_core::contract::Facade;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -43,52 +43,18 @@ use delonix_meet_facade::tv_channel::{
 use delonix_meet_facade::Caller;
 use delonix_meet_store::content::tv_channel::{PgTimezones, PgTvChannels};
 
+use crate::seiva_ports::{AuditTrail, RandomIds};
 use crate::{auth::AuthUser, error::ApiError, AppState};
-
-/// Gerador de ids da composição real: aleatório (UUID v4), como sempre foi. O
-/// caso de uso recebe-o por porto só para um teste poder prever a sequência.
-struct Uuids;
-
-impl seiva::ports::IdGenerator for Uuids {
-    fn new_id(&self) -> seiva::ports::Id {
-        seiva::ports::Id(*Uuid::new_v4().as_bytes())
-    }
-}
-
-/// A trilha imutável que já existe (`audit_logs`), vista pelo porto do
-/// framework. O `summary` é a descrição legível que o caso de uso escreveu; é
-/// ele que vai para a coluna `detail`, com o formato de sempre.
-struct Trilha {
-    db: sqlx::PgPool,
-}
-
-#[async_trait::async_trait]
-impl seiva::ports::AuditSink for Trilha {
-    async fn record(&self, entry: &seiva::ports::AuditEntry) -> seiva::ports::PortResult<()> {
-        let org = entry.tenant.as_deref().and_then(|t| t.parse().ok());
-        let actor: Uuid = entry.actor.parse()?;
-        let detail = entry
-            .details
-            .iter()
-            .find(|(k, _)| k == "summary")
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default();
-        crate::audit::log(&self.db, org, actor, &entry.operation, &detail).await;
-        Ok(())
-    }
-}
 
 /// A composição deste contexto. Fica aqui enquanto o bordo HTTP for o
 /// monólito; muda-se de sítio (para `delonix-meet-server`) sem tocar numa
 /// linha das outras camadas, que é o ponto de as ter separado.
-fn service(state: &AppState) -> TvChannelService<PgTvChannels, PgTimezones, Trilha, Uuids> {
+fn service(state: &AppState) -> TvChannelService<PgTvChannels, PgTimezones, AuditTrail, RandomIds> {
     TvChannelService {
         repository: PgTvChannels::new(state.db.clone()),
         timezones: PgTimezones::new(state.db.clone()),
-        audit: Trilha {
-            db: state.db.clone(),
-        },
-        ids: Uuids,
+        audit: AuditTrail::new(state.db.clone()),
+        ids: RandomIds,
     }
 }
 

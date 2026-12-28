@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { intlLocale } from '../i18n'
-import { participanteLocal, souConvidado } from '../convidado'
+import { participanteLocal, semConta } from '../convidado'
+import { aPonte } from '../embebida'
 import { Icon } from '../ui/icons'
 import { usePresence } from '../components/PresenceProvider'
 import { Button, Dialog, IconButton, Tabs } from '../ui/kit'
@@ -25,7 +26,7 @@ import { Stage } from '../room/Stage'
 import { CaptionOverlay, ReactionsLayer, ReadyCard, SpotlightQuestion, WaitingOverlay, WinnerOverlay } from '../room/StageOverlays'
 import { EndedScreen, PassphraseScreen } from '../room/StateScreens'
 import { TopBar } from '../room/TopBar'
-import { VoiceCall } from '../room/VoiceCall'
+import { VoiceCall } from '../room/VoiceCallView'
 import { Whiteboard } from '../room/Whiteboard'
 import { useBreakouts } from '../room/useBreakouts'
 import { entradaDirecta, useCallSession } from '../room/useCallSession'
@@ -76,8 +77,8 @@ export default function Room({
   const locale = intlLocale(i18n.language)
   const [initial] = useState(() => (entradaDirecta(code, voiceOnly) ? 'connecting' : 'prejoin') as 'connecting' | 'prejoin')
 
-  /** Entrou sem conta: fica sem o que é da conta (gravar para a biblioteca, convidar colegas). */
-  const [convidado] = useState(souConvidado)
+  /** Sem sessão de aplicação: fica sem o que é da conta (gravar para a biblioteca, convidar colegas). */
+  const [convidado] = useState(semConta)
 
   const core = useRoomCore(code, initial)
   const media = useLocalMedia(core)
@@ -201,6 +202,18 @@ export default function Room({
   function leave() {
     void session.leave(transcription.saveOnLeave)
   }
+  // Embebida: quem a mostra sabe em que ecrã está, e pode mandar sair — pelo
+  // caminho de sempre, que guarda a acta.
+  const roomState = core.roomState
+  useEffect(() => aPonte()?.estado(code, roomState), [code, roomState])
+  const sair = useRef(leave)
+  useEffect(() => {
+    sair.current = leave
+  })
+  useEffect(() => {
+    const ponte = aPonte()
+    if (ponte) ponte.aoSair = () => sair.current()
+  }, [])
   const dispositivos = useDuplicateDevice(core, code, leave)
 
   // «O outro lado» de uma chamada de voz. Ao entrar, a lista chega a trazer um

@@ -23,8 +23,67 @@
 //!   integrações que se criam hoje — e a v1 só quebra com v2. Quem quer
 //!   menos privilégio pede-o explicitamente, e a lista vazia é recusada.
 
+use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use delonix_meet_core::{DomainError, ErrorKind};
+use uuid::Uuid;
+
+pub use crate::content::tv_channel::RepositoryError;
+
+/// Uma chave tal como está gravada: o que decide se um pedido passa.
+#[derive(Clone, Debug)]
+pub struct StoredKey {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub created_by: Uuid,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+}
+
+impl StoredKey {
+    pub fn is_usable(&self, now: DateTime<Utc>) -> bool {
+        ensure_not_expired(self.expires_at, now).is_ok()
+    }
+}
+
+/// Uma linha da lista de chaves — nunca a chave nem o hash.
+#[derive(Clone, Debug)]
+pub struct KeySummary {
+    pub id: Uuid,
+    pub name: String,
+    pub prefix: String,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Uma chave a gravar. Leva o SHA-256, nunca a chave.
+#[derive(Clone, Debug)]
+pub struct NewKey {
+    pub org_id: Uuid,
+    pub created_by: Uuid,
+    pub name: String,
+    pub prefix: String,
+    pub key_hash: String,
+    pub scopes: Vec<Scope>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[async_trait]
+pub trait ApiKeyRepository: Send + Sync {
+    /// `None`: desconhecida ou revogada. Não se distinguem.
+    async fn find_by_hash(&self, key_hash: &str) -> Result<Option<StoredKey>, RepositoryError>;
+    /// Regista o uso, no máximo uma vez por `throttle_secs` por chave, mesmo
+    /// com dois nós a escrever ao mesmo tempo.
+    async fn touch_last_used(&self, id: Uuid, throttle_secs: i64) -> Result<(), RepositoryError>;
+    /// Mais recente primeiro.
+    async fn list(&self, org_id: Uuid) -> Result<Vec<KeySummary>, RepositoryError>;
+    async fn insert(&self, new: &NewKey) -> Result<Uuid, RepositoryError>;
+    /// `false`: não existe NESTA organização.
+    async fn delete(&self, org_id: Uuid, key_id: Uuid) -> Result<bool, RepositoryError>;
+}
 
 /// Um escopo do catálogo. A forma textual (`recurso:acção`) é contrato.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -44,11 +103,28 @@ pub enum Scope {
     MeetingsWrite,
     /// `GET /api/v1/recordings`.
     RecordingsRead,
+    /// `POST /api/v1/rooms/{code}/entry-tickets`: pôr UMA PESSOA numa sala sem
+    /// ela provar aqui quem é. Só se concede a quem o pede pelo nome.
+    EntryIssue,
 }
 
 impl Scope {
     /// O catálogo inteiro, pela ordem canónica.
-    pub const ALL: [Scope; 7] = [
+    pub const ALL: [Scope; 8] = [
+        Scope::OrgRead,
+        Scope::RoomsRead,
+        Scope::RoomsWrite,
+        Scope::BotsJoin,
+        Scope::MeetingsRead,
+        Scope::MeetingsWrite,
+        Scope::RecordingsRead,
+        Scope::EntryIssue,
+    ];
+
+    /// O que recebe uma chave criada sem `scopes`: o catálogo de quando essa
+    /// omissão se decidiu. `entry:issue` fica de fora — agir em nome de uma
+    /// pessoa nunca se ganha por esquecimento.
+    pub const BY_DEFAULT: [Scope; 7] = [
         Scope::OrgRead,
         Scope::RoomsRead,
         Scope::RoomsWrite,
@@ -67,6 +143,7 @@ impl Scope {
             Scope::MeetingsRead => "meetings:read",
             Scope::MeetingsWrite => "meetings:write",
             Scope::RecordingsRead => "recordings:read",
+            Scope::EntryIssue => "entry:issue",
         }
     }
 
@@ -74,9 +151,12 @@ impl Scope {
         Scope::ALL.into_iter().find(|s| s.as_str() == raw)
     }
 
-    /// O catálogo inteiro como texto — o que uma chave sem `scopes` recebe.
+    /// O que uma chave sem `scopes` recebe, como texto.
     pub fn all_strings() -> Vec<String> {
-        Scope::ALL.iter().map(|s| s.as_str().to_string()).collect()
+        Scope::BY_DEFAULT
+            .iter()
+            .map(|s| s.as_str().to_string())
+            .collect()
     }
 }
 
@@ -92,7 +172,7 @@ pub const LAST_USED_THROTTLE_SECS: i64 = 60;
 /// decisão no cabeçalho). Devolve a lista canónica, sem repetidos e ordenada.
 pub fn scopes_for_new_key(requested: Option<&[String]>) -> Result<Vec<Scope>, DomainError> {
     let Some(raw) = requested else {
-        return Ok(Scope::ALL.to_vec());
+        return Ok(Scope::BY_DEFAULT.to_vec());
     };
     if raw.is_empty() {
         return Err(DomainError::invalid(
@@ -213,8 +293,11 @@ mod tests {
     }
 
     #[test]
-    fn omisso_da_o_catalogo_inteiro_e_vazio_e_recusado() {
-        assert_eq!(scopes_for_new_key(None).unwrap(), Scope::ALL.to_vec());
+    fn omisso_da_tudo_menos_entrar_por_alguem_e_vazio_e_recusado() {
+        let omisso = scopes_for_new_key(None).unwrap();
+        assert_eq!(omisso, Scope::BY_DEFAULT.to_vec());
+        assert!(!omisso.contains(&Scope::EntryIssue));
+        assert_eq!(omisso.len() + 1, Scope::ALL.len());
         let e = scopes_for_new_key(Some(&[])).unwrap_err();
         assert_eq!(e.code, "api_key.scopes_empty");
         assert_eq!(e.kind, ErrorKind::InvalidArgument);

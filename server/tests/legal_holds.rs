@@ -5,7 +5,7 @@
 //! e o controlo negativo — sem o hold, a MESMA varredura apaga. A observação é
 //! um `SELECT count(*)` na base, não a resposta de uma rota.
 //!
-//! E a guarda que não depende de quem apaga: o gatilho da migração 0129 recusa
+//! E a guarda que não depende de quem apaga: o gatilho da migração 0134 recusa
 //! o `DELETE` de uma linha retida venha de onde vier — aqui, a cascata de
 //! apagar uma sala, que sai como 409 `legal_hold.active` e não como 500.
 
@@ -95,7 +95,7 @@ async fn com_hold_a_retencao_nao_apaga_a_gravacao_e_sem_hold_apaga(db: sqlx::PgP
     let (rec_admin, _, _) = gravacao_antiga(&app, &a).await;
     // O FICHEIRO da gravação retida, registado como a produção o regista
     // (migração 0126). É ele que prova o filtro da varredura: sem o filtro, o
-    // gatilho da 0129 ainda impedia a linha de sair — mas os ficheiros já
+    // gatilho da 0134 ainda impedia a linha de sair — mas os ficheiros já
     // tinham sido purgados antes do DELETE.
     let dir = app.state.config.recordings_dir.clone();
     std::fs::create_dir_all(&dir).unwrap();

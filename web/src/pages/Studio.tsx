@@ -10,19 +10,25 @@
  * A página é dona do estado e fala com os objectos imperativos (compositor,
  * directo, arquivo). Os painéis em `studio/*.tsx` só desenham.
  */
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent as ReactPointerEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { marcarTrabalhoEmCurso } from '../trabalhoEmCurso'
 import {
+  ApiError,
   apiErrorMessage,
+  createLivePage,
   createRoom,
   createStreamDestination,
+  deleteLivePage,
   deleteStreamDestination,
   isAbort,
   joinRoom,
+  listMyLivePages,
   listStreamDestinations,
+  type LivePage,
   rotateStreamDestinationKey,
+  updateLivePage,
   updateStreamDestination,
   uploadRecording,
 } from '../api'
@@ -43,10 +49,10 @@ import { AUDIO_BPS, debitoDoDirecto, Destino, Directo, directoSuportado, EstadoD
 import EditPanel, { Gravado, VistaDoEditor } from '../studio/EditPanel'
 import { cortesSuportados } from '../studio/editor'
 import LayoutsPanel from '../studio/LayoutsPanel'
-import LivePanel from '../studio/LivePanel'
+import LivePanel, { type AccoesDaPagina } from '../studio/LivePanel'
 import LocalPanel from '../studio/LocalPanel'
 import { estadoDoCartao } from '../studio/destinosLocais'
-import { accaoDeGuardar, deDestinoGuardado, paraOAr, temChave as temChaveDoDestino } from '../studio/destinosGuardados'
+import { accaoDeGuardar, deDestinoGuardado, deLivePage, paraOAr, temChave as temChaveDoDestino } from '../studio/destinosGuardados'
 import { eh4k, plataformaDoUrl, type Qualidade, QUALIDADES, rotuloDaQualidade } from '../studio/palco'
 import { ECRA_TV_INICIAL, type EcraTv, ecraTvDoValor } from '../studio/tv/ecras'
 import QuadroLocal from '../studio/QuadroLocal'
@@ -202,7 +208,24 @@ export default function Studio() {
    * de ser reescrita a cada F5 — o CRUD que o servidor já tinha não era chamado
    * por ecrã nenhum.
    */
-  const [destinos, setDestinos] = useState<Destino[]>([])
+  const [destinosRtmp, setDestinos] = useState<Destino[]>([])
+  /** O link próprio desta pessoa. `null`: não tem. `undefined`: não pode emitir. */
+  const [pagina, setPagina] = useState<LivePage | null | undefined>(undefined)
+  /** O que vai ao ar. A página é a ÚLTIMA: os índices dos outros não mudam. */
+  const destinos = useMemo(() => (pagina ? [...destinosRtmp, deLivePage(pagina)] : destinosRtmp), [destinosRtmp, pagina])
+
+  useEffect(() => {
+    const orgId = org?.id
+    if (!orgId) return
+    const ctrl = new AbortController()
+    listMyLivePages(orgId, ctrl.signal)
+      .then((p) => setPagina(p.items[0] ?? null))
+      // Sem a capacidade (403) o botão não aparece; os outros destinos ficam.
+      .catch((e) => {
+        if (!isAbort(e) && !(e instanceof ApiError && e.status === 403)) setErro(apiErrorMessage(e, t('studio.directo.pagina.erro')))
+      })
+    return () => ctrl.abort()
+  }, [org?.id, t])
 
   useEffect(() => {
     const orgId = org?.id
@@ -334,6 +357,28 @@ export default function Studio() {
       }
     },
     [destinos, org?.id, t],
+  )
+  const comPagina = useCallback(
+    async (acto: (orgId: string) => Promise<LivePage | null>) => {
+      if (!org?.id) return
+      try {
+        setPagina(await acto(org.id))
+      } catch (e) {
+        setErro(apiErrorMessage(e, t('studio.directo.pagina.erro')))
+      }
+    },
+    [org?.id, t],
+  )
+  const accoesDaPagina = useMemo<AccoesDaPagina | undefined>(
+    () =>
+      pagina === undefined
+        ? undefined
+        : {
+            onCriar: () => void comPagina((o) => createLivePage(o, titulo.trim() || t('studio.directo.pagina.tituloOmissao'))),
+            onVisibilidade: (visibility) => pagina && void comPagina((o) => updateLivePage(o, pagina.id, { visibility })),
+            onApagar: () => pagina && void comPagina((o) => deleteLivePage(o, pagina.id).then(() => null)),
+          },
+    [pagina, comPagina, titulo, t],
   )
   /** Tira o destino do ecrã e, se estiver guardado, da organização. */
   const removerDestino = useCallback(
@@ -578,6 +623,11 @@ export default function Studio() {
         const sala = await createRoom(titulo.trim() || t('studio.semTitulo'), 'sfu', false, false, 'normal')
         codigo = sala.code
         token = (await joinRoom(sala.code)).room_token
+      }
+      // O espectador lê o título da emissão, não o do dia em que o link nasceu.
+      // Uma falha aqui não impede de ir para o ar.
+      if (pagina && titulo.trim() && titulo.trim() !== pagina.title && org?.id) {
+        await updateLivePage(org.id, pagina.id, { title: titulo.trim() }).then(setPagina, () => undefined)
       }
       const d = new Directo()
       d.aoMudar = setDirecto
@@ -965,7 +1015,7 @@ export default function Studio() {
               const e = estadoDoCartao(directo.fase, temChaveDoDestino(d))
               return (
                 <li key={i} className={cx('st-chip', `st-chip--${e}`)} data-estado={e}>
-                  <span className="dx-num">{plataformaDoUrl(d.url, location.host)}</span>
+                  <span className="dx-num">{d.page ? t('studio.directo.pagina.tag') : plataformaDoUrl(d.url, location.host)}</span>
                   <span className="st-chip__state dx-num">{t(`studio.directo.estados.${CHIP[e]}`)}</span>
                 </li>
               )
@@ -1039,12 +1089,13 @@ export default function Studio() {
             maximo={MAX_DESTINOS}
             estado={directo}
             podeEmitir={temFonte}
+            pagina={accoesDaPagina}
             onMudar={(i, novo) => void guardarDestino(i, novo)}
             onAdicionar={() => {
-              const i = destinos.length
+              const i = destinosRtmp.length
               // Nasce só no ecrã: um cartão aberto e fechado sem URL não cria
               // lixo na organização. Vai ao servidor quando tiver URL.
-              setDestinos((ds) => (ds.length >= MAX_DESTINOS ? ds : [...ds, { url: '', chave: '', rotulo: '' }]))
+              setDestinos((ds) => (destinos.length >= MAX_DESTINOS ? ds : [...ds, { url: '', chave: '', rotulo: '' }]))
               return i
             }}
             onRemover={(i) => void removerDestino(i)}
