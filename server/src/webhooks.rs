@@ -44,67 +44,28 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, Utc};
-use delonix_meet_core::{
-    page::{Page, PageRequest},
-    DomainError,
+use delonix_meet_application::webhooks::WebhookService;
+use delonix_meet_core::DomainError;
+use delonix_meet_domain::integration::{
+    webhook_delivery as rules,
+    webhooks::{self as rules_of, Webhook},
 };
-use delonix_meet_domain::integration::webhook_delivery as rules;
+use delonix_meet_facade::{
+    webhooks::{
+        DeliveryListQuery, Webhook as WebhookView, WebhookDelivery, WebhookDeliveryDetail,
+        WebhookDeliveryPage, WebhookReq, Webhooks,
+    },
+    Caller,
+};
+use delonix_meet_store::integration::webhooks::{active_by_id, active_of, PgWebhooks};
 use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, secrets_at_rest, AppState};
+use crate::{auth::AuthUser, error::ApiError, secrets_at_rest, seiva_ports::AuditTrail, AppState};
 
 type HmacSha256 = Hmac<Sha256>;
-
-/// Eventos que um webhook pode subscrever. Um nome fora desta lista é um typo
-/// que silenciaria o hook sem erro nenhum — recusa-se na criação.
-pub const KNOWN_EVENTS: &[&str] = &[
-    "meeting.created",
-    "meeting.started",
-    // Fim de REUNIÃO (sala vazia, com reunião associada) — não confundir com
-    // `stream.ended`, que é de transmissão directa. É best-effort como os
-    // outros: dispara-se quando a última pessoa sai, e uma sala ad-hoc sem
-    // reunião formal nunca o produz (ver `meetings::on_room_emptied`).
-    "meeting.ended",
-    "meeting.mom_ready",
-    "recording.ready",
-    // Directo (`broadcast.rs`): `published` quando o PRIMEIRO destino fica no
-    // ar — não quando o pedido chega, que ainda pode falhar em todos —, e
-    // `ended` quando uma emissão que chegou a estar no ar termina.
-    "stream.published",
-    "stream.ended",
-];
-
-/// Subscrição por omissão. `meeting.mom_ready` TEM de estar aqui: é o evento
-/// que diz a um ERP integrado (Odoo) que a ata AI ficou pronta, e um webhook
-/// criado sem `events` explícitos nunca o receberia.
-pub const DEFAULT_EVENTS: &str =
-    "meeting.created,meeting.started,meeting.mom_ready,recording.ready";
-
-#[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct Webhook {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    /// `slack` | `teams` | `mattermost` | `generic`.
-    pub kind: String,
-    pub url: String,
-    /// Como está GUARDADO (cifrado, ou herdado em claro) — nunca serializado.
-    #[serde(skip_serializing)]
-    #[schema(ignore)]
-    pub secret: String,
-    /// Eventos subscritos, separados por vírgula (ver `KNOWN_EVENTS`).
-    pub events: String,
-    pub active: bool,
-}
-
-/// Lista de colunas que cobre todos os campos de `Webhook` — usar sempre que
-/// se hidrata `Webhook`. Estava copiada à mão em três sítios (ver ADR-0004,
-/// mesmo padrão de risco de `meetings::MEETING_COLUMNS`/`rooms::ROOM_COLUMNS`).
-const WEBHOOK_COLUMNS: &str = "id, org_id, kind, url, secret, events, active";
 
 /// `aad` do segredo de um webhook.
 fn secret_aad(id: Uuid) -> String {
@@ -152,15 +113,10 @@ pub async fn enqueue(
     org_id: Uuid,
     event: &Event,
 ) -> Result<Vec<Enfileirada>, sqlx::Error> {
-    let hooks: Vec<Webhook> = sqlx::query_as(&format!(
-        "SELECT {WEBHOOK_COLUMNS} FROM org_webhooks WHERE org_id = $1 AND active = TRUE"
-    ))
-    .bind(org_id)
-    .fetch_all(&mut *conn)
-    .await?;
+    let hooks = active_of(&mut *conn, org_id).await?;
     let mut saida = Vec::new();
     for hook in hooks {
-        if !hook.events.split(',').any(|e| e.trim() == event.name) {
+        if !hook.listens_to(event.name) {
             continue;
         }
         let body = body_for(&hook, event);
@@ -292,7 +248,7 @@ async fn attempt(
         // Um segredo que não abre não se troca por um envio sem assinatura:
         // o receptor aceitaria (ou recusaria) sem saber porquê.
         Ok(_) => {
-            match secrets_at_rest::open(&state.config, &hook.secret, &secret_aad(hook.id)) {
+            match secrets_at_rest::open(&state.config, &hook.stored_secret, &secret_aad(hook.id)) {
                 Err(_) => {
                     Outcome::Permanent("o segredo do webhook não abre neste servidor".to_string())
                 }
@@ -532,12 +488,7 @@ pub async fn retry_due(state: &Arc<AppState>) -> Result<usize, sqlx::Error> {
         event_id,
     } in due
     {
-        let hook: Option<Webhook> = sqlx::query_as(&format!(
-            "SELECT {WEBHOOK_COLUMNS} FROM org_webhooks WHERE id = $1 AND active = TRUE"
-        ))
-        .bind(hook_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let hook = active_by_id(&mut tx, hook_id).await?;
         let Some(hook) = hook else { continue };
         let Ok(body) = serde_json::from_str::<serde_json::Value>(&payload) else {
             continue;
@@ -571,16 +522,59 @@ pub async fn retry_due(state: &Arc<AppState>) -> Result<usize, sqlx::Error> {
 
 // ---------- CRUD (admin da organização) ----------
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct WebhookReq {
-    pub kind: String,
-    pub url: String,
-    /// Segredo HMAC do alvo `generic`. Guarda-se cifrado e nunca é devolvido.
-    /// Vazio = sem assinatura. Não vazio sem `DATA_ENCRYPTION_KEYS` → `422`.
-    #[serde(default)]
-    pub secret: String,
-    #[serde(default)]
-    pub events: Option<String>,
+struct Destinations(Arc<AppState>);
+
+#[async_trait::async_trait]
+impl rules_of::DestinationGuard for Destinations {
+    async fn check(&self, url: &str) -> Result<(), DomainError> {
+        let checked = self.0.outbound.check_tenant_url(url).await;
+        checked.map(|_| ()).map_err(crate::sessions::to_domain)
+    }
+}
+
+struct Secrets(Arc<AppState>);
+
+impl rules_of::SecretSealer for Secrets {
+    fn seal(&self, webhook_id: Uuid, secret: &str) -> Result<String, DomainError> {
+        secrets_at_rest::seal(&self.0.config, secret, &secret_aad(webhook_id))
+            .map_err(crate::sessions::to_domain)
+    }
+}
+
+struct Background(Arc<AppState>);
+
+impl rules_of::DeliveryDispatcher for Background {
+    fn dispatch(&self, hook: Webhook, next: &rules_of::Delivery, payload: serde_json::Value) {
+        let state = self.0.clone();
+        let (event, attempt_no) = (next.event.clone(), next.attempt);
+        let ids = DeliveryIds {
+            delivery: next.id,
+            event: next.event_id,
+        };
+        tokio::spawn(async move {
+            attempt(&state, &hook, &event, &payload, Some(ids), attempt_no).await;
+        });
+    }
+}
+
+fn service(
+    state: &Arc<AppState>,
+) -> WebhookService<PgWebhooks, Destinations, Secrets, Background, AuditTrail> {
+    WebhookService {
+        webhooks: PgWebhooks {
+            db: state.db.clone(),
+        },
+        guard: Destinations(state.clone()),
+        secrets: Secrets(state.clone()),
+        sender: Background(state.clone()),
+        audit: AuditTrail::new(state.db.clone()),
+    }
+}
+
+/// Só um administrador da organização passa daqui (`org.administer`).
+async fn admin(state: &AppState, org_id: Uuid, user_id: Uuid) -> Result<Caller, ApiError> {
+    crate::org::require_admin_pub(state, org_id, user_id).await?;
+    Ok(Caller::verified(user_id, org_id))
 }
 
 /// Documentação OpenAPI das rotas deste módulo.
@@ -596,7 +590,7 @@ pub struct WebhookReq {
         redeliver
     ),
     components(schemas(
-        Webhook,
+        WebhookView,
         WebhookReq,
         WebhookDelivery,
         WebhookDeliveryDetail,
@@ -611,7 +605,7 @@ pub struct ApiDoc;
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     responses(
-        (status = 200, body = Vec<Webhook>),
+        (status = 200, body = Vec<WebhookView>),
         (status = 403, body = crate::openapi::ErrorBody),
         (status = 404, body = crate::openapi::ErrorBody),
     )
@@ -620,15 +614,9 @@ pub async fn list(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     auth: crate::auth::AuthUser,
     axum::extract::Path(org_id): axum::extract::Path<Uuid>,
-) -> Result<axum::Json<Vec<Webhook>>, crate::error::ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let hooks: Vec<Webhook> = sqlx::query_as(&format!(
-        "SELECT {WEBHOOK_COLUMNS} FROM org_webhooks WHERE org_id = $1 ORDER BY created_at"
-    ))
-    .bind(org_id)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(axum::Json(hooks))
+) -> Result<axum::Json<Vec<WebhookView>>, crate::error::ApiError> {
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    Ok(axum::Json(service(&state).list(&caller).await?))
 }
 
 /// Cria um webhook. O URL passa pela guarda anti-SSRF.
@@ -638,7 +626,7 @@ pub async fn list(
     params(("org_id" = Uuid, Path)),
     request_body = WebhookReq,
     responses(
-        (status = 200, body = Webhook),
+        (status = 200, body = WebhookView),
         (status = 400, body = crate::openapi::ErrorBody),
         (status = 403, body = crate::openapi::ErrorBody),
         (status = 422, body = crate::openapi::ErrorBody, description = "`secret` não vazio sem DATA_ENCRYPTION_KEYS (`secrets.encryption_unconfigured`)"),
@@ -649,74 +637,9 @@ pub async fn create(
     auth: crate::auth::AuthUser,
     axum::extract::Path(org_id): axum::extract::Path<Uuid>,
     axum::Json(req): axum::Json<WebhookReq>,
-) -> Result<axum::Json<Webhook>, crate::error::ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    if !matches!(
-        req.kind.as_str(),
-        "slack" | "teams" | "mattermost" | "generic"
-    ) {
-        return Err(crate::error::ApiError::BadRequest(
-            "tipo de webhook inválido".into(),
-        ));
-    }
-    state.outbound.check_tenant_url(&req.url).await?;
-    let events = req.events.unwrap_or_else(|| DEFAULT_EVENTS.into());
-    // Um nome desconhecido nunca dispara — recusa-se aqui em vez de deixar o
-    // admin com um webhook silenciosamente morto.
-    if let Some(bad) = events
-        .split(',')
-        .map(str::trim)
-        .filter(|e| !e.is_empty())
-        .find(|e| !KNOWN_EVENTS.contains(e))
-    {
-        return Err(crate::error::ApiError::BadRequest(format!(
-            "evento desconhecido «{bad}» — válidos: {}",
-            KNOWN_EVENTS.join(", ")
-        )));
-    }
-    // O id nasce aqui: o segredo cifra-se ligado a ESTA linha.
-    let id = Uuid::new_v4();
-    let secret = if req.secret.is_empty() {
-        String::new()
-    } else {
-        secrets_at_rest::seal(&state.config, &req.secret, &secret_aad(id))?
-    };
-    let hook: Webhook = sqlx::query_as(&format!(
-        "INSERT INTO org_webhooks (id, org_id, kind, url, secret, events, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         RETURNING {WEBHOOK_COLUMNS}"
-    ))
-    .bind(id)
-    .bind(org_id)
-    .bind(&req.kind)
-    .bind(&req.url)
-    .bind(&secret)
-    .bind(&events)
-    .bind(auth.user_id)
-    .fetch_one(&state.db)
-    .await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "webhook.created",
-        &hook.url,
-    )
-    .await;
-    Ok(axum::Json(hook))
-}
-
-/// O webhook `hook_id` se for da org `org_id`; senão `404` (não se distingue
-/// «de outra org» de «não existe»).
-async fn fetch_hook(state: &AppState, org_id: Uuid, hook_id: Uuid) -> Result<Webhook, ApiError> {
-    sqlx::query_as(&format!(
-        "SELECT {WEBHOOK_COLUMNS} FROM org_webhooks WHERE id = $1 AND org_id = $2"
-    ))
-    .bind(hook_id)
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)
+) -> Result<axum::Json<WebhookView>, crate::error::ApiError> {
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    Ok(axum::Json(service(&state).create(&caller, req).await?))
 }
 
 /// Um webhook (sem o segredo).
@@ -725,7 +648,7 @@ async fn fetch_hook(state: &AppState, org_id: Uuid, hook_id: Uuid) -> Result<Web
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("hook_id" = Uuid, Path)),
     responses(
-        (status = 200, body = Webhook),
+        (status = 200, body = WebhookView),
         (status = 401, body = crate::openapi::ErrorBody),
         (status = 403, body = crate::openapi::ErrorBody),
         (status = 404, body = crate::openapi::ErrorBody),
@@ -735,87 +658,12 @@ pub async fn get_one(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path((org_id, hook_id)): Path<(Uuid, Uuid)>,
-) -> Result<Json<Webhook>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    Ok(Json(fetch_hook(&state, org_id, hook_id).await?))
+) -> Result<Json<WebhookView>, ApiError> {
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(service(&state).one(&caller, hook_id).await?))
 }
 
 // ---------- Registo de entregas e reenvio (G7) ----------
-
-/// Uma entrega (sem o payload — esse vem no `GET` da entrega).
-#[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct WebhookDelivery {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    pub webhook_id: Uuid,
-    /// Evento entregue (ver `KNOWN_EVENTS`).
-    pub event: String,
-    /// Identifica o EVENTO, não a tentativa: igual em todas as repetições e
-    /// reenvios do mesmo evento, e enviado no cabeçalho `X-Delonix-Event-Id`.
-    /// É o que um receptor usa para deduplicar (a entrega é «pelo menos uma vez»).
-    pub event_id: Uuid,
-    /// 1 no disparo original; um reenvio é a tentativa seguinte à reenviada.
-    pub attempt: i32,
-    /// `pending` | `succeeded` | `failed`.
-    pub status: String,
-    /// Código HTTP devolvido pelo destino, se houve resposta.
-    pub response_status: Option<i32>,
-    /// Tempo até à resposta, em milissegundos, se houve resposta.
-    pub response_ms: Option<i32>,
-    /// Razão da falha, curta e sem URLs.
-    pub error: Option<String>,
-    pub created_at: DateTime<Utc>,
-    /// Quando a tentativa terminou (com sucesso ou não). Nulo enquanto `pending`.
-    pub delivered_at: Option<DateTime<Utc>>,
-    /// A entrega de que esta é um reenvio.
-    pub redelivery_of: Option<Uuid>,
-    /// Quando o servidor vai repetir esta entrega, se falhou de forma repetível
-    /// e ainda tem tentativas. Nulo se não há repetição agendada.
-    pub next_retry_at: Option<DateTime<Utc>>,
-}
-
-const DELIVERY_COLUMNS: &str = "id, org_id, webhook_id, event, event_id, attempt, status, \
-                                response_status, response_ms, error, created_at, delivered_at, \
-                                redelivery_of, retry_at AS next_retry_at";
-
-#[derive(sqlx::FromRow)]
-struct DeliveryDetailRow {
-    #[sqlx(flatten)]
-    delivery: WebhookDelivery,
-    payload_text: String,
-}
-
-/// Uma entrega com o corpo JSON exacto que foi enviado.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct WebhookDeliveryDetail {
-    #[serde(flatten)]
-    pub delivery: WebhookDelivery,
-    #[schema(value_type = Object)]
-    pub payload: serde_json::Value,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct WebhookDeliveryPage {
-    pub items: Vec<WebhookDelivery>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct DeliveryListQuery {
-    /// 1-100, omissão 50.
-    pub page_size: Option<u32>,
-    pub page_token: Option<String>,
-    /// Só entregas neste estado: `pending` | `succeeded` | `failed`.
-    pub status: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct DeliveryCursor {
-    at: DateTime<Utc>,
-    id: Uuid,
-}
 
 /// Entregas de um webhook, mais recentes primeiro.
 #[utoipa::path(
@@ -836,66 +684,9 @@ pub async fn list_deliveries(
     Path((org_id, hook_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<DeliveryListQuery>,
 ) -> Result<Json<WebhookDeliveryPage>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let status = q
-        .status
-        .as_deref()
-        .map(rules::DeliveryStatus::parse)
-        .transpose()?;
-    let page = PageRequest {
-        page_size: q.page_size,
-        page_token: q.page_token,
-    };
-    let size = page.size();
-    let cursor: Option<DeliveryCursor> = page.cursor()?;
-    fetch_hook(&state, org_id, hook_id).await?;
-    let rows: Vec<WebhookDelivery> = sqlx::query_as(&format!(
-        "SELECT {DELIVERY_COLUMNS} FROM webhook_deliveries
-          WHERE webhook_id = $1 AND org_id = $2
-            AND ($3::text IS NULL OR status = $3)
-            AND ($4::timestamptz IS NULL OR (created_at, id) < ($4, $5))
-          ORDER BY created_at DESC, id DESC
-          LIMIT $6"
-    ))
-    .bind(hook_id)
-    .bind(org_id)
-    .bind(status.map(rules::DeliveryStatus::as_str))
-    .bind(cursor.as_ref().map(|c| c.at))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let p = Page::from_overfetch(rows, size, |d| DeliveryCursor {
-        at: d.created_at,
-        id: d.id,
-    });
-    Ok(Json(WebhookDeliveryPage {
-        items: p.items,
-        next_page_token: p.next_page_token,
-    }))
-}
-
-async fn fetch_delivery(
-    state: &AppState,
-    org_id: Uuid,
-    hook_id: Uuid,
-    delivery_id: Uuid,
-) -> Result<WebhookDeliveryDetail, ApiError> {
-    let row: DeliveryDetailRow = sqlx::query_as(&format!(
-        "SELECT {DELIVERY_COLUMNS}, payload::text AS payload_text FROM webhook_deliveries
-          WHERE id = $1 AND webhook_id = $2 AND org_id = $3"
-    ))
-    .bind(delivery_id)
-    .bind(hook_id)
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    let payload = serde_json::from_str(&row.payload_text).map_err(ApiError::internal)?;
-    Ok(WebhookDeliveryDetail {
-        delivery: row.delivery,
-        payload,
-    })
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    let page = service(&state).deliveries(&caller, hook_id, q).await?;
+    Ok(Json(page))
 }
 
 /// Uma entrega, com o payload enviado.
@@ -915,10 +706,10 @@ pub async fn get_delivery(
     auth: AuthUser,
     Path((org_id, hook_id, delivery_id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<WebhookDeliveryDetail>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    Ok(Json(
-        fetch_delivery(&state, org_id, hook_id, delivery_id).await?,
-    ))
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    let service = service(&state);
+    let found = service.delivery(&caller, hook_id, delivery_id).await?;
+    Ok(Json(found))
 }
 
 /// Método personalizado: volta a enviar o MESMO payload ao URL ACTUAL do
@@ -944,99 +735,16 @@ pub async fn redeliver(
     auth: AuthUser,
     Path((org_id, hook_id, delivery_id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let hook = fetch_hook(&state, org_id, hook_id).await?;
-    let original = fetch_delivery(&state, org_id, hook_id, delivery_id).await?;
-    if !hook.active {
-        return Err(DomainError::precondition(
-            "webhook.inactive",
-            "o webhook está inactivo — não se reenvia para um destino desligado",
-        )
-        .into());
-    }
-
-    // Antes de aceitar: o URL de AGORA tem de passar a guarda (o envio volta a
-    // validá-lo, contra DNS-rebinding). Fora da transacção — é uma resolução DNS.
-    state.outbound.check_tenant_url(&hook.url).await?;
-
-    // O ritmo conta-se sob o lock da linha do webhook: dois reenvios em
-    // simultâneo (dois nós, dois separadores) não passam ambos pelo último lugar.
-    let mut tx = state.db.begin().await?;
-    sqlx::query("SELECT 1 FROM org_webhooks WHERE id = $1 AND org_id = $2 FOR UPDATE")
-        .bind(hook_id)
-        .bind(org_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    let recent: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM webhook_deliveries
-          WHERE webhook_id = $1 AND redelivery_of IS NOT NULL
-            AND created_at > now() - make_interval(secs => $2)",
-    )
-    .bind(hook_id)
-    .bind(rules::REDELIVERY_WINDOW_SECS as f64)
-    .fetch_one(&mut *tx)
-    .await?;
-    rules::check_redelivery_rate(recent)?;
-    let attempt_no = rules::next_attempt(original.delivery.attempt);
-    let delivery: WebhookDelivery = sqlx::query_as(&format!(
-        "INSERT INTO webhook_deliveries (org_id, webhook_id, event, payload, attempt, redelivery_of, event_id)
-         SELECT org_id, webhook_id, event, payload, $2, id, event_id
-           FROM webhook_deliveries WHERE id = $1
-         RETURNING {DELIVERY_COLUMNS}"
-    ))
-    .bind(delivery_id)
-    .bind(attempt_no)
-    .fetch_one(&mut *tx)
-    .await?;
-    // Quem reenvia à mão toma o lugar da repetição agendada: sem isto o
-    // destino recebia o evento duas vezes, uma da pessoa e outra do worker.
-    sqlx::query("UPDATE webhook_deliveries SET retry_at = NULL WHERE id = $1")
-        .bind(delivery_id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "webhook.redelivered",
-        &delivery_id.to_string(),
-    )
-    .await;
-
-    let ids = DeliveryIds {
-        delivery: delivery.id,
-        event: delivery.event_id,
-    };
-    let event = original.delivery.event;
-    let payload = original.payload;
-    let bg = state.clone();
-    tokio::spawn(async move {
-        attempt(&bg, &hook, &event, &payload, Some(ids), attempt_no).await;
-    });
-
-    let new_id = ids.delivery;
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    let service = service(&state);
+    let delivery = service.redeliver(&caller, hook_id, delivery_id).await?;
+    let new_id = delivery.id;
     let location = format!("/api/orgs/{org_id}/webhooks/{hook_id}/deliveries/{new_id}");
     Ok((StatusCode::ACCEPTED, [(LOCATION, location)], Json(delivery)).into_response())
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn mom_ready_is_subscribed_by_default() {
-        // Sem isto, um Odoo que crie o webhook sem `events` nunca soube que a
-        // ata AI ficou pronta — o evento existia e não chegava a ninguém.
-        assert!(super::DEFAULT_EVENTS.contains("meeting.mom_ready"));
-        for e in super::DEFAULT_EVENTS.split(',') {
-            assert!(
-                super::KNOWN_EVENTS.contains(&e),
-                "{e} não é um evento conhecido"
-            );
-        }
-    }
-
     /// O varredor (G7) contra Postgres real: a `pending` abandonada fecha-se
     /// `failed`, a que passou da retenção sai, e a recente fica intacta.
     #[sqlx::test(migrations = "./migrations")]
@@ -1106,22 +814,7 @@ pub async fn delete(
     auth: crate::auth::AuthUser,
     axum::extract::Path((org_id, hook_id)): axum::extract::Path<(Uuid, Uuid)>,
 ) -> Result<axum::http::StatusCode, crate::error::ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let res = sqlx::query("DELETE FROM org_webhooks WHERE id = $1 AND org_id = $2")
-        .bind(hook_id)
-        .bind(org_id)
-        .execute(&state.db)
-        .await?;
-    if res.rows_affected() == 0 {
-        return Err(crate::error::ApiError::NotFound);
-    }
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "webhook.deleted",
-        &hook_id.to_string(),
-    )
-    .await;
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    service(&state).delete(&caller, hook_id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
