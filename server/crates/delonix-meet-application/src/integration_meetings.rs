@@ -5,36 +5,40 @@ use delonix_meet_domain::{
     identity::own_account::not_found,
     scheduling::{
         integration_meetings::{
-            ensure_invitee_count, usable_email, Change, IntegrationMeetingRepository, Meeting,
+            clean_external_ref, ensure_duration, ensure_invitee_count, ensure_kind, required_title,
+            usable_email, Change, IntegrationBooking, IntegrationMeetingRepository, Meeting,
             OrgPeople, Resolved, RoomLinks,
         },
-        session_options::SessionOptionsRepository,
+        meeting_booking::{NewMeeting, Recurrence, DESCRIPTION_MAX_CHARS},
+        session_options::{refuse_auto_record_on_e2ee, Options, SessionOptionsRepository},
     },
 };
 use delonix_meet_facade::integration_meetings::{
-    DeleteMeetingResp, IntegrationMeetings, InviteeReq, InviteeResp, MeetingResp, PatchMeetingReq,
-    SkippedInvitee,
+    CreateMeetingReq, DeleteMeetingResp, IntegrationMeetings, InviteeReq, InviteeResp, MeetingResp,
+    PatchMeetingReq, SkippedInvitee,
 };
 use seiva_core::ports::{AuditEntry, AuditSink};
 use uuid::Uuid;
 
-use crate::meeting_options::{apply, load, validate_patch};
+use crate::meeting_options::{apply, load, validate, validate_patch};
 
-pub struct IntegrationMeetingsService<R, O, P, L, A> {
+pub struct IntegrationMeetingsService<R, O, P, L, A, B> {
     pub meetings: R,
     pub options: O,
     pub people: P,
     pub links: L,
     pub audit: A,
+    pub booking: B,
 }
 
-impl<R, O, P, L, A> IntegrationMeetingsService<R, O, P, L, A>
+impl<R, O, P, L, A, B> IntegrationMeetingsService<R, O, P, L, A, B>
 where
     R: IntegrationMeetingRepository,
     O: SessionOptionsRepository,
     P: OrgPeople,
     L: RoomLinks,
     A: AuditSink,
+    B: IntegrationBooking,
 {
     /// De outra organização responde como se não existisse.
     pub async fn find(&self, org_id: Uuid, id: Uuid) -> Result<Meeting, DomainError> {
@@ -107,6 +111,19 @@ where
         })
     }
 
+    async fn found_again(&self, org_id: Uuid, id: Uuid) -> Result<MeetingResp, DomainError> {
+        let meeting = self.find(org_id, id).await?;
+        self.answer(org_id, meeting, vec![], true).await
+    }
+
+    async fn record(&self, org_id: Uuid, host: Uuid, action: &str, title: &str) {
+        let entry = AuditEntry::new(host.to_string(), action, "ok")
+            .in_tenant(Some(org_id.to_string()))
+            .with_detail("summary", title)
+            .redacted();
+        let _ = self.audit.record(&entry).await;
+    }
+
     /// Junta os pedidos e tira quem saiu da lista — pelos emails PEDIDOS, não
     /// pelos que se resolveram: quem ficou de fora (`skipped`) foi listado, e
     /// apagá-lo desmentia a resposta. Com a lista toda por resolver,
@@ -125,17 +142,93 @@ where
     }
 }
 
-impl<R, O, P, L, A> IntegrationMeetings for IntegrationMeetingsService<R, O, P, L, A>
+impl<R, O, P, L, A, B> IntegrationMeetings for IntegrationMeetingsService<R, O, P, L, A, B>
 where
     R: IntegrationMeetingRepository,
     O: SessionOptionsRepository,
     P: OrgPeople,
     L: RoomLinks,
     A: AuditSink,
+    B: IntegrationBooking,
 {
     async fn one(&self, org_id: Uuid, id: Uuid) -> Result<MeetingResp, DomainError> {
         let meeting = self.find(org_id, id).await?;
         self.answer(org_id, meeting, vec![], false).await
+    }
+
+    async fn create(
+        &self,
+        org_id: Uuid,
+        request: CreateMeetingReq,
+    ) -> Result<MeetingResp, DomainError> {
+        let title = required_title(&request.title)?;
+        ensure_kind(&request.kind)?;
+        ensure_duration(request.duration_min)?;
+        ensure_invitee_count(request.invitees.len())?;
+        validate(&request.options)?;
+        refuse_auto_record_on_e2ee(request.options.auto_record, request.e2ee)?;
+        let external_ref = clean_external_ref(request.external_ref.as_deref());
+        if let Some(reference) = &external_ref {
+            if let Some(id) = self.meetings.by_external_ref(org_id, reference).await? {
+                return self.found_again(org_id, id).await;
+            }
+        }
+        let name = request.host_name.as_deref();
+        let host = self.people.resolve(org_id, &request.host_email, name);
+        let host = host.await?.host()?;
+        self.booking.ensure_may_create(org_id, host).await?;
+
+        let options = Options {
+            format: request.options.format,
+            waiting_room: request.options.waiting_room,
+            auto_record: request.options.auto_record,
+            record_quality: request.options.record_quality,
+        };
+        // A sala nasce já aqui (e não só no arranque) porque quem chama precisa
+        // do link para o gravar no evento de calendário dele.
+        let room = self.booking.open_room(host, &title, &options, request.e2ee);
+        let room_code = room.await?;
+        let description = request.description.trim().chars();
+        let new = NewMeeting {
+            host,
+            // A organização da CHAVE, e não uma inferência a partir de quem o
+            // anfitrião é membro de quê (migração 0104).
+            org_id: Some(org_id),
+            title,
+            description: description.take(DESCRIPTION_MAX_CHARS).collect(),
+            kind: request.kind,
+            starts_at: request.starts_at,
+            duration_min: request.duration_min,
+            room_ref: None,
+            room_code,
+            recurrence: Recurrence::none(),
+            options,
+            sms_reminder_min: None,
+            // Entram a seguir, por email.
+            invitees: vec![],
+            external_emails: vec![],
+        };
+        let booked = self.booking.book(org_id, &new, external_ref.as_deref());
+        let booked = booked.await;
+        // Sem reunião, a sala que se abriu para ela não serve a ninguém.
+        if !matches!(booked, Ok(Some(_))) {
+            let room = self.meetings.delete_room_without_recordings(&new.room_code);
+            let _ = room.await;
+        }
+        let Some((id, pending)) = booked? else {
+            let reference = external_ref.as_deref().unwrap_or_default();
+            let winner = self.meetings.by_external_ref(org_id, reference).await?;
+            return self
+                .found_again(org_id, winner.ok_or_else(not_found)?)
+                .await;
+        };
+        // A reunião existe: quem integra é avisado, falhe o que falhar a seguir.
+        self.booking.announce(pending).await;
+        self.record(org_id, host, "meeting.created_via_api", &new.title)
+            .await;
+        let meeting = self.find(org_id, id).await?;
+        let skipped = self.invite(org_id, &meeting, &request.invitees).await?;
+        self.answer(org_id, meeting, skipped, false).await
     }
 
     async fn change(
@@ -177,12 +270,13 @@ where
             Some(code) => self.meetings.delete_room_without_recordings(code).await?,
             None => false,
         };
-        let host = meeting.owner_id.to_string();
-        let entry = AuditEntry::new(host, "meeting.deleted_via_api", "ok")
-            .in_tenant(Some(org_id.to_string()))
-            .with_detail("summary", meeting.title)
-            .redacted();
-        let _ = self.audit.record(&entry).await;
+        self.record(
+            org_id,
+            meeting.owner_id,
+            "meeting.deleted_via_api",
+            &meeting.title,
+        )
+        .await;
         Ok(DeleteMeetingResp {
             ok: true,
             room_deleted,
@@ -195,7 +289,7 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use delonix_meet_domain::scheduling::session_options::Options;
-    use delonix_meet_facade::meeting_options::SessionOptionsPatch;
+    use delonix_meet_facade::meeting_options::{SessionOptions, SessionOptionsPatch};
     use seiva_core::testing::RecordingAuditSink;
     use std::sync::Mutex;
 
@@ -228,9 +322,14 @@ mod tests {
     }
 
     #[async_trait::async_trait]
-    impl IntegrationMeetingRepository for Desk {
+    impl IntegrationMeetingRepository for &'static Desk {
         async fn find(&self, org: Uuid, id: Uuid) -> Result<Option<Meeting>, DomainError> {
             Ok((org == ORG && id == MEETING).then(meeting))
+        }
+        async fn by_external_ref(&self, _: Uuid, r: &str) -> Result<Option<Uuid>, DomainError> {
+            // A «corrida» só aparece depois de este pedido ter tentado gravar.
+            let raced = r == "corrida" && !self.0.lock().unwrap().is_empty();
+            Ok((r == "repetida" || raced).then_some(MEETING))
         }
         async fn external_ref(&self, _: Uuid) -> Result<Option<String>, DomainError> {
             Err(DomainError::internal("fora"))
@@ -266,6 +365,7 @@ mod tests {
             Ok(())
         }
         async fn delete_room_without_recordings(&self, _: &str) -> Result<bool, DomainError> {
+            self.add("room gone");
             Ok(false)
         }
     }
@@ -306,6 +406,40 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
+    impl IntegrationBooking for &'static Desk {
+        type Pending = ();
+        async fn ensure_may_create(&self, _: Uuid, _: Uuid) -> Result<(), DomainError> {
+            Ok(())
+        }
+        async fn open_room(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: &Options,
+            _: bool,
+        ) -> Result<String, DomainError> {
+            self.add("open");
+            Ok("abc".into())
+        }
+        async fn book(
+            &self,
+            org_id: Uuid,
+            new: &NewMeeting,
+            external_ref: Option<&str>,
+        ) -> Result<Option<(Uuid, ())>, DomainError> {
+            assert_eq!(new.org_id, Some(org_id));
+            match external_ref {
+                Some("corrida") => Ok(None),
+                Some("avaria") => Err(DomainError::internal("a base caiu")),
+                _ => Ok(Some((MEETING, ()))),
+            }
+        }
+        async fn announce(&self, _: ()) {
+            self.add("announced");
+        }
+    }
+
     struct Links;
 
     #[async_trait::async_trait]
@@ -315,15 +449,24 @@ mod tests {
         }
     }
 
-    type Service = IntegrationMeetingsService<Desk, Desk, People, Links, RecordingAuditSink>;
+    type Service = IntegrationMeetingsService<
+        &'static Desk,
+        Desk,
+        People,
+        Links,
+        RecordingAuditSink,
+        &'static Desk,
+    >;
 
     fn service() -> Service {
+        let desk: &'static Desk = Box::leak(Box::default());
         IntegrationMeetingsService {
-            meetings: Desk::default(),
+            meetings: desk,
             options: Desk::default(),
             people: People,
             links: Links,
             audit: RecordingAuditSink::default(),
+            booking: desk,
         }
     }
 
@@ -392,5 +535,64 @@ mod tests {
         let kept = "keep ana@x.ao dono@x.ao rui@fora.ao";
         let written = s.meetings.0.lock().unwrap();
         assert_eq!(*written, ["change", "room novo", "invite", kept]);
+    }
+
+    fn new_meeting(host: &str, external_ref: Option<&str>) -> CreateMeetingReq {
+        CreateMeetingReq {
+            external_ref: external_ref.map(Into::into),
+            title: " Comité ".into(),
+            description: String::new(),
+            starts_at: Utc::now(),
+            duration_min: 30,
+            host_email: host.into(),
+            host_name: None,
+            invitees: vec![],
+            kind: "video".into(),
+            e2ee: false,
+            options: SessionOptions {
+                format: "meeting".into(),
+                waiting_room: false,
+                auto_record: false,
+                record_quality: "1080p".into(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reference_only_ever_has_one_meeting() {
+        for (reference, existing, done) in [
+            (None, false, &["open", "announced"][..]),
+            (Some("nova"), false, &["open", "announced"][..]),
+            (Some("repetida"), true, &[][..]),
+            // Outro pedido gravou-a a meio deste: a sala deste não fica.
+            (Some("corrida"), true, &["open", "room gone"][..]),
+        ] {
+            let s = service();
+            let made = s.create(ORG, new_meeting("dono@x.ao", reference)).await;
+            let made = made.unwrap();
+            assert_eq!((made.id, made.existing), (MEETING, existing));
+            assert_eq!(*s.meetings.0.lock().unwrap(), done, "{reference:?}");
+        }
+        let s = service();
+        let failed = s.create(ORG, new_meeting("dono@x.ao", Some("avaria")));
+        assert!(failed.await.is_err());
+        assert_eq!(*s.meetings.0.lock().unwrap(), ["open", "room gone"]);
+    }
+
+    #[tokio::test]
+    async fn a_refused_meeting_leaves_no_room() {
+        let s = service();
+        let mut unencryptable = new_meeting("dono@x.ao", None);
+        (unencryptable.e2ee, unencryptable.options.auto_record) = (true, true);
+        let mut untitled = new_meeting("dono@x.ao", None);
+        untitled.title = " ".into();
+        for (refused, code) in [
+            (unencryptable, "meeting.auto_record_e2ee"),
+            (untitled, "invalid_argument"),
+            (new_meeting("rui@fora.ao", None), "conflict"),
+        ] {
+            assert_eq!(s.create(ORG, refused).await.err().unwrap().code, code);
+        }
+        assert!(s.meetings.0.lock().unwrap().is_empty());
     }
 }

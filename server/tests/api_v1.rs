@@ -931,3 +931,42 @@ async fn platform_storage_requires_declared_platform_admin(db: sqlx::PgPool) {
     assert_eq!(cfg["webdav_password_set"], true);
     assert!(!cfg.to_string().contains("segredo"), "{cfg}");
 }
+
+/// Um ERP que repete o pedido antes de a primeira resposta chegar não fica com
+/// duas reuniões, nem com salas a mais, nem com dois avisos.
+#[sqlx::test(migrations = "./migrations")]
+async fn pedidos_simultaneos_com_a_mesma_referencia_dao_uma_reuniao(db: sqlx::PgPool) {
+    let app = TestApp::spawn(db).await;
+    let a = app.new_org("alfa.test").await;
+    let (_, key) = app.api_key(&a).await;
+    let body = json!({
+        "external_ref": "odoo:calendar.event:7",
+        "title": "Comité",
+        "starts_at": in_hours(2),
+        "host_email": a.email,
+    });
+    let post = || {
+        v1(
+            &app,
+            reqwest::Method::POST,
+            "/meetings",
+            &key,
+            Some(body.clone()),
+        )
+    };
+    let answers: [(u16, Value); 4] = tokio::join!(post(), post(), post(), post()).into();
+    let id = &answers[0].1["id"];
+    for (status, answer) in &answers {
+        assert_eq!(*status, 200, "{answer}");
+        assert_eq!(&answer["id"], id);
+    }
+    let created = answers.iter().filter(|(_, m)| m["existing"] == false);
+    assert_eq!(created.count(), 1);
+    for table in ["meetings", "rooms"] {
+        let n: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "{table}");
+    }
+}
