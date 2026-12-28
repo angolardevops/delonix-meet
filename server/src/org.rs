@@ -3327,6 +3327,45 @@ pub(crate) async fn set_member_department_tx(
     Ok(true)
 }
 
+/// `set_member_department_tx` na sua própria transacção.
+pub(crate) async fn set_member_department(
+    db: &sqlx::PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    department_id: Option<Uuid>,
+) -> Result<bool, ApiError> {
+    let mut tx = db.begin().await?;
+    let changed = set_member_department_tx(&mut tx, org_id, user_id, department_id).await?;
+    tx.commit().await?;
+    Ok(changed)
+}
+
+/// `archive_member_tx` na sua própria transacção.
+pub(crate) async fn suspend_member(
+    db: &sqlx::PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    reason: &str,
+    actor: Uuid,
+) -> Result<bool, ApiError> {
+    let mut tx = db.begin().await?;
+    let changed = archive_member_tx(&mut tx, org_id, user_id, reason, Some(actor)).await?;
+    tx.commit().await.map_err(map_member_write_error)?;
+    Ok(changed)
+}
+
+/// `reactivate_member_tx` na sua própria transacção.
+pub(crate) async fn reactivate_member(
+    db: &sqlx::PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, ApiError> {
+    let mut tx = db.begin().await?;
+    let changed = reactivate_member_tx(&mut tx, org_id, user_id).await?;
+    tx.commit().await.map_err(map_member_write_error)?;
+    Ok(changed)
+}
+
 /// Pessoas activas por papel (contagem do ecrã).
 pub(crate) async fn member_counts_by_role(
     db: &sqlx::PgPool,
@@ -3432,18 +3471,6 @@ impl PgSeats {
             owner_missing: owner_missing(&self.0, org_id).await?,
         })
     }
-
-    async fn archive_inactive(
-        &self,
-        org_id: Uuid,
-        user_id: Uuid,
-        actor: Uuid,
-    ) -> Result<bool, ApiError> {
-        let mut tx = self.0.begin().await?;
-        let changed = archive_member_tx(&mut tx, org_id, user_id, "inactive", Some(actor)).await?;
-        tx.commit().await.map_err(map_member_write_error)?;
-        Ok(changed)
-    }
 }
 
 #[async_trait::async_trait]
@@ -3480,7 +3507,7 @@ impl delonix_meet_domain::organization::seats::SeatRepository for PgSeats {
         user_id: Uuid,
         actor: Uuid,
     ) -> Result<bool, DomainError> {
-        self.archive_inactive(org_id, user_id, actor)
+        suspend_member(&self.0, org_id, user_id, "inactive", actor)
             .await
             .map_err(crate::sessions::to_domain)
     }

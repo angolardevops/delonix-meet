@@ -1,5 +1,6 @@
 //! Contexto **organization**: organização, pertença, quotas, definições.
 
+pub mod bulk;
 pub mod department;
 pub mod directory;
 pub mod entry_rules;

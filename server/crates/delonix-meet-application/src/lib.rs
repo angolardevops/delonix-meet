@@ -11,6 +11,7 @@
 
 mod account_mail;
 pub mod api_key;
+pub mod bulk;
 pub mod department;
 pub mod directory;
 pub mod email_proof;
