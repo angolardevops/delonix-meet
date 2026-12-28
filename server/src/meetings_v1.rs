@@ -33,33 +33,33 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
+use delonix_meet_application::{integration_meetings::IntegrationMeetingsService, meeting_options};
+use delonix_meet_core::DomainError;
 use delonix_meet_domain::scheduling::{
+    integration_meetings::{usable_email, OrgPeople, Resolved, RoomLinks},
     meeting_booking::{NewMeeting, Recurrence, DESCRIPTION_MAX_CHARS},
-    session_options::Options,
+    session_options::{refuse_auto_record_on_e2ee, Options},
 };
-use delonix_meet_store::scheduling::meeting_booking;
-use serde::{Deserialize, Serialize};
+use delonix_meet_facade::integration_meetings::IntegrationMeetings;
+pub use delonix_meet_facade::integration_meetings::{
+    DeleteMeetingResp, InviteeReq, InviteeResp, MeetingResp, PatchMeetingReq, SkippedInvitee,
+};
+use delonix_meet_store::scheduling::{
+    integration_meetings::PgIntegrationMeetings, meeting_booking, session_options::PgSessionOptions,
+};
+use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
-
-use delonix_meet_application::meeting_options;
-use delonix_meet_domain::scheduling::session_options::refuse_auto_record_on_e2ee;
 
 use crate::{
     apikeys::{ApiKeyAuth, Scope},
     error::ApiError,
-    meetings::{Meeting, SessionOptions, SessionOptionsPatch, MEETING_COLUMNS as MEETING_COLS},
+    meetings::{Meeting, SessionOptions, SessionOptionsPatch},
+    seiva_ports::AuditTrail,
     AppState,
 };
 
 // ---------- DTOs ----------
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct InviteeReq {
-    pub email: String,
-    #[serde(default)]
-    pub name: Option<String>,
-}
 
 #[derive(Deserialize, utoipa::ToSchema)]
 pub struct CreateMeetingReq {
@@ -104,72 +104,6 @@ fn default_kind() -> String {
     "video".into()
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct PatchMeetingReq {
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub starts_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub duration_min: Option<i32>,
-    /// Se presente, **substitui** o conjunto de convidados. O estado de
-    /// resposta (aceite/recusado) de quem se mantém é preservado.
-    #[serde(default)]
-    pub invitees: Option<Vec<InviteeReq>>,
-    /// Opções de sessão; a ausente fica como está. Passam também à sala.
-    #[serde(flatten)]
-    pub options: SessionOptionsPatch,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct MeetingResp {
-    pub id: Uuid,
-    pub external_ref: Option<String>,
-    pub title: String,
-    pub starts_at: DateTime<Utc>,
-    pub duration_min: i32,
-    pub kind: String,
-    #[serde(flatten)]
-    pub options: SessionOptions,
-    pub room_code: String,
-    /// Link de entrada da sala. Vazio só numa reunião agendada antes da
-    /// migração 0114, que nasceu sem sala — nunca um link incompleto.
-    pub join_url: String,
-    pub host_email: String,
-    /// Convidados efectivamente registados (email -> id do utilizador).
-    pub invitees: Vec<InviteeResp>,
-    /// Emails NÃO registados e porquê. Nunca falha o pedido por causa de um
-    /// convidado — o link tem de sair na mesma.
-    pub skipped: Vec<SkippedInvitee>,
-    /// `true` quando o pedido reencontrou uma reunião já existente pela
-    /// `external_ref` em vez de criar uma nova.
-    pub existing: bool,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct InviteeResp {
-    pub email: String,
-    pub user_id: Uuid,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct SkippedInvitee {
-    pub email: String,
-    pub reason: String,
-}
-
-/// Resposta de `DELETE /api/v1/meetings/{id}`.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct DeleteMeetingResp {
-    /// Sempre `true`.
-    pub ok: bool,
-    /// `false` quando a sala foi mantida por ter gravações (ou a reunião não
-    /// tinha sala).
-    pub room_deleted: bool,
-}
-
 /// Documentação OpenAPI das rotas deste módulo (`openapi.rs` junta-as à v1).
 #[derive(utoipa::OpenApi)]
 #[openapi(
@@ -190,51 +124,12 @@ pub struct ApiDoc;
 
 // ---------- resolução de utilizadores por email ----------
 
-enum Resolved {
-    User(Uuid),
-    /// O email existe mas pertence a utilizador de OUTRA organização. Não o
-    /// arrastamos para cá: uma chave de API não pode capturar utilizadores de
-    /// outro tenant só por saber o endereço.
-    ForeignOrg,
-    /// O email é de um domínio que NÃO é o da organização da chave, e a conta
-    /// não existe (ou é órfã). Criá-la aqui era ocupar a identidade de alguém
-    /// de outra empresa: a conta nascia membro desta org, e a empresa dona do
-    /// domínio já não a conseguia adicionar (409, R122) (R151).
-    OutsideDomain,
-    Invalid,
-}
-
 /// True quando o endereço serve de identidade de conta. Exposto porque o
 /// login por Odoo aplica a MESMA regra ao `email`/`login` que vem de lá — se
 /// as duas divergissem, um utilizador criado por um caminho não conseguiria
 /// entrar pelo outro.
 pub fn is_usable_email(raw: &str) -> bool {
-    normalize_email(raw).is_some()
-}
-
-fn normalize_email(raw: &str) -> Option<String> {
-    let e = raw.trim().to_lowercase();
-    // Validação deliberadamente mínima: o Odoo já valida, e regras apertadas
-    // rejeitam endereços válidos. Só garantimos algo utilizável como chave.
-    if e.len() < 3 || e.len() > 254 || !e.contains('@') || e.starts_with('@') || e.ends_with('@') {
-        return None;
-    }
-    // Rejeita a forma com nome («Ana Silva» <ana@x.ao>) e listas separadas por
-    // vírgula. Não é teoria: uma BD real de produção tem estes valores no campo
-    // `email` do contacto, e sem isto criávamos um utilizador cujo email é a
-    // linha toda — que depois nunca corresponde a login nenhum.
-    if e.chars()
-        .any(|c| c.is_whitespace() || matches!(c, '<' | '>' | ',' | ';' | '"'))
-    {
-        return None;
-    }
-    // Exactamente um '@', e algo de cada lado.
-    let mut parts = e.split('@');
-    let (local, domain) = (parts.next()?, parts.next()?);
-    if parts.next().is_some() || local.is_empty() || !domain.contains('.') {
-        return None;
-    }
-    Some(e)
+    usable_email(raw).is_some()
 }
 
 /// Ver `unique_username`. Exposto para o provisionamento por login Odoo.
@@ -306,7 +201,7 @@ async fn resolve_org_user(
     email: &str,
     name: Option<&str>,
 ) -> Result<Resolved, ApiError> {
-    let Some(email) = normalize_email(email) else {
+    let Some(email) = usable_email(email) else {
         return Ok(Resolved::Invalid);
     };
     // Domínio da org da chave. Vazio numa org LEGADA (anterior à 0010): aí não
@@ -413,151 +308,62 @@ async fn resolve_org_user(
 
 // ---------- helpers ----------
 
-/// A reunião pertence à organização da chave?
-///
-/// Fonte da verdade: `meetings.org_id` (migração 0104), gravado na criação —
-/// NUNCA inferência via pertença do dono. Antes desta correcção a regra era
-/// «o dono é membro da org», sem olhar a `archived_at` nem a se a reunião
-/// nasceu mesmo naquela organização: um utilizador que tivesse (ainda que só
-/// outrora, arquivado) uma linha em `org_members` para a organização da
-/// chave bastava para a chave ler/alterar/apagar a reunião, mesmo sendo ela
-/// assunto de outra organização qualquer (auditoria 2026-10-08, T1).
-///
-/// O `OR` com `org_id IS NULL` é defesa em profundidade, não o caminho
-/// principal: cobre só a reunião legada cujo backfill (migração 0104) não
-/// conseguiu atribuir organização nenhuma (dono sem pertença alguma na
-/// altura), e mesmo aí exige pertença ACTIVA — nunca arquivada — do dono.
-/// Uma reunião com `org_id` explícito nunca cai neste ramo.
-async fn meeting_in_org(state: &AppState, org_id: Uuid, id: Uuid) -> Result<Meeting, ApiError> {
-    let meeting: Option<Meeting> = sqlx::query_as(&format!(
-        "SELECT {MEETING_COLS} FROM meetings m
-         WHERE m.id = $1
-           AND (
-             m.org_id = $2
-             OR (m.org_id IS NULL
-                 AND EXISTS (SELECT 1 FROM org_members om
-                             WHERE om.org_id = $2 AND om.user_id = m.owner_id
-                               AND om.archived_at IS NULL))
-           )"
-    ))
-    .bind(id)
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await?;
-    meeting.ok_or(ApiError::NotFound)
-}
+struct People<'a>(&'a AppState);
 
-async fn external_ref_of(state: &AppState, meeting_id: Uuid) -> Option<String> {
-    sqlx::query_scalar("SELECT external_ref FROM meeting_external_refs WHERE meeting_id = $1")
-        .bind(meeting_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten()
-}
-
-async fn invitees_of(state: &AppState, meeting_id: Uuid) -> Result<Vec<InviteeResp>, ApiError> {
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT u.id, u.email FROM meeting_invitees i
-         JOIN users u ON u.id = i.user_id
-         WHERE i.meeting_id = $1 ORDER BY u.email",
-    )
-    .bind(meeting_id)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|(user_id, email)| InviteeResp { email, user_id })
-        .collect())
-}
-
-/// Regista convidados, ignorando (com motivo) os que não se podem resolver.
-async fn add_invitees(
-    state: &AppState,
-    org_id: Uuid,
-    meeting_id: Uuid,
-    host_id: Uuid,
-    reqs: &[InviteeReq],
-) -> Result<(Vec<Uuid>, Vec<SkippedInvitee>), ApiError> {
-    let mut ids = Vec::new();
-    let mut skipped = Vec::new();
-    for inv in reqs {
-        match resolve_org_user(state, org_id, &inv.email, inv.name.as_deref()).await? {
-            Resolved::User(uid) => {
-                if uid == host_id {
-                    continue; // o anfitrião não é convidado de si próprio
-                }
-                sqlx::query(
-                    "INSERT INTO meeting_invitees (meeting_id, user_id) VALUES ($1, $2)
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(meeting_id)
-                .bind(uid)
-                .execute(&state.db)
-                .await?;
-                ids.push(uid);
-            }
-            Resolved::ForeignOrg => skipped.push(SkippedInvitee {
-                email: inv.email.trim().to_lowercase(),
-                reason: "o utilizador pertence a outra organização".into(),
-            }),
-            Resolved::OutsideDomain => skipped.push(SkippedInvitee {
-                email: inv.email.trim().to_lowercase(),
-                reason: "o email não é do domínio da organização e não tem conta".into(),
-            }),
-            Resolved::Invalid => skipped.push(SkippedInvitee {
-                email: inv.email.trim().to_lowercase(),
-                reason: "email inválido".into(),
-            }),
-        }
+#[async_trait::async_trait]
+impl OrgPeople for People<'_> {
+    async fn resolve(
+        &self,
+        org_id: Uuid,
+        email: &str,
+        name: Option<&str>,
+    ) -> Result<Resolved, DomainError> {
+        let found = resolve_org_user(self.0, org_id, email, name).await;
+        found.map_err(crate::sessions::to_domain)
     }
-    Ok((ids, skipped))
 }
 
-async fn build_resp(
-    state: &AppState,
-    org_id: Uuid,
-    meeting: &Meeting,
-    host_email: String,
-    skipped: Vec<SkippedInvitee>,
-    existing: bool,
-) -> Result<MeetingResp, ApiError> {
-    // Sem sala não há link. Até à migração 0114 uma reunião nascia sem
-    // `room_code` e isto construía `https://<org>/#/r/` — um link partido que
-    // saía na resposta como se fosse bom. Hoje a sala nasce com a reunião e o
-    // caso só sobra para as reuniões agendadas antes dessa migração: essas
-    // levam `join_url` vazia, que é verdade, em vez de um link que não abre.
-    let room_code = meeting.room_code.clone().unwrap_or_default();
-    let join_url = if room_code.is_empty() {
-        String::new()
-    } else {
-        crate::apikeys::room_link(state, org_id, &room_code).await
-    };
-    Ok(MeetingResp {
-        id: meeting.id,
-        external_ref: external_ref_of(state, meeting.id).await,
-        title: meeting.title.clone(),
-        starts_at: meeting.starts_at,
-        duration_min: meeting.duration_min,
-        kind: meeting.kind.clone(),
-        options: crate::meetings::load_session_options(&state.db, meeting.id).await?,
-        join_url,
-        room_code,
-        host_email,
-        invitees: invitees_of(state, meeting.id).await?,
-        skipped,
-        existing,
-    })
+struct Links<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl RoomLinks for Links<'_> {
+    async fn link(&self, org_id: Uuid, room_code: &str) -> String {
+        crate::apikeys::room_link(self.0, org_id, room_code).await
+    }
 }
 
-async fn email_of(state: &AppState, user_id: Uuid) -> String {
-    sqlx::query_scalar::<_, String>("SELECT email FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+type Service<'a> = IntegrationMeetingsService<
+    PgIntegrationMeetings,
+    PgSessionOptions,
+    People<'a>,
+    Links<'a>,
+    AuditTrail,
+>;
+
+fn service(state: &AppState) -> Service<'_> {
+    IntegrationMeetingsService {
+        meetings: PgIntegrationMeetings {
+            db: state.db.clone(),
+            in_org: crate::org::sql_meeting_in_org,
+        },
+        options: PgSessionOptions::new(state.db.clone()),
+        people: People(state),
+        links: Links(state),
+        audit: AuditTrail::new(state.db.clone()),
+    }
+}
+
+/// A reunião que a `external_ref` já tinha.
+async fn existing(service: &Service<'_>, org_id: Uuid, id: Uuid) -> Result<MeetingResp, ApiError> {
+    let meeting = service.find(org_id, id).await?;
+    Ok(service.answer(org_id, meeting, vec![], true).await?)
+}
+
+/// A reunião inteira, para tocar aos convidados. Só a da organização da chave.
+async fn meeting_in_org(state: &AppState, org_id: Uuid, id: Uuid) -> Result<Meeting, ApiError> {
+    service(state).find(org_id, id).await?;
+    let meeting = crate::meetings::load_meeting(&state.db, id).await?;
+    meeting.ok_or(ApiError::NotFound)
 }
 
 // ---------- handlers ----------
@@ -581,11 +387,7 @@ pub async fn get_one(
     Path(id): Path<Uuid>,
 ) -> Result<Json<MeetingResp>, ApiError> {
     key.require(Scope::MeetingsRead)?;
-    let meeting = meeting_in_org(&state, key.org_id, id).await?;
-    let host_email = email_of(&state, meeting.owner_id).await;
-    Ok(Json(
-        build_resp(&state, key.org_id, &meeting, host_email, Vec::new(), false).await?,
-    ))
+    Ok(Json(service(&state).one(key.org_id, id).await?))
 }
 
 /// `POST /api/v1/meetings` — cria (ou reencontra) uma reunião agendada com
@@ -659,16 +461,14 @@ pub async fn create(
             // reunião e a sala acabadas de criar, relê o MESMO `meeting_id` que
             // já falhara e propaga o erro à mesma. Ou seja — devolvia erro na
             // mesma, depois de escrever e apagar na base de dados para nada.
-            let meeting = meeting_in_org(&state, key.org_id, meeting_id).await?;
-            let host_email = email_of(&state, meeting.owner_id).await;
             return Ok(Json(
-                build_resp(&state, key.org_id, &meeting, host_email, vec![], true).await?,
+                existing(&service(&state), key.org_id, meeting_id).await?,
             ));
         }
     }
 
     // Anfitrião: sem um utilizador humano real a sala fica sem quem admita.
-    let host_email = normalize_email(&req.host_email)
+    let host_email = usable_email(&req.host_email)
         .ok_or_else(|| ApiError::BadRequest("host_email inválido".into()))?;
     let host_id =
         match resolve_org_user(&state, key.org_id, &host_email, req.host_name.as_deref()).await? {
@@ -773,17 +573,15 @@ pub async fn create(
                 .bind(ext)
                 .fetch_one(&state.db)
                 .await?;
-                let meeting = meeting_in_org(&state, key.org_id, winner).await?;
-                let host_email = email_of(&state, meeting.owner_id).await;
-                return Ok(Json(
-                    build_resp(&state, key.org_id, &meeting, host_email, vec![], true).await?,
-                ));
+                return Ok(Json(existing(&service(&state), key.org_id, winner).await?));
             }
         }
         res?;
     }
 
-    let (_, skipped) = add_invitees(&state, key.org_id, meeting.id, host_id, &req.invitees).await?;
+    let service = service(&state);
+    let created = service.find(key.org_id, meeting.id).await?;
+    let skipped = service.invite(key.org_id, &created, &req.invitees).await?;
 
     // NOTA DE ÂMBITO (trabalho nº3): aqui a transacção agrupa só o REGISTO das
     // entregas, não a escrita de negócio. A `/api/v1` cria a reunião mais
@@ -830,7 +628,7 @@ pub async fn create(
     .await;
 
     Ok(Json(
-        build_resp(&state, key.org_id, &meeting, host_email, skipped, false).await?,
+        service.answer(key.org_id, created, skipped, false).await?,
     ))
 }
 
@@ -857,110 +655,7 @@ pub async fn patch(
     Json(req): Json<PatchMeetingReq>,
 ) -> Result<Json<MeetingResp>, ApiError> {
     key.require(Scope::MeetingsWrite)?;
-    let current = meeting_in_org(&state, key.org_id, id).await?;
-
-    let title: Option<String> = match &req.title {
-        Some(t) => {
-            let t: String = t.trim().chars().take(120).collect();
-            if t.is_empty() {
-                return Err(ApiError::BadRequest("title não pode ser vazio".into()));
-            }
-            Some(t)
-        }
-        None => None,
-    };
-    if let Some(d) = req.duration_min {
-        if !(1..=24 * 60).contains(&d) {
-            return Err(ApiError::BadRequest(
-                "duration_min tem de estar entre 1 e 1440".into(),
-            ));
-        }
-    }
-    if req.invitees.as_ref().is_some_and(|l| l.len() > 200) {
-        return Err(ApiError::BadRequest("máximo de 200 convidados".into()));
-    }
-    // Validar tudo antes de escrever o que quer que seja: antes, o tecto de
-    // convidados só era verificado DEPOIS de gravar título, datas e opções, e um
-    // `400` deixava a reunião meio alterada.
-    meeting_options::validate_patch(&req.options)?;
-    // A mesma função do `PATCH` da BFF: reunião e sala (regra 8).
-    crate::meetings::patch_session_options(&state, id, &req.options).await?;
-
-    let meeting: Meeting = sqlx::query_as(&format!(
-        "UPDATE meetings SET
-            title = COALESCE($2, title),
-            description = COALESCE($3, description),
-            starts_at = COALESCE($4, starts_at),
-            duration_min = COALESCE($5, duration_min),
-            -- Remarcada: o lembrete por SMS volta a estar por enviar.
-            sms_reminder_done_at = CASE WHEN $4 IS NOT NULL AND $4 <> starts_at
-                                        THEN NULL ELSE sms_reminder_done_at END
-         WHERE id = $1
-         RETURNING {MEETING_COLS}"
-    ))
-    .bind(id)
-    .bind(&title)
-    .bind(
-        req.description
-            .as_ref()
-            .map(|d| d.trim().chars().take(4000).collect::<String>()),
-    )
-    .bind(req.starts_at)
-    .bind(req.duration_min)
-    .fetch_one(&state.db)
-    .await?;
-
-    // O nome da sala segue o título — é o que aparece na UI de quem entra.
-    if let (Some(t), Some(code)) = (&title, &current.room_code) {
-        let _ = sqlx::query("UPDATE rooms SET name = $1 WHERE code = $2")
-            .bind(t)
-            .bind(code)
-            .execute(&state.db)
-            .await;
-    }
-
-    let mut skipped = Vec::new();
-    if let Some(list) = &req.invitees {
-        let (_keep, sk) =
-            add_invitees(&state, key.org_id, meeting.id, meeting.owner_id, list).await?;
-        skipped = sk;
-        // Remove quem saiu da lista — decidido pelos EMAILS PEDIDOS, não pelos
-        // que resolveram para um utilizador.
-        //
-        // BUG CORRIGIDO AQUI: a condição era `NOT (user_id = ANY(<resolvidos>))`.
-        // Um convidado que o `add_invitees` devolvia como `skipped` (de outra
-        // org, ou email inválido) não entra nos resolvidos — e era portanto
-        // APAGADO da reunião, apesar de o chamador o ter mesmo listado e de a
-        // resposta lhe dizer «ignorado», não «removido». Pior: com a lista toda
-        // ignorada os resolvidos ficam vazios, e em Postgres
-        // `x = ANY('{}')` é FALSE, logo `NOT FALSE` é TRUE para todas as linhas
-        // — a lista de convidados inteira desaparecia.
-        //
-        // Pelo email, quem foi pedido fica, tenha ou não sido possível
-        // (re)adicioná-lo, e quem o chamador omitiu sai. Quem se manteve conserva
-        // o `status` (aceite/recusado) — reescrever o conjunto todo perderia
-        // respostas.
-        let requested: Vec<String> = list
-            .iter()
-            .filter_map(|i| normalize_email(&i.email))
-            .collect();
-        sqlx::query(
-            "DELETE FROM meeting_invitees mi
-             USING users u
-             WHERE mi.meeting_id = $1
-               AND u.id = mi.user_id
-               AND NOT (lower(u.email) = ANY($2))",
-        )
-        .bind(meeting.id)
-        .bind(&requested)
-        .execute(&state.db)
-        .await?;
-    }
-
-    let host_email = email_of(&state, meeting.owner_id).await;
-    Ok(Json(
-        build_resp(&state, key.org_id, &meeting, host_email, skipped, false).await?,
-    ))
+    Ok(Json(service(&state).change(key.org_id, id, req).await?))
 }
 
 /// `POST /api/v1/meetings/{id}/ring` — toca nos dispositivos dos convidados.
@@ -1095,67 +790,5 @@ pub async fn delete(
     Path(id): Path<Uuid>,
 ) -> Result<Json<DeleteMeetingResp>, ApiError> {
     key.require(Scope::MeetingsWrite)?;
-    let meeting = meeting_in_org(&state, key.org_id, id).await?;
-
-    sqlx::query("DELETE FROM meetings WHERE id = $1")
-        .bind(id)
-        .execute(&state.db)
-        .await?;
-
-    let mut room_deleted = false;
-    if let Some(code) = &meeting.room_code {
-        let res = sqlx::query(
-            "DELETE FROM rooms r WHERE r.code = $1
-               AND NOT EXISTS (SELECT 1 FROM recordings rec WHERE rec.room_id = r.id)",
-        )
-        .bind(code)
-        .execute(&state.db)
-        .await?;
-        room_deleted = res.rows_affected() > 0;
-    }
-
-    crate::audit::log(
-        &state.db,
-        Some(key.org_id),
-        meeting.owner_id,
-        "meeting.deleted_via_api",
-        &meeting.title,
-    )
-    .await;
-
-    Ok(Json(DeleteMeetingResp {
-        ok: true,
-        room_deleted,
-    }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::normalize_email;
-
-    #[test]
-    fn normalizes_and_rejects() {
-        assert_eq!(
-            normalize_email("  Ana@Kaeso.CO "),
-            Some("ana@kaeso.co".into())
-        );
-        assert_eq!(normalize_email("sem-arroba"), None);
-        assert_eq!(normalize_email("@sodominio.ao"), None);
-        assert_eq!(normalize_email("local@"), None);
-        assert_eq!(normalize_email(""), None);
-        // Sem domínio com ponto não é um endereço utilizável.
-        assert_eq!(normalize_email("ana@localhost"), None);
-    }
-
-    #[test]
-    fn rejects_display_name_and_lists() {
-        // Valores REAIS encontrados no campo `email` de contactos numa BD de
-        // produção. Aceitá-los criaria um utilizador cujo email é a linha
-        // inteira — que nunca corresponde a login nenhum.
-        assert_eq!(normalize_email("\"Helder T\" <helder.t@expro.com>"), None);
-        assert_eq!(normalize_email("a@kaeso.co, b@kaeso.co"), None);
-        assert_eq!(normalize_email("a@kaeso.co; b@kaeso.co"), None);
-        assert_eq!(normalize_email("ana silva@kaeso.co"), None);
-        assert_eq!(normalize_email("a@b@kaeso.co"), None);
-    }
+    Ok(Json(service(&state).cancel(key.org_id, id).await?))
 }
