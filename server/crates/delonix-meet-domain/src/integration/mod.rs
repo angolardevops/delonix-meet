@@ -3,4 +3,5 @@
 
 pub mod mcp;
 pub mod webhook_delivery;
+pub mod webhooks;
 pub mod whatsapp;
