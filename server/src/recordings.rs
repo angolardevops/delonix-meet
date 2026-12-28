@@ -308,7 +308,6 @@ pub(crate) async fn participated_room(
 /// O que um pedido pode fazer a uma gravação.
 #[derive(Debug)]
 pub(crate) struct Access {
-    pub id: Uuid,
     pub room_id: Uuid,
     pub status: String,
     pub duration_ms: Option<i64>,
@@ -378,7 +377,6 @@ pub(crate) async fn access(state: &AppState, id: Uuid, viewer: Uuid) -> Result<A
     let row = seen_item(state, id, viewer).await?;
     let facts = row.facts();
     Ok(Access {
-        id: row.id,
         room_id: row.room_id,
         status: row.status,
         duration_ms: row.duration_ms,
@@ -1313,7 +1311,7 @@ impl From<PageQuery> for PageRequest {
 }
 
 /// A regra de acesso deste módulo, para os casos de uso que já saíram dele.
-struct Gate<'a>(&'a AppState);
+pub(crate) struct Gate<'a>(pub(crate) &'a AppState);
 
 #[async_trait::async_trait]
 impl RecordingAccess for Gate<'_> {

@@ -346,11 +346,6 @@ fn target_name(target: &str) -> Option<&'static str> {
     })
 }
 
-/// A tradução para `target` (código curto) é suportada.
-pub fn supports_target(target: &str) -> bool {
-    target_name(target).is_some()
-}
-
 /// O prompt da tradução de uma legenda, com o texto JÁ censurado pelo DLP
 /// (R231). Existe separado da `translate` para ser testável sem LLM: o que se
 /// prova é que um cartão ou um NIF ditos em voz alta não chegam ao prompt.
