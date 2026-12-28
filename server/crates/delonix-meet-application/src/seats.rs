@@ -1,6 +1,6 @@
 //! Casos de uso dos lugares de uma organização.
 
-use delonix_meet_core::{DomainError, ErrorKind};
+use delonix_meet_core::DomainError;
 use delonix_meet_domain::organization::seats as rules;
 use delonix_meet_facade::bulk::BulkItemResult;
 use delonix_meet_facade::seats::{
@@ -10,23 +10,14 @@ use delonix_meet_facade::Caller;
 use seiva_core::ports::{AuditEntry, AuditSink};
 use uuid::Uuid;
 
+use crate::bulk::refused;
+
 /// Dias sem entrar para contar como inactivo, quando não se pede outro valor.
 pub const DEFAULT_INACTIVE_DAYS: i64 = 60;
 
 pub struct SeatService<R, A> {
     pub repository: R,
     pub audit: A,
-}
-
-/// Uma avaria não conta ao cliente o que se passou por dentro.
-fn refused(id: Uuid, e: DomainError) -> BulkItemResult {
-    let message = if e.kind == ErrorKind::Internal {
-        tracing::error!(error = %e, "libertar lugares");
-        "erro interno".to_string()
-    } else {
-        e.message
-    };
-    BulkItemResult::failed("member", id, e.code.to_string(), message)
 }
 
 impl<R: rules::SeatRepository, A: AuditSink> SeatService<R, A> {
@@ -56,7 +47,7 @@ impl<R: rules::SeatRepository, A: AuditSink> SeatService<R, A> {
             .await
         {
             Ok(changed) => changed,
-            Err(e) => return refused(user_id, e),
+            Err(e) => return refused("member", user_id, e),
         };
         if changed {
             let summary = serde_json::json!(

@@ -1,7 +1,11 @@
-//! O resultado de uma acção sobre muitas pessoas ou convites, item a item.
+//! Contrato das acções sobre muitas pessoas ou convites, item a item.
 
-use serde::Serialize;
+use delonix_meet_core::DomainError;
+use seiva_core::facade;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::Caller;
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct BulkItemResult {
@@ -44,4 +48,41 @@ impl BulkItemResult {
             token: None,
         }
     }
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct BulkActionReq {
+    /// `change_role` | `change_department` | `resend_invitation` | `revoke_invitation` | `suspend` | `reactivate`.
+    pub action: String,
+    #[serde(default)]
+    pub user_ids: Vec<Uuid>,
+    #[serde(default)]
+    pub invitation_ids: Vec<Uuid>,
+    /// `change_role`.
+    #[serde(default)]
+    pub role_id: Option<Uuid>,
+    /// `change_department`; `null` tira o departamento.
+    #[serde(default)]
+    pub department_id: Option<Uuid>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct BulkActionResult {
+    pub action: String,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub results: Vec<BulkItemResult>,
+}
+
+/// `within` é o departamento a que quem pede está limitado; `None` é a
+/// organização toda.
+#[facade(version = "v1")]
+pub trait BulkActions {
+    #[requires("admin.manage_accounts")]
+    async fn run(
+        &self,
+        caller: &Caller,
+        within: Option<Uuid>,
+        cmd: BulkActionReq,
+    ) -> Result<BulkActionResult, DomainError>;
 }

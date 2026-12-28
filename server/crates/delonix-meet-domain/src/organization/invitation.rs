@@ -177,6 +177,15 @@ pub trait InvitationRepository: Send + Sync {
         token: &StoredToken,
         hours: i64,
     ) -> Result<bool, RepositoryError>;
+    /// Muda o papel e o departamento de um pendente. `false`: nada mudou, ou o
+    /// papel não se convida.
+    async fn retarget(
+        &self,
+        org_id: Uuid,
+        id: Uuid,
+        role_id: Uuid,
+        department_id: Option<Uuid>,
+    ) -> Result<bool, DomainError>;
     /// Passa a `expired` os pendentes fora de prazo; devolve quantos.
     async fn expire_overdue(&self) -> Result<u64, RepositoryError>;
 }

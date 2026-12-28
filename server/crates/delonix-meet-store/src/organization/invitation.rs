@@ -232,6 +232,35 @@ impl InvitationRepository for PgInvitations {
         Ok(done.rows_affected() > 0)
     }
 
+    async fn retarget(
+        &self,
+        org_id: Uuid,
+        id: Uuid,
+        role_id: Uuid,
+        department_id: Option<Uuid>,
+    ) -> Result<bool, DomainError> {
+        let done = sqlx::query(
+            "UPDATE org_invitations SET role_id = $3, department_id = $4
+              WHERE org_id = $1 AND id = $2 AND status = 'pending'
+                AND (role_id <> $3 OR department_id IS DISTINCT FROM $4)
+                AND EXISTS (SELECT 1 FROM org_roles WHERE org_id = $1 AND id = $3
+                             AND system_key IS DISTINCT FROM 'owner')",
+        )
+        .bind(org_id)
+        .bind(id)
+        .bind(role_id)
+        .bind(department_id)
+        .execute(&self.db)
+        .await
+        .map_err(|e| match &e {
+            sqlx::Error::Database(db) if db.is_foreign_key_violation() => {
+                DomainError::not_found("department.not_found")
+            }
+            _ => DomainError::internal(e),
+        })?;
+        Ok(done.rows_affected() > 0)
+    }
+
     async fn expire_overdue(&self) -> Result<u64, RepositoryError> {
         let done = sqlx::query(
             "UPDATE org_invitations SET status = 'expired'

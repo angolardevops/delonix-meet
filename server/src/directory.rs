@@ -22,6 +22,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use delonix_meet_application::{
+    bulk::{refused, BulkService, InvitationActions},
     department::DepartmentService,
     directory::DirectoryService,
     entry_rules::EntryRulesService,
@@ -31,11 +32,12 @@ use delonix_meet_application::{
 };
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::identity::authorization::{Capability, Decision, ResourceScope};
+use delonix_meet_domain::organization::bulk::{BulkAction, MemberAdministration, MemberSnapshot};
 use delonix_meet_domain::organization::directory::NAMED_FILTERS;
 use delonix_meet_domain::organization::invitation::{
     InvitationMailer, InvitationRepository, InvitingAuthority, MemberOnboarding,
 };
-use delonix_meet_facade::bulk::BulkItemResult;
+use delonix_meet_facade::bulk::{BulkActionReq, BulkActionResult, BulkActions, BulkItemResult};
 use delonix_meet_facade::department::{Department, DepartmentPage, DepartmentReq, Departments};
 use delonix_meet_facade::directory::{
     Directory, DirectoryCounts, DirectoryEntry, DirectoryGroup, DirectoryPage, ListDirectory,
@@ -458,228 +460,70 @@ pub(crate) async fn expire_invitations(state: &AppState) -> Result<u64, ApiError
 //  Acções em massa
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct BulkActionReq {
-    /// `change_role` | `change_department` | `resend_invitation` | `revoke_invitation` | `suspend` | `reactivate`.
-    pub action: String,
-    #[serde(default)]
-    pub user_ids: Vec<Uuid>,
-    #[serde(default)]
-    pub invitation_ids: Vec<Uuid>,
-    /// `change_role`.
-    #[serde(default)]
-    pub role_id: Option<Uuid>,
-    /// `change_department`; `null` tira o departamento.
-    #[serde(default)]
-    pub department_id: Option<Uuid>,
+/// O erro de UM item, com a mensagem que o relatório mostra.
+fn item_refusal(e: ApiError) -> DomainError {
+    let e = to_domain(e);
+    match e.code {
+        "not_found" => e.with_message("não encontrado"),
+        "permission_denied" => e.with_message("sem permissão"),
+        _ => e,
+    }
 }
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct BulkActionResult {
-    pub action: String,
-    pub succeeded: usize,
-    pub failed: usize,
-    pub results: Vec<BulkItemResult>,
-}
-
-const BULK_MAX: usize = 200;
 
 fn item_err(kind: &'static str, id: Uuid, e: ApiError) -> BulkItemResult {
-    let (code, message) = match &e {
-        // Uma avaria do domínio segue para o ramo de baixo: a mensagem dela é
-        // interna.
-        ApiError::Domain(d) if d.kind != delonix_meet_core::ErrorKind::Internal => {
-            (d.code.to_string(), d.message.clone())
-        }
-        ApiError::NotFound => ("not_found".into(), "não encontrado".into()),
-        ApiError::Forbidden => ("permission_denied".into(), "sem permissão".into()),
-        ApiError::Conflict(m) => ("conflict".into(), m.clone()),
-        ApiError::BadRequest(m) => ("invalid_argument".into(), m.clone()),
-        other => ("internal".into(), {
-            tracing::error!(error = %other, "acção em massa");
-            "erro interno".into()
-        }),
-    };
-    BulkItemResult::failed(kind, id, code, message)
+    refused(kind, id, item_refusal(e))
 }
 
-async fn member_action(
-    state: &AppState,
-    org_id: Uuid,
-    actor: Uuid,
-    restricted: Option<Uuid>,
-    req: &BulkActionReq,
-    user_id: Uuid,
-) -> Result<bool, ApiError> {
-    let subject = crate::org::member_subject(&state.db, org_id, user_id).await?;
-    let mut tx = state.db.begin().await?;
-    let st = crate::org::member_state(&mut *tx, org_id, user_id)
-        .await?
-        .ok_or_else(|| ApiError::from(DomainError::not_found("member.not_found")))?;
-    drop(tx);
-    if restricted.is_some() && st.department_id != restricted {
-        return Err(outside_scope());
-    }
-    let _ = subject;
-    match req.action.as_str() {
-        "change_role" => {
-            let role = req.role_id.ok_or_else(|| {
-                ApiError::from(
-                    DomainError::invalid("bulk.role_required", "change_role exige role_id")
-                        .with_field("role_id", "uuid"),
-                )
-            })?;
-            Ok(
-                crate::roles::assign_role_as(state, org_id, actor, user_id, role)
-                    .await?
-                    .0,
-            )
-        }
-        "change_department" => {
-            if let Some(d) = req.department_id {
-                if restricted.is_some_and(|r| r != d) {
-                    return Err(outside_scope());
-                }
-            }
-            let mut tx = state.db.begin().await?;
-            let changed =
-                crate::org::set_member_department_tx(&mut tx, org_id, user_id, req.department_id)
-                    .await?;
-            tx.commit().await?;
-            if changed {
-                crate::audit::log(&state.db, Some(org_id), actor, "member.department_changed",
-                    &serde_json::json!({"user_id": user_id, "before": st.department_id, "after": req.department_id}).to_string()).await;
-            }
-            Ok(changed)
-        }
-        "suspend" => {
-            if user_id == actor {
-                return Err(DomainError::precondition(
-                    "member.cannot_suspend_self",
-                    "não pode suspender o próprio acesso",
-                )
-                .into());
-            }
-            let mut tx = state.db.begin().await?;
-            let changed =
-                crate::org::archive_member_tx(&mut tx, org_id, user_id, "suspended", Some(actor))
-                    .await?;
-            tx.commit()
-                .await
-                .map_err(crate::org::map_member_write_error)?;
-            if changed {
-                crate::audit::log(
-                    &state.db,
-                    Some(org_id),
-                    actor,
-                    "member.suspended",
-                    &serde_json::json!({"user_id": user_id, "role_id": st.role_id}).to_string(),
-                )
-                .await;
-            }
-            Ok(changed)
-        }
-        "reactivate" => {
-            let mut tx = state.db.begin().await?;
-            let changed = crate::org::reactivate_member_tx(&mut tx, org_id, user_id).await?;
-            tx.commit()
-                .await
-                .map_err(crate::org::map_member_write_error)?;
-            if changed {
-                // Quem volta e não tem ramal recebe um (quem já tinha fica com ele).
-                crate::ramais::assign_on_join(state, org_id, user_id).await;
-                crate::audit::log(
-                    &state.db,
-                    Some(org_id),
-                    actor,
-                    "member.reactivated",
-                    &serde_json::json!({"user_id": user_id, "reason_before": st.archived_reason})
-                        .to_string(),
-                )
-                .await;
-            }
-            Ok(changed)
-        }
-        _ => Err(DomainError::precondition(
-            "bulk.not_applicable",
-            "esta acção não se aplica a membros",
-        )
-        .into()),
-    }
-}
+/// As mesmas funções de `org.rs` e `roles.rs` que as rotas de um só membro usam.
+struct Administration<'a>(&'a AppState);
 
-async fn invitation_action(
-    state: &AppState,
-    org_id: Uuid,
-    actor: Uuid,
-    req: &BulkActionReq,
-    id: Uuid,
-) -> Result<(bool, Option<String>), ApiError> {
-    let within = accounts_scope(state, org_id, actor).await?;
-    let caller = Caller::verified(actor, org_id);
-    let service = invitations(state);
-    let inv = service.find(org_id, within, id).await?;
-    match req.action.as_str() {
-        // Em massa não se manda email: são até centenas de convites por pedido,
-        // e a fila do correio não é o sítio para uma rajada que ninguém pediu
-        // explicitamente. Quem quer o email reenvia um a um.
-        "resend_invitation" => Ok((true, Some(service.rotate(&caller, &inv).await?.0))),
-        "revoke_invitation" => {
-            service.revoke(&caller, within, id).await?;
-            Ok((true, None))
-        }
-        "change_role" | "change_department" => {
-            if inv.status != "pending" {
-                return Err(DomainError::conflict(
-                    "invitation.not_pending",
-                    "o convite já não está pendente",
-                )
-                .into());
-            }
-            let (role, dept) = if req.action == "change_role" {
-                let role = req.role_id.ok_or_else(|| {
-                    ApiError::from(
-                        DomainError::invalid("bulk.role_required", "change_role exige role_id")
-                            .with_field("role_id", "uuid"),
-                    )
-                })?;
-                crate::roles::ensure_can_assign(state, org_id, actor, role).await?;
-                (role, inv.department_id)
-            } else {
-                (inv.role_id, req.department_id)
-            };
-            let n = sqlx::query(
-                "UPDATE org_invitations SET role_id = $3, department_id = $4
-                  WHERE org_id = $1 AND id = $2 AND status = 'pending'
-                    AND (role_id <> $3 OR department_id IS DISTINCT FROM $4)
-                    AND EXISTS (SELECT 1 FROM org_roles WHERE org_id = $1 AND id = $3
-                                 AND system_key IS DISTINCT FROM 'owner')",
-            )
-            .bind(org_id)
-            .bind(id)
-            .bind(role)
-            .bind(dept)
-            .execute(&state.db)
+#[async_trait::async_trait]
+impl MemberAdministration for Administration<'_> {
+    async fn find(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<MemberSnapshot>, DomainError> {
+        let state = crate::org::member_state(&self.0.db, org_id, user_id).await;
+        Ok(state.map_err(item_refusal)?.map(|m| MemberSnapshot {
+            role_id: m.role_id,
+            department_id: m.department_id,
+            archived_reason: m.archived_reason,
+        }))
+    }
+
+    async fn assign_role(
+        &self,
+        org_id: Uuid,
+        actor: Uuid,
+        user_id: Uuid,
+        role_id: Uuid,
+    ) -> Result<bool, DomainError> {
+        let done = crate::roles::assign_role_as(self.0, org_id, actor, user_id, role_id).await;
+        Ok(done.map_err(item_refusal)?.0)
+    }
+
+    async fn set_department(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        department_id: Option<Uuid>,
+    ) -> Result<bool, DomainError> {
+        crate::org::set_member_department(&self.0.db, org_id, user_id, department_id)
             .await
-            .map_err(|e| match &e {
-                sqlx::Error::Database(db) if db.is_foreign_key_violation() => {
-                    ApiError::from(DomainError::not_found("department.not_found"))
-                }
-                _ => ApiError::from(e),
-            })?
-            .rows_affected();
-            if n > 0 {
-                crate::audit::log(&state.db, Some(org_id), actor, "invitation.updated",
-                    &serde_json::json!({"invitation_id": id, "before": {"role_id": inv.role_id, "department_id": inv.department_id},
-                                        "after": {"role_id": role, "department_id": dept}}).to_string()).await;
-            }
-            Ok((n > 0, None))
-        }
-        _ => Err(DomainError::precondition(
-            "bulk.not_applicable",
-            "esta acção não se aplica a convites",
-        )
-        .into()),
+            .map_err(item_refusal)
+    }
+
+    async fn suspend(&self, org_id: Uuid, user_id: Uuid, actor: Uuid) -> Result<bool, DomainError> {
+        crate::org::suspend_member(&self.0.db, org_id, user_id, "suspended", actor)
+            .await
+            .map_err(item_refusal)
+    }
+
+    async fn reactivate(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, DomainError> {
+        crate::org::reactivate_member(&self.0.db, org_id, user_id)
+            .await
+            .map_err(item_refusal)
     }
 }
 
@@ -703,59 +547,15 @@ pub async fn bulk_actions(
     Path(org_id): Path<Uuid>,
     Json(req): Json<BulkActionReq>,
 ) -> Result<Json<BulkActionResult>, ApiError> {
-    let restricted = accounts_scope(&state, org_id, auth.user_id).await?;
-    if !matches!(
-        req.action.as_str(),
-        "change_role"
-            | "change_department"
-            | "resend_invitation"
-            | "revoke_invitation"
-            | "suspend"
-            | "reactivate"
-    ) {
-        return Err(DomainError::invalid("bulk.invalid_action", "acção desconhecida")
-            .with_field("action", "change_role | change_department | resend_invitation | revoke_invitation | suspend | reactivate")
-            .into());
-    }
-    let n = req.user_ids.len() + req.invitation_ids.len();
-    if n == 0 {
-        return Err(DomainError::invalid("bulk.empty", "sem itens")
-            .with_field("user_ids", "≥ 1 item")
-            .into());
-    }
-    if n > BULK_MAX {
-        return Err(
-            DomainError::invalid("bulk.too_many", format!("no máximo {BULK_MAX} itens"))
-                .with_field("user_ids", "≤ 200 itens")
-                .into(),
-        );
-    }
-    let mut results = Vec::with_capacity(n);
-    let users: BTreeSet<Uuid> = req.user_ids.iter().copied().collect();
-    for u in users {
-        results.push(
-            match member_action(&state, org_id, auth.user_id, restricted, &req, u).await {
-                Ok(changed) => BulkItemResult::done("member", u, changed, None),
-                Err(e) => item_err("member", u, e),
-            },
-        );
-    }
-    let invites: BTreeSet<Uuid> = req.invitation_ids.iter().copied().collect();
-    for i in invites {
-        results.push(
-            match invitation_action(&state, org_id, auth.user_id, &req, i).await {
-                Ok((changed, token)) => BulkItemResult::done("invitation", i, changed, token),
-                Err(e) => item_err("invitation", i, e),
-            },
-        );
-    }
-    let succeeded = results.iter().filter(|r| r.ok).count();
-    Ok(Json(BulkActionResult {
-        action: req.action,
-        succeeded,
-        failed: results.len() - succeeded,
-        results,
-    }))
+    let within = accounts_scope(&state, org_id, auth.user_id).await?;
+    let service = BulkService {
+        members: Administration(&state),
+        onboarding: Onboarding(&state),
+        invitations: invitations(&state),
+        audit: AuditTrail::new(state.db.clone()),
+    };
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(service.run(&caller, within, req).await?))
 }
 
 // ---------------------------------------------------------------------------
@@ -974,9 +774,7 @@ pub async fn import_users(
                     crate::roles::assign_role_as(&state, org_id, auth.user_id, user_id, role_id).await?;
                 }
                 if dept_change {
-                    let mut tx = state.db.begin().await?;
-                    crate::org::set_member_department_tx(&mut tx, org_id, user_id, department_id).await?;
-                    tx.commit().await?;
+                    crate::org::set_member_department(&state.db, org_id, user_id, department_id).await?;
                     crate::audit::log(&state.db, Some(org_id), auth.user_id, "member.department_changed",
                         &serde_json::json!({"user_id": user_id, "before": cur_dept, "after": department_id, "via": "import"}).to_string()).await;
                 }
@@ -999,17 +797,15 @@ pub async fn import_users(
                 if req.dry_run {
                     return Ok(("would_update".to_string(), Some(inv_id), None));
                 }
-                let upd = BulkActionReq {
-                    action: if wants_role != inv_role { "change_role".into() } else { "change_department".into() },
-                    user_ids: vec![],
-                    invitation_ids: vec![inv_id],
-                    role_id: Some(wants_role),
-                    department_id: wants_dept,
-                };
-                invitation_action(&state, org_id, auth.user_id, &upd, inv_id).await?;
-                if wants_role != inv_role && wants_dept != inv_dept {
-                    let upd2 = BulkActionReq { action: "change_department".into(), ..upd };
-                    invitation_action(&state, org_id, auth.user_id, &upd2, inv_id).await?;
+                let caller = Caller::verified(auth.user_id, org_id);
+                let service = invitations(&state);
+                if wants_role != inv_role {
+                    let role = BulkAction::ChangeRole(Some(wants_role));
+                    service.act(&caller, restricted, role, inv_id).await?;
+                }
+                if wants_dept != inv_dept {
+                    let department = BulkAction::ChangeDepartment(wants_dept);
+                    service.act(&caller, restricted, department, inv_id).await?;
                 }
                 return Ok(("updated".to_string(), Some(inv_id), None));
             }

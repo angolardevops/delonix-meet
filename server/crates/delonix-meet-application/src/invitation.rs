@@ -412,6 +412,15 @@ mod tests {
             *self.stored.lock().unwrap() = Some((token.hash.clone(), hours));
             Ok(true)
         }
+        async fn retarget(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: Uuid,
+            _: Option<Uuid>,
+        ) -> Result<bool, DomainError> {
+            Ok(true)
+        }
         async fn expire_overdue(&self) -> Result<u64, RepositoryError> {
             Ok(0)
         }
