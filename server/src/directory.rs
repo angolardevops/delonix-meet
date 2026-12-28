@@ -130,10 +130,6 @@ async fn accounts_scope(
     }
 }
 
-fn outside_scope() -> ApiError {
-    delonix_meet_domain::organization::directory::outside_department().into()
-}
-
 // ---------------------------------------------------------------------------
 //  Directório
 // ---------------------------------------------------------------------------
