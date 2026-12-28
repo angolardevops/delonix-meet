@@ -10,5 +10,6 @@ pub mod meeting_change;
 pub mod meeting_reading;
 pub mod minutes;
 pub mod quarantine;
+pub mod recurrence;
 pub mod search;
 pub mod session_options;
