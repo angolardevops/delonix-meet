@@ -2,14 +2,13 @@
 //! + a fila de render.
 //!
 //! As regras (limites, enquadramento, janela das legendas, política de
-//! tentativas) estão em `delonix_meet_domain::content::clip`; o SQL fica aqui,
-//! como nos dois módulos irmãos (`recording_captions.rs`, `recording_chapters.rs`)
-//! — a passagem para `delonix-meet-store` tem ordem própria (ADR-0006 §6 linha D)
-//! e não se antecipa num módulo novo.
+//! tentativas) estão em `delonix_meet_domain::content::clip`; pedir, ler e
+//! apagar, em `delonix_meet_application::recording_clips`. Aqui ficam os
+//! ficheiros e a fila que os compõe.
 //!
 //! # Quem pode
 //!
-//! - **criar e apagar** — quem GERE a gravação (`Access::require_manage`), e
+//! - **criar e apagar** — quem GERE a gravação (`AccessFacts::can_manage`), e
 //!   só com ficheiro (`require_file`): recortar uma gravação a compor não dá
 //!   nada;
 //! - **ver e descarregar** — quem alcança a gravação. Um recorte é um artefacto
@@ -38,15 +37,21 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
+use delonix_meet_application::recording_clips::RecordingClipsService;
 use delonix_meet_core::{
     jobs::{Lease, Queue},
-    page::{Page, PageRequest},
+    page::PageRequest,
 };
-use delonix_meet_domain::content::clip as rules;
-use serde::{Deserialize, Serialize};
+use delonix_meet_domain::content::{clip as rules, recording_clips::ClipFiles};
+use delonix_meet_facade::recording_clips::RecordingClips;
+pub use delonix_meet_facade::recording_clips::{Clip, ClipPage, CreateClipReq};
+use delonix_meet_store::content::{recording_clips::PgClips, recording_library::PgShelf};
+use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, AppState};
+use crate::{
+    auth::AuthUser, error::ApiError, recordings::shelf, seiva_ports::AuditTrail, AppState,
+};
 
 // ---------- A fila ----------
 
@@ -99,53 +104,6 @@ struct PorCompor {
 
 // ---------- O que sai na API ----------
 
-#[derive(Serialize, utoipa::ToSchema, sqlx::FromRow)]
-pub struct Clip {
-    pub id: Uuid,
-    pub recording_id: Uuid,
-    pub created_by: Uuid,
-    /// `clip` ou `short`.
-    pub kind: String,
-    pub label: String,
-    pub start_ms: i64,
-    pub end_ms: i64,
-    /// Enquadramento do *short*: `center`, `left` ou `right`.
-    pub focus: String,
-    /// Língua do WebVTT que sai ao lado, quando se pediu.
-    pub captions_lang: Option<String>,
-    /// `queued`, `processing`, `ready` ou `failed`.
-    pub status: String,
-    /// 0 a 1. Lido do `-progress` do ffmpeg.
-    pub progress: f64,
-    pub attempts: i32,
-    /// Tamanho do ficheiro, quando está pronto.
-    pub size_bytes: Option<i64>,
-    pub duration_ms: Option<i64>,
-    /// Código ESTÁVEL da falha (contrato), p. ex. `clip.ffmpeg_failed`.
-    pub error_code: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub ready_at: Option<DateTime<Utc>>,
-}
-
-const COLUNAS: &str = "id, recording_id, created_by, kind, label, start_ms, end_ms, focus, \
-                       captions_lang, status, progress, attempts, size_bytes, duration_ms, \
-                       error_code, created_at, ready_at";
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateClipReq {
-    /// `clip` (até 15 min) ou `short` (vertical 9:16, até 3 min).
-    pub kind: String,
-    pub label: String,
-    pub start_ms: i64,
-    pub end_ms: i64,
-    /// Só do *short*: que parte da largura fica. Omissão: `center`.
-    #[serde(default)]
-    pub focus: Option<String>,
-    /// Produz um WebVTT ao lado, nesta língua. **Não queima** nada na imagem.
-    #[serde(default)]
-    pub captions_lang: Option<String>,
-}
-
 /// `Default` (sem parâmetros) é a primeira página — é o que a tool
 /// `recording_clips_list` pede.
 #[derive(Deserialize, Default, utoipa::IntoParams)]
@@ -166,6 +124,44 @@ pub(crate) fn clip_path(state: &AppState, id: Uuid) -> std::path::PathBuf {
 
 pub(crate) fn clip_vtt_path(state: &AppState, id: Uuid) -> std::path::PathBuf {
     state.config.recordings_dir.join(format!("clip-{id}.vtt"))
+}
+
+struct DiskFiles<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl ClipFiles for DiskFiles<'_> {
+    async fn video(&self, id: Uuid) -> Option<Vec<u8>> {
+        tokio::fs::read(clip_path(self.0, id)).await.ok()
+    }
+
+    async fn subtitles(&self, id: Uuid) -> Option<String> {
+        let path = clip_vtt_path(self.0, id);
+        tokio::fs::read_to_string(path).await.ok()
+    }
+
+    async fn discard(&self, id: Uuid) {
+        // Um só caminho para os dois ficheiros e as duas linhas de
+        // `recording_artifacts`: o ficheiro primeiro, a linha só se ele saiu.
+        // Um `unlink` recusado que apagasse a linha deixava bytes no disco que
+        // nada voltaria a encontrar; assim, a purga da gravação leva-os.
+        let files = [clip_path(self.0, id), clip_vtt_path(self.0, id)];
+        crate::recording_artifacts::discard(
+            &self.0.db,
+            &self.0.config.recordings_dir,
+            &self.0.metrics,
+            &files,
+        )
+        .await;
+    }
+}
+
+fn service(state: &AppState) -> RecordingClipsService<PgShelf, PgClips, DiskFiles<'_>, AuditTrail> {
+    RecordingClipsService {
+        shelf: shelf(state),
+        clips: PgClips(state.db.clone()),
+        files: DiskFiles(state),
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
 /// `POST /api/recordings/{id}/clips` — pede um recorte. `202`: a composição é
@@ -190,42 +186,7 @@ pub async fn create(
     Path(rec_id): Path<Uuid>,
     Json(req): Json<CreateClipReq>,
 ) -> Result<(StatusCode, Json<Clip>), ApiError> {
-    let a = crate::recordings::access(&state, rec_id, auth.user_id).await?;
-    a.require_manage()?;
-    a.require_file()?;
-    let pedido = rules::validate(
-        &req.kind,
-        &req.label,
-        req.start_ms,
-        req.end_ms,
-        req.focus.as_deref(),
-        req.captions_lang.as_deref(),
-        a.duration_ms,
-    )?;
-    let clip: Clip = sqlx::query_as(&format!(
-        "INSERT INTO recording_clips
-             (recording_id, created_by, kind, label, start_ms, end_ms, focus, captions_lang)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         RETURNING {COLUNAS}"
-    ))
-    .bind(rec_id)
-    .bind(auth.user_id)
-    .bind(pedido.kind.as_str())
-    .bind(&pedido.label)
-    .bind(pedido.start_ms)
-    .bind(pedido.end_ms)
-    .bind(pedido.focus.as_str())
-    .bind(pedido.captions_lang.as_deref())
-    .fetch_one(&state.db)
-    .await?;
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "recording.clip_requested",
-        &format!("{} ({})", clip.id, pedido.kind.as_str()),
-    )
-    .await;
+    let clip = service(&state).request(auth.user_id, rec_id, req).await?;
     Ok((StatusCode::ACCEPTED, Json(clip)))
 }
 
@@ -246,49 +207,12 @@ pub async fn list(
     Path(rec_id): Path<Uuid>,
     Query(q): Query<PageQuery>,
 ) -> Result<Json<ClipPage>, ApiError> {
-    // Ver os recortes é ver a gravação: não há segunda porta (R304).
-    crate::recordings::access(&state, rec_id, auth.user_id).await?;
-    let pedido = PageRequest {
+    let page = PageRequest {
         page_size: q.page_size,
-        page_token: q.page_token.clone(),
+        page_token: q.page_token,
     };
-    let limite = pedido.size();
-    // O cursor é `(created_at, id)` — a mesma ordem do índice.
-    let cursor: Option<(DateTime<Utc>, Uuid)> = pedido.cursor()?;
-    let itens: Vec<Clip> = sqlx::query_as(&format!(
-        "SELECT {COLUNAS} FROM recording_clips
-          WHERE recording_id = $1
-            AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
-          ORDER BY created_at DESC, id DESC
-          LIMIT $4"
-    ))
-    .bind(rec_id)
-    .bind(cursor.map(|(t, _)| t))
-    .bind(cursor.map(|(_, i)| i))
-    .bind(limite as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(ClipPage::from(Page::from_overfetch(
-        itens,
-        limite,
-        |c: &Clip| (c.created_at, c.id),
-    ))))
-}
-
-/// Uma página de recortes.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct ClipPage {
-    pub items: Vec<Clip>,
-    pub next_page_token: Option<String>,
-}
-
-impl From<Page<Clip>> for ClipPage {
-    fn from(p: Page<Clip>) -> Self {
-        ClipPage {
-            items: p.items,
-            next_page_token: p.next_page_token,
-        }
-    }
+    let service = service(&state);
+    Ok(Json(service.all(auth.user_id, rec_id, page).await?))
 }
 
 /// `GET /api/recordings/{id}/clips/{clip_id}` — um recorte, com o estado.
@@ -310,19 +234,8 @@ pub async fn get_one(
     auth: AuthUser,
     Path((rec_id, clip_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Clip>, ApiError> {
-    crate::recordings::access(&state, rec_id, auth.user_id).await?;
-    por_id(&state, rec_id, clip_id).await.map(Json)
-}
-
-async fn por_id(state: &AppState, rec_id: Uuid, clip_id: Uuid) -> Result<Clip, ApiError> {
-    sqlx::query_as(&format!(
-        "SELECT {COLUNAS} FROM recording_clips WHERE id = $1 AND recording_id = $2"
-    ))
-    .bind(clip_id)
-    .bind(rec_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)
+    let service = service(&state);
+    Ok(Json(service.one(auth.user_id, rec_id, clip_id).await?))
 }
 
 /// `GET /api/recordings/{id}/clips/{clip_id}/content` — o ficheiro.
@@ -345,17 +258,8 @@ pub async fn content(
     auth: AuthUser,
     Path((rec_id, clip_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
-    crate::recordings::access(&state, rec_id, auth.user_id).await?;
-    let clip = por_id(&state, rec_id, clip_id).await?;
-    let estado = rules::Status::parse(&clip.status).ok_or_else(|| {
-        ApiError::Internal(format!("estado de recorte desconhecido: {}", clip.status))
-    })?;
-    rules::ensure_downloadable(estado)?;
-    let path = clip_path(&state, clip_id);
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|_| ApiError::NotFound)?;
-    let nome = format!("{}.webm", sanitiza(&clip.label));
+    let video = service(&state).video(auth.user_id, rec_id, clip_id).await?;
+    let nome = format!("{}.webm", sanitiza(&video.label));
     Ok((
         [
             (header::CONTENT_TYPE, "video/webm".to_string()),
@@ -364,7 +268,7 @@ pub async fn content(
                 format!("attachment; filename=\"{nome}\""),
             ),
         ],
-        bytes,
+        video.bytes,
     )
         .into_response())
 }
@@ -389,14 +293,8 @@ pub async fn captions(
     auth: AuthUser,
     Path((rec_id, clip_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
-    crate::recordings::access(&state, rec_id, auth.user_id).await?;
-    let clip = por_id(&state, rec_id, clip_id).await?;
-    if clip.captions_lang.is_none() {
-        return Err(ApiError::NotFound);
-    }
-    let texto = tokio::fs::read_to_string(clip_vtt_path(&state, clip_id))
-        .await
-        .map_err(|_| ApiError::NotFound)?;
+    let service = service(&state);
+    let texto = service.captions(auth.user_id, rec_id, clip_id).await?;
     Ok((
         [(header::CONTENT_TYPE, "text/vtt; charset=utf-8".to_string())],
         texto,
@@ -424,46 +322,9 @@ pub async fn delete(
     auth: AuthUser,
     Path((rec_id, clip_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    let a = crate::recordings::access(&state, rec_id, auth.user_id).await?;
-    a.require_manage()?;
-    let apagou = sqlx::query("DELETE FROM recording_clips WHERE id = $1 AND recording_id = $2")
-        .bind(clip_id)
-        .bind(rec_id)
-        .execute(&state.db)
-        .await?
-        .rows_affected();
-    if apagou == 0 {
-        return Err(ApiError::NotFound);
-    }
-    // O ficheiro depois da linha: a ordem inversa deixava uma linha a apontar
-    // para nada. Se o processo morrer entre os dois, os ficheiros ficam — e
-    // AGORA têm quem os recolha: as linhas de `recording_artifacts` sobrevivem
-    // ao recorte (não têm FK), logo a purga da gravação leva-os. Era aqui que a
-    // fuga 2 vivia, e o comentário que dizia que «a varredura de órfãos do
-    // recorder já sabe limpar» estava simplesmente errado: ela só olhava para
-    // `tmp-*`.
-    // Um só caminho para os dois ficheiros e as duas linhas, e a ordem certa
-    // lá dentro: o ficheiro primeiro, a linha só se ele saiu. Escrito à mão
-    // (`let _ = remove_file(...)` e depois um `forget` incondicional), um
-    // `unlink` recusado apagava a única linha que nomeava bytes que ficavam no
-    // disco — e, como a linha do recorte já cá não está, nada voltaria a
-    // encontrá-los.
-    let ficheiros = [clip_path(&state, clip_id), clip_vtt_path(&state, clip_id)];
-    crate::recording_artifacts::discard(
-        &state.db,
-        &state.config.recordings_dir,
-        &state.metrics,
-        &ficheiros,
-    )
-    .await;
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "recording.clip_deleted",
-        &clip_id.to_string(),
-    )
-    .await;
+    service(&state)
+        .delete(auth.user_id, rec_id, clip_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -2,7 +2,7 @@
 //! etiquetas, publicação, miniatura, visualizações, participantes,
 //! transcrição com tempos e comentários com marca temporal.
 //!
-//! Todo o acesso passa por `recordings::access`: quem não vê a gravação
+//! Todo o acesso passa por `recording_library::seen`: quem não vê a gravação
 //! recebe `404` (não se confirma a outra organização que o id existe); quem vê
 //! mas não gere recebe `403` ao tentar escrever.
 //!
