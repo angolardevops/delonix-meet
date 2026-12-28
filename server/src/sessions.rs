@@ -63,9 +63,9 @@ impl AttemptGuard for Limiter<'_> {
 }
 
 /// As provas do login e do MFA, sem as copiar.
-struct Proofs<'a>(&'a Arc<AppState>);
+pub(crate) struct Proofs<'a>(pub &'a Arc<AppState>);
 
-fn to_domain(e: ApiError) -> DomainError {
+pub(crate) fn to_domain(e: ApiError) -> DomainError {
     match e {
         ApiError::Domain(e) => e,
         ApiError::Unauthorized => DomainError::new(

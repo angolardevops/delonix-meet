@@ -21,6 +21,7 @@ pub mod passkeys;
 pub mod password_recovery;
 pub mod session;
 pub mod session_tokens;
+pub mod sign_in;
 pub mod tv_channel;
 
 pub use caller::Caller;
