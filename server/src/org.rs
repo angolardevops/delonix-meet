@@ -14,12 +14,19 @@ use uuid::Uuid;
 
 use delonix_meet_application::{
     member::{dto as member_dto, MemberService},
+    profile::OrganizationService,
     role_assignment::AssignmentGuard,
     structure::StructureService,
 };
+use delonix_meet_domain::identity::registration::{upgrade_to_company, OrgKind, UpgradeRequest};
 use delonix_meet_domain::organization::member::{Member, MemberRepository, NewMember};
+use delonix_meet_domain::organization::profile;
 pub use delonix_meet_facade::member::Employee;
 use delonix_meet_facade::member::{AddEmployeeReq, AddEmployeeResp, Members, UpdateEmployeeReq};
+use delonix_meet_facade::profile::{
+    CreateOrgReq, OrgSettingsReq, OrgSettingsUpdated, OrgSummary, Organization, Organizations,
+    UpgradeOrgReq,
+};
 use delonix_meet_facade::structure::{
     Branch, CreateBranchReq, CreateGroupReq, CreateMeetingRoomReq, Group, MeetingRoom, Structure,
 };
@@ -27,87 +34,6 @@ use delonix_meet_facade::Caller;
 use delonix_meet_store::{identity::role::PgRoles, organization::structure::PgStructure};
 
 use crate::{auth::AuthUser, error::ApiError, AppState};
-
-#[derive(Debug, Serialize, utoipa::ToSchema, sqlx::FromRow)]
-pub struct Organization {
-    pub id: Uuid,
-    pub name: String,
-    pub slug: String,
-    pub created_by: Uuid,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Serialize, utoipa::ToSchema, sqlx::FromRow)]
-pub struct OrgSummary {
-    pub id: Uuid,
-    pub name: String,
-    pub slug: String,
-    pub role: String,
-    pub member_count: i64,
-    #[serde(default)]
-    pub domain: String,
-    #[serde(default)]
-    pub retention_days: i32,
-    /// Retenção do chat da sala em dias corridos (G9); `null` = promessa por
-    /// omissão (até ao fim do dia UTC da última mensagem).
-    #[serde(default)]
-    pub chat_retention_days: Option<i32>,
-    pub max_groups: Option<i32>,
-    pub max_rooms: Option<i32>,
-    pub max_meetings: Option<i32>,
-    /// O papel de quem pede (ADR-0008). `role` continua a ser o texto herdado
-    /// (`admin` | `member`), derivado deste.
-    pub role_id: Uuid,
-    pub role_name: String,
-    /// `owner` | `admin` | `member` | `external_guest`, ou `null` num papel personalizado.
-    pub role_key: Option<String>,
-    /// A org tem membros humanos activos e nenhum Proprietário activo.
-    pub owner_missing: bool,
-    /// Quem pode enviar SMS a contactos da org: `admins` | `members`.
-    pub sms_send_policy: String,
-    /// A organização permite o motor de voz do BROWSER (a Web Speech do
-    /// Chrome/Edge, que envia o áudio aos servidores da Google). `true` por
-    /// omissão — ver a migração 0127: proibir por omissão mudava o
-    /// comportamento de quem não o pediu.
-    pub allow_web_speech: bool,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct OrgSettingsReq {
-    #[serde(default)]
-    pub domain: String,
-    #[serde(default)]
-    pub retention_days: i32,
-    /// `null`/omisso = promessa por omissão (fim do dia UTC da última
-    /// mensagem); como os outros campos deste pedido, o valor gravado é
-    /// sempre o que vier aqui, não um `PATCH` parcial.
-    #[serde(default)]
-    pub chat_retention_days: Option<i32>,
-    // `max_groups`/`max_rooms`/`max_meetings`/`voice_media_backend`/
-    // `voice_did_model` SAÍRAM deste pedido de propósito (não as acrescentes
-    // de volta): são o plano que a PLATAFORMA vende, não política de
-    // tenant — a auditoria de 2026-10-08 encontrou que qualquer admin do
-    // próprio tenant as escrevia aqui. A leitura continua em `OrgSummary`
-    // (o admin vê o seu plano); a escrita fica para uma rota de operador,
-    // atrás de `require_platform_admin`, no PR2 — ainda não existe nesta
-    // árvore.
-    /// A organização exige autenticação de dois factores. Hoje impede os
-    /// membros de removerem o ÚLTIMO factor; não força a inscrição no login.
-    /// Omisso => mantém o actual.
-    #[serde(default)]
-    pub require_mfa: Option<bool>,
-    /// A organização permite o motor de voz do browser (a Web Speech, que
-    /// envia o áudio aos servidores da Google). `false` PROÍBE-A: os clientes
-    /// recebem a política à entrada da sala e o servidor recusa uma frase que
-    /// venha marcada com esse motor (`signaling.rs`, `ClientMsg::Transcript`).
-    /// Omisso => mantém o actual.
-    ///
-    /// É política de TENANT e fica aqui de propósito, ao contrário das quotas:
-    /// quem decide onde o áudio da sua organização pode ser processado é a
-    /// organização, não o plano que a plataforma vende.
-    #[serde(default)]
-    pub allow_web_speech: Option<bool>,
-}
 
 /// Documentação OpenAPI das rotas deste módulo (`openapi.rs` junta-as).
 #[derive(utoipa::OpenApi)]
@@ -172,17 +98,6 @@ pub struct OrgSettingsReq {
 )]
 pub struct ApiDoc;
 
-/// Resposta de `POST /api/orgs/{org_id}/settings`: os valores como ficaram
-/// gravados (domínio normalizado, retenção limitada a 0–3650).
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct OrgSettingsUpdated {
-    /// Sempre `true`.
-    pub ok: bool,
-    pub domain: String,
-    pub retention_days: i32,
-    pub chat_retention_days: Option<i32>,
-}
-
 /// Definições da organização (só admin): domínio de produção + retenção.
 /// O domínio (ex.: `meet.acme.com`) é usado nos links partilháveis; a
 /// retenção (>0) apaga gravações mais antigas que N dias. As quotas
@@ -224,82 +139,20 @@ pub async fn update_settings(
         },
     )
     .await?;
-    // Normaliza o domínio: sem esquema, sem barra final, minúsculas.
-    let domain = req
-        .domain
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/')
-        .to_lowercase();
-    if domain.len() > 253 || domain.contains(' ') {
-        return Err(ApiError::BadRequest("domínio inválido".into()));
+    let caller = Caller::verified(auth.user_id, org_id);
+    let saved = organizations(&state).update_settings(&caller, req).await?;
+    Ok(Json(saved))
+}
+
+fn organizations(
+    state: &AppState,
+) -> OrganizationService<PgProfiles, crate::seiva_ports::AuditTrail> {
+    OrganizationService {
+        repository: PgProfiles(state.db.clone()),
+        audit: crate::seiva_ports::AuditTrail::new(state.db.clone()),
+        single_tenancy: state.config.tenancy_mode
+            == delonix_meet_core::edition::TenancyMode::Single,
     }
-    let retention = req.retention_days.clamp(0, 3650);
-    // G9: None mantém a promessa por omissão (NULL); um valor fora de
-    // 0-3650 é tratado como se não tivesse vindo, em vez de rejeitar o
-    // pedido inteiro por um único campo opcional.
-    let chat_retention = req.chat_retention_days.filter(|n| (0..=3650).contains(n));
-    sqlx::query(
-        "UPDATE organizations SET domain = $1, retention_days = $2,
-             chat_retention_days = $4,
-             require_mfa = COALESCE($5, require_mfa),
-             allow_web_speech = COALESCE($6, allow_web_speech)
-         WHERE id = $3",
-    )
-    .bind(&domain)
-    .bind(retention)
-    .bind(org_id)
-    .bind(chat_retention)
-    .bind(req.require_mfa)
-    .bind(req.allow_web_speech)
-    .execute(&state.db)
-    .await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "org.settings_updated",
-        &domain,
-    )
-    .await;
-    // Proibir (ou voltar a permitir) o motor que envia áudio para fora é uma
-    // decisão de soberania do dado: entra na auditoria com nome próprio, como
-    // o `require_mfa`, e não escondida num `org.settings_updated` genérico.
-    if let Some(on) = req.allow_web_speech {
-        crate::audit::log(
-            &state.db,
-            Some(org_id),
-            auth.user_id,
-            if on {
-                "org.web_speech_allowed"
-            } else {
-                "org.web_speech_forbidden"
-            },
-            &org_id.to_string(),
-        )
-        .await;
-    }
-    if let Some(on) = req.require_mfa {
-        crate::audit::log(
-            &state.db,
-            Some(org_id),
-            auth.user_id,
-            if on {
-                "org.require_mfa_enabled"
-            } else {
-                "org.require_mfa_disabled"
-            },
-            &org_id.to_string(),
-        )
-        .await;
-    }
-    Ok(Json(OrgSettingsUpdated {
-        ok: true,
-        domain,
-        retention_days: retention,
-        chat_retention_days: chat_retention,
-    }))
 }
 
 // ---------- helpers ----------
@@ -441,11 +294,6 @@ pub(crate) use delonix_meet_domain::organization::slug::slugify;
 
 // ---------- organizations ----------
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateOrgReq {
-    pub name: String,
-}
-
 /// Cria uma organização; quem cria entra como `admin`. Máximo de 20
 /// organizações criadas por utilizador.
 #[utoipa::path(
@@ -465,107 +313,8 @@ pub async fn create_org(
     auth: AuthUser,
     Json(req): Json<CreateOrgReq>,
 ) -> Result<Json<Organization>, ApiError> {
-    // Tenancy `single` (ADR-0006 §2): a instalação tem UMA organização, criada
-    // pelo primeiro registo. Criar outra partia a premissa de que toda a gente
-    // se encontra no mesmo directório.
-    if state.config.tenancy_mode == delonix_meet_core::edition::TenancyMode::Single {
-        return Err(delonix_meet_core::DomainError::precondition(
-            "organization.single_tenancy",
-            "esta instalação tem uma só organização",
-        )
-        .into());
-    }
-    let name = req.name.trim();
-    if name.is_empty() || name.len() > 120 {
-        return Err(ApiError::BadRequest("nome da organização inválido".into()));
-    }
-    // Backstop anti-abuso: um utilizador não pode criar organizações sem limite.
-    let owned: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM organizations WHERE created_by = $1")
-        .bind(auth.user_id)
-        .fetch_one(&state.db)
-        .await?;
-    if owned >= 20 {
-        return Err(ApiError::Conflict(
-            "limite de organizações por utilizador atingido".into(),
-        ));
-    }
-    // slug único com sufixo em colisão.
-    let base = slugify(name);
-    let mut org: Option<Organization> = None;
-    for i in 0..6 {
-        let slug = if i == 0 {
-            base.clone()
-        } else {
-            format!("{base}-{i}")
-        };
-        let res: Result<Organization, sqlx::Error> = sqlx::query_as(
-            "INSERT INTO organizations (name, slug, created_by) VALUES ($1, $2, $3)
-             RETURNING id, name, slug, created_by, created_at",
-        )
-        .bind(name)
-        .bind(&slug)
-        .bind(auth.user_id)
-        .fetch_one(&state.db)
-        .await;
-        match res {
-            Ok(o) => {
-                org = Some(o);
-                break;
-            }
-            Err(sqlx::Error::Database(db)) if db.is_unique_violation() => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let org = org.ok_or_else(|| ApiError::internal("could not allocate org slug"))?;
-
-    // Os dois papéis de sistema nascem com a organização — ver rbac.rs.
-    let (admin_role_id,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO org_roles (org_id, name, is_system) VALUES ($1, 'Administrador', TRUE) RETURNING id",
-    )
-    .bind(org.id)
-    .fetch_one(&state.db)
-    .await?;
-    sqlx::query("INSERT INTO org_roles (org_id, name, is_system) VALUES ($1, 'Membro', TRUE)")
-        .bind(org.id)
-        .execute(&state.db)
-        .await?;
-
-    // O criador entra como admin.
-    sqlx::query(
-        "INSERT INTO org_members (org_id, user_id, role, role_id, title) VALUES ($1, $2, 'admin', $3, 'Administrador')",
-    )
-    .bind(org.id)
-    .bind(auth.user_id)
-    .bind(admin_role_id)
-    .execute(&state.db)
-    .await?;
-
-    Ok(Json(org))
+    Ok(Json(organizations(&state).create(auth.user_id, req).await?))
 }
-
-/// Consulta das organizações de um utilizador, com o seu papel. Só pertenças
-/// ACTIVAS: um membro arquivado deixava de alcançar as rotas da org (S3) mas
-/// continuava a vê-la na lista, com o papel antigo (R152).
-const MY_ORGS_SQL: &str = r#"
-    SELECT o.id, o.name, o.slug, m.role,
-           (SELECT COUNT(*) FROM org_members mm
-             WHERE mm.org_id = o.id AND mm.archived_at IS NULL) AS member_count,
-           o.domain, o.retention_days, o.chat_retention_days,
-           o.max_groups, o.max_rooms, o.max_meetings, o.sms_send_policy,
-           o.allow_web_speech,
-           m.role_id, r.name AS role_name, r.system_key AS role_key,
-           (EXISTS (SELECT 1 FROM org_members hm JOIN users hu ON hu.id = hm.user_id
-                     WHERE hm.org_id = o.id AND hm.archived_at IS NULL
-                       AND hu.email <> 'provisioning@delonix.internal')
-            AND NOT EXISTS (SELECT 1 FROM org_members om JOIN org_roles orr ON orr.id = om.role_id
-                             WHERE om.org_id = o.id AND om.archived_at IS NULL
-                               AND orr.system_key = 'owner')) AS owner_missing
-    FROM organizations o
-    JOIN org_members m ON m.org_id = o.id AND m.user_id = $1 AND m.archived_at IS NULL
-    JOIN org_roles r ON r.id = m.role_id
-    WHERE ($2::uuid IS NULL OR o.id = $2)
-    ORDER BY o.name
-"#;
 
 /// Organizações de quem está autenticado, com o seu papel em cada uma.
 #[utoipa::path(
@@ -580,19 +329,7 @@ pub async fn my_orgs(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<Vec<OrgSummary>>, ApiError> {
-    let orgs: Vec<OrgSummary> = sqlx::query_as(MY_ORGS_SQL)
-        .bind(auth.user_id)
-        .bind(None::<Uuid>)
-        .fetch_all(&state.db)
-        .await?;
-    Ok(Json(orgs))
-}
-
-/// Corpo de `POST /api/orgs/{org_id}/upgrade`.
-#[derive(Debug, Deserialize, utoipa::ToSchema)]
-pub struct UpgradeOrgReq {
-    /// Nome da empresa (2-80 caracteres).
-    pub name: String,
+    Ok(Json(organizations(&state).mine(auth.user_id).await?))
 }
 
 /// `POST /api/orgs/{org_id}/upgrade` — a conta PARTICULAR passa a EMPRESARIAL
@@ -631,75 +368,9 @@ pub async fn upgrade_org(
     Path(org_id): Path<Uuid>,
     Json(req): Json<UpgradeOrgReq>,
 ) -> Result<Json<OrgSummary>, ApiError> {
-    use delonix_meet_domain::identity::registration::{
-        upgrade_to_company, OrgKind, UpgradeRequest,
-    };
     require_admin(&state, org_id, auth.user_id).await?;
-
-    // O domínio sai do email de QUEM converte: é essa pessoa que afirma a
-    // empresa, e é com o domínio dela que os colegas se vão juntar.
-    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
-        .bind(auth.user_id)
-        .fetch_one(&state.db)
-        .await?;
-    let kind: String = sqlx::query_scalar("SELECT kind FROM organizations WHERE id = $1")
-        .bind(org_id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-
-    // Tudo dentro de uma transacção com o mesmo trinco do registo: duas
-    // conversões para o mesmo domínio ao mesmo tempo não podem passar as duas.
-    let mut tx = state.db.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('delonix.registration'))")
-        .execute(&mut *tx)
-        .await?;
-    let domain_from_email = email.split('@').nth(1).unwrap_or("").to_string();
-    let domain_taken: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM organizations
-                         WHERE email_domain = $1 AND email_domain <> '' AND id <> $2)",
-    )
-    .bind(&domain_from_email)
-    .bind(org_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    let plan = upgrade_to_company(&UpgradeRequest {
-        name: req.name.clone(),
-        email: email.clone(),
-        current_kind: if kind == "company" {
-            OrgKind::Company
-        } else {
-            OrgKind::Personal
-        },
-        domain_taken,
-    })?;
-
-    sqlx::query(
-        "UPDATE organizations SET name = $2, email_domain = $3, kind = 'company' WHERE id = $1",
-    )
-    .bind(org_id)
-    .bind(&plan.name)
-    .bind(&plan.email_domain)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "organization.upgraded_to_company",
-        &plan.email_domain,
-    )
-    .await;
-
-    let org: Option<OrgSummary> = sqlx::query_as(MY_ORGS_SQL)
-        .bind(auth.user_id)
-        .bind(Some(org_id))
-        .fetch_optional(&state.db)
-        .await?;
-    Ok(Json(org.ok_or(ApiError::NotFound)?))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(organizations(&state).upgrade(&caller, req).await?))
 }
 
 /// Uma organização de que se é membro activo, com o papel.
@@ -718,12 +389,7 @@ pub async fn get_org(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<OrgSummary>, ApiError> {
-    let org: Option<OrgSummary> = sqlx::query_as(MY_ORGS_SQL)
-        .bind(auth.user_id)
-        .bind(Some(org_id))
-        .fetch_optional(&state.db)
-        .await?;
-    Ok(Json(org.ok_or(ApiError::NotFound)?))
+    Ok(Json(organizations(&state).get(auth.user_id, org_id).await?))
 }
 
 /// Retenção do chat (G9) de quem é dono de uma sala: a mais longa entre as
@@ -3226,6 +2892,265 @@ async fn listed_members(
     .fetch_all(db)
     .await?;
     Ok(rows.into_iter().map(Member::from).collect())
+}
+
+/// Consulta das organizações de um utilizador, com o seu papel. Só pertenças
+/// ACTIVAS: um membro arquivado deixava de alcançar as rotas da org (S3) mas
+/// continuava a vê-la na lista, com o papel antigo (R152).
+const MY_ORGS_SQL: &str = r#"
+    SELECT o.id, o.name, o.slug, m.role,
+           (SELECT COUNT(*) FROM org_members mm
+             WHERE mm.org_id = o.id AND mm.archived_at IS NULL) AS member_count,
+           o.domain, o.retention_days, o.chat_retention_days,
+           o.max_groups, o.max_rooms, o.max_meetings, o.sms_send_policy,
+           o.allow_web_speech,
+           m.role_id, r.name AS role_name, r.system_key AS role_key,
+           (EXISTS (SELECT 1 FROM org_members hm JOIN users hu ON hu.id = hm.user_id
+                     WHERE hm.org_id = o.id AND hm.archived_at IS NULL
+                       AND hu.email <> 'provisioning@delonix.internal')
+            AND NOT EXISTS (SELECT 1 FROM org_members om JOIN org_roles orr ON orr.id = om.role_id
+                             WHERE om.org_id = o.id AND om.archived_at IS NULL
+                               AND orr.system_key = 'owner')) AS owner_missing
+    FROM organizations o
+    JOIN org_members m ON m.org_id = o.id AND m.user_id = $1 AND m.archived_at IS NULL
+    JOIN org_roles r ON r.id = m.role_id
+    WHERE ($2::uuid IS NULL OR o.id = $2)
+    ORDER BY o.name
+"#;
+
+#[derive(sqlx::FromRow)]
+struct OrganizationRow {
+    id: Uuid,
+    name: String,
+    slug: String,
+    created_by: Uuid,
+    created_at: DateTime<Utc>,
+}
+
+impl From<OrganizationRow> for profile::Organization {
+    fn from(o: OrganizationRow) -> Self {
+        Self {
+            id: o.id,
+            name: o.name,
+            slug: o.slug,
+            created_by: o.created_by,
+            created_at: o.created_at,
+        }
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct ProfileRow {
+    id: Uuid,
+    name: String,
+    slug: String,
+    role: String,
+    member_count: i64,
+    domain: String,
+    retention_days: i32,
+    chat_retention_days: Option<i32>,
+    max_groups: Option<i32>,
+    max_rooms: Option<i32>,
+    max_meetings: Option<i32>,
+    role_id: Uuid,
+    role_name: String,
+    role_key: Option<String>,
+    owner_missing: bool,
+    sms_send_policy: String,
+    allow_web_speech: bool,
+}
+
+impl From<ProfileRow> for profile::Profile {
+    fn from(o: ProfileRow) -> Self {
+        Self {
+            id: o.id,
+            name: o.name,
+            slug: o.slug,
+            role: o.role,
+            member_count: o.member_count,
+            domain: o.domain,
+            retention_days: o.retention_days,
+            chat_retention_days: o.chat_retention_days,
+            max_groups: o.max_groups,
+            max_rooms: o.max_rooms,
+            max_meetings: o.max_meetings,
+            role_id: o.role_id,
+            role_name: o.role_name,
+            role_key: o.role_key,
+            owner_missing: o.owner_missing,
+            sms_send_policy: o.sms_send_policy,
+            allow_web_speech: o.allow_web_speech,
+        }
+    }
+}
+
+/// As organizações com a pertença de quem as vê.
+struct PgProfiles(sqlx::PgPool);
+
+impl PgProfiles {
+    async fn create_tx(&self, user_id: Uuid, name: &str) -> sqlx::Result<Option<OrganizationRow>> {
+        let mut tx = self.0.begin().await?;
+        // slug único, com sufixo em colisão.
+        let base = slugify(name);
+        let mut org: Option<OrganizationRow> = None;
+        for i in 0..6 {
+            let slug = match i {
+                0 => base.clone(),
+                _ => format!("{base}-{i}"),
+            };
+            org = sqlx::query_as(
+                "INSERT INTO organizations (name, slug, created_by) VALUES ($1, $2, $3)
+                 ON CONFLICT DO NOTHING
+                 RETURNING id, name, slug, created_by, created_at",
+            )
+            .bind(name)
+            .bind(&slug)
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if org.is_some() {
+                break;
+            }
+        }
+        let Some(org) = org else {
+            return Ok(None);
+        };
+        // Os dois papéis de sistema nascem com a organização.
+        let admin_role_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO org_roles (org_id, name, is_system) VALUES ($1, 'Administrador', TRUE) RETURNING id",
+        )
+        .bind(org.id)
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query("INSERT INTO org_roles (org_id, name, is_system) VALUES ($1, 'Membro', TRUE)")
+            .bind(org.id)
+            .execute(&mut *tx)
+            .await?;
+        // O criador entra como admin.
+        sqlx::query(
+            "INSERT INTO org_members (org_id, user_id, role, role_id, title) VALUES ($1, $2, 'admin', $3, 'Administrador')",
+        )
+        .bind(org.id)
+        .bind(user_id)
+        .bind(admin_role_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(Some(org))
+    }
+
+    async fn convert_tx(&self, org_id: Uuid, by: Uuid, name: &str) -> Result<String, ApiError> {
+        // Com o mesmo trinco do registo: duas conversões para o mesmo domínio ao
+        // mesmo tempo não podem passar as duas.
+        let mut tx = self.0.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('delonix.registration'))")
+            .execute(&mut *tx)
+            .await?;
+        // O domínio sai do email de QUEM converte: é essa pessoa que afirma a
+        // empresa, e é com o domínio dela que os colegas se vão juntar.
+        let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
+            .bind(by)
+            .fetch_one(&mut *tx)
+            .await?;
+        let kind: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM organizations WHERE id = $1")
+                .bind(org_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let domain_taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM organizations
+                             WHERE email_domain = $1 AND email_domain <> '' AND id <> $2)",
+        )
+        .bind(email.split('@').nth(1).unwrap_or(""))
+        .bind(org_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let current_kind = match kind.ok_or(ApiError::NotFound)?.as_str() {
+            "company" => OrgKind::Company,
+            _ => OrgKind::Personal,
+        };
+        let plan = upgrade_to_company(&UpgradeRequest {
+            name: name.to_string(),
+            email,
+            current_kind,
+            domain_taken,
+        })?;
+        sqlx::query(
+            "UPDATE organizations SET name = $2, email_domain = $3, kind = 'company' WHERE id = $1",
+        )
+        .bind(org_id)
+        .bind(&plan.name)
+        .bind(&plan.email_domain)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(plan.email_domain)
+    }
+}
+
+#[async_trait::async_trait]
+impl profile::ProfileRepository for PgProfiles {
+    async fn of(
+        &self,
+        user_id: Uuid,
+        org_id: Option<Uuid>,
+    ) -> Result<Vec<profile::Profile>, DomainError> {
+        let rows: Vec<ProfileRow> = sqlx::query_as(MY_ORGS_SQL)
+            .bind(user_id)
+            .bind(org_id)
+            .fetch_all(&self.0)
+            .await
+            .map_err(DomainError::internal)?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn created_by(&self, user_id: Uuid) -> Result<i64, DomainError> {
+        sqlx::query_scalar("SELECT COUNT(*) FROM organizations WHERE created_by = $1")
+            .bind(user_id)
+            .fetch_one(&self.0)
+            .await
+            .map_err(DomainError::internal)
+    }
+
+    async fn create(
+        &self,
+        user_id: Uuid,
+        name: &str,
+    ) -> Result<profile::Organization, DomainError> {
+        let made = self.create_tx(user_id, name).await;
+        made.map_err(DomainError::internal)?
+            .map(Into::into)
+            .ok_or_else(|| DomainError::internal("could not allocate org slug"))
+    }
+
+    async fn convert(&self, org_id: Uuid, by: Uuid, name: &str) -> Result<String, DomainError> {
+        let done = self.convert_tx(org_id, by, name).await;
+        done.map_err(crate::sessions::to_domain)
+    }
+
+    async fn save_settings(
+        &self,
+        org_id: Uuid,
+        settings: &profile::Settings,
+    ) -> Result<(), DomainError> {
+        sqlx::query(
+            "UPDATE organizations SET domain = $1, retention_days = $2,
+                 chat_retention_days = $4,
+                 require_mfa = COALESCE($5, require_mfa),
+                 allow_web_speech = COALESCE($6, allow_web_speech)
+             WHERE id = $3",
+        )
+        .bind(&settings.domain)
+        .bind(settings.retention_days)
+        .bind(org_id)
+        .bind(settings.chat_retention_days)
+        .bind(settings.require_mfa)
+        .bind(settings.allow_web_speech)
+        .execute(&self.0)
+        .await
+        .map_err(DomainError::internal)?;
+        Ok(())
+    }
 }
 
 /// Quem, de uma lista, é membro activo.
