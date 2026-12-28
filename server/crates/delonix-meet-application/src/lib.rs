@@ -27,6 +27,7 @@ pub mod password_recovery;
 pub mod password_reset;
 pub mod provisioning;
 pub mod registration;
+pub mod role_conflict;
 pub mod seats;
 pub mod segregation;
 pub mod session;

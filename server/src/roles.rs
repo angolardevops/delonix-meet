@@ -29,22 +29,25 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use delonix_meet_application::segregation::SegregationService;
-use delonix_meet_core::{
-    page::{Page, PageRequest},
-    DomainError,
+use delonix_meet_application::{
+    role_conflict::RoleConflictService, segregation::SegregationService,
 };
+use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::identity::authorization::{
     self as authz, Capability, CapabilityValue, Decision, ProposedRole, ResourceScope, RoleDef,
     RoleLimits, RoleScope, RoleSet, Subject, SystemRole,
 };
+use delonix_meet_domain::identity::role_conflict::RoleGrants;
 use delonix_meet_domain::identity::segregation::{self as rules, SegregationRepository};
+use delonix_meet_facade::role_conflict::{
+    ConflictQuery, ResolveConflictReq, RoleConflict, RoleConflictPage, RoleConflicts,
+};
 use delonix_meet_facade::segregation::{
     RiskAcceptance, RiskAcceptanceReq, SegregationOfDuties, SodRule, SodRulePage, SodRuleReq,
     SodViolation, SodViolationPage, SodViolationQuery, UpdateSodRuleReq,
 };
 use delonix_meet_facade::Caller;
-use delonix_meet_store::identity::segregation::PgSegregation;
+use delonix_meet_store::identity::{role_conflict::PgRoleConflicts, segregation::PgSegregation};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -2187,59 +2190,40 @@ pub async fn accept_risk(
 //  Conflitos de papel vindos do Odoo
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct RoleConflict {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    pub user_id: Uuid,
-    pub username: String,
-    pub email: String,
-    pub current_role_id: Uuid,
-    pub proposed_role_ids: Vec<Uuid>,
-    pub odoo_groups: Vec<String>,
-    /// `pending` | `resolved` | `superseded`.
-    pub status: String,
-    pub decision: Option<String>,
-    pub applied_role_id: Option<Uuid>,
-    pub resolved_by: Option<Uuid>,
-    pub resolved_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
+/// Atribuir um papel, onde a regra da pertença já vivia.
+struct Assignment(Arc<AppState>);
+
+#[async_trait::async_trait]
+impl RoleGrants for Assignment {
+    async fn ensure_can_assign(
+        &self,
+        org_id: Uuid,
+        actor: Uuid,
+        role_id: Uuid,
+    ) -> Result<(), DomainError> {
+        ensure_can_assign(&self.0, org_id, actor, role_id)
+            .await
+            .map_err(to_domain)
+    }
+
+    async fn apply(&self, org_id: Uuid, user_id: Uuid, role_id: Uuid) -> Result<(), DomainError> {
+        let mut tx = self.0.db.begin().await.map_err(DomainError::internal)?;
+        crate::org::set_member_role_tx(&mut tx, org_id, user_id, role_id, "odoo_group")
+            .await
+            .map_err(to_domain)?;
+        let done = tx.commit().await;
+        done.map_err(|e| to_domain(crate::org::map_member_write_error(e)))
+    }
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct RoleConflictPage {
-    pub items: Vec<RoleConflict>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct ConflictQuery {
-    /// Omissão: `pending`.
-    pub status: Option<String>,
-    pub page_size: Option<u32>,
-    pub page_token: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct ResolveConflictReq {
-    /// `keep_current` | `apply_proposed`.
-    pub decision: String,
-    /// Obrigatório com `apply_proposed` quando há mais de um papel proposto.
-    #[serde(default)]
-    pub role_id: Option<Uuid>,
-}
-
-const CONFLICT_COLUMNS: &str =
-    "c.id, c.org_id, c.user_id, u.username, u.email, c.current_role_id, \
-     c.proposed_role_ids, c.odoo_groups, c.status, c.decision, c.applied_role_id, c.resolved_by, \
-     c.resolved_at, c.created_at";
-
-#[derive(Serialize, Deserialize)]
-struct AtCursor {
-    at: DateTime<Utc>,
-    id: Uuid,
+fn role_conflicts(
+    state: &Arc<AppState>,
+) -> RoleConflictService<PgRoleConflicts, Assignment, AuditTrail> {
+    RoleConflictService {
+        repository: PgRoleConflicts::new(state.db.clone()),
+        roles: Assignment(state.clone()),
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
 /// Conflitos de papel que a sincronização do Odoo não decidiu sozinha.
@@ -2258,41 +2242,8 @@ pub async fn list_role_conflicts(
     Query(q): Query<ConflictQuery>,
 ) -> Result<Json<RoleConflictPage>, ApiError> {
     require_accounts_over(&state, org_id, auth.user_id, None).await?;
-    let status = q.status.unwrap_or_else(|| "pending".into());
-    if !matches!(status.as_str(), "pending" | "resolved" | "superseded") {
-        return Err(
-            DomainError::invalid("role_conflict.invalid_status", "estado desconhecido")
-                .with_field("status", "pending | resolved | superseded")
-                .into(),
-        );
-    }
-    let page = PageRequest {
-        page_size: q.page_size,
-        page_token: q.page_token,
-    };
-    let size = page.size();
-    let cursor: Option<AtCursor> = page.cursor()?;
-    let rows: Vec<RoleConflict> = sqlx::query_as(&format!(
-        "SELECT {CONFLICT_COLUMNS} FROM role_conflicts c JOIN users u ON u.id = c.user_id
-          WHERE c.org_id = $1 AND c.status = $2
-            AND ($3::timestamptz IS NULL OR (c.created_at, c.id) > ($3, $4))
-          ORDER BY c.created_at, c.id LIMIT $5"
-    ))
-    .bind(org_id)
-    .bind(&status)
-    .bind(cursor.as_ref().map(|c| c.at))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let p = Page::from_overfetch(rows, size, |r| AtCursor {
-        at: r.created_at,
-        id: r.id,
-    });
-    Ok(Json(RoleConflictPage {
-        items: p.items,
-        next_page_token: p.next_page_token,
-    }))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(role_conflicts(&state).list(&caller, q).await?))
 }
 
 /// Decide um conflito: manter o papel actual ou aplicar o proposto pelo Odoo.
@@ -2315,81 +2266,11 @@ pub async fn resolve_role_conflict(
     Json(req): Json<ResolveConflictReq>,
 ) -> Result<Json<RoleConflict>, ApiError> {
     require_accounts_over(&state, org_id, auth.user_id, None).await?;
-    let load = || async {
-        sqlx::query_as::<_, RoleConflict>(&format!(
-            "SELECT {CONFLICT_COLUMNS} FROM role_conflicts c JOIN users u ON u.id = c.user_id
-              WHERE c.org_id = $1 AND c.id = $2"
-        ))
-        .bind(org_id)
-        .bind(conflict_id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| ApiError::from(DomainError::not_found("role_conflict.not_found")))
-    };
-    let c = load().await?;
-    if c.status != "pending" {
-        return Err(DomainError::conflict(
-            "role_conflict.not_pending",
-            "o conflito já foi decidido",
-        )
-        .into());
-    }
-    let applied = match req.decision.as_str() {
-        "keep_current" => None,
-        "apply_proposed" => {
-            let role = match (req.role_id, c.proposed_role_ids.as_slice()) {
-                (Some(r), props) if props.contains(&r) => r,
-                (None, [only]) => *only,
-                _ => {
-                    return Err(DomainError::invalid(
-                        "role_conflict.role_required",
-                        "indique qual dos papéis propostos aplicar",
-                    )
-                    .with_field("role_id", "um de proposed_role_ids")
-                    .into())
-                }
-            };
-            ensure_can_assign(&state, org_id, auth.user_id, role).await?;
-            let mut tx = state.db.begin().await?;
-            crate::org::set_member_role_tx(&mut tx, org_id, c.user_id, role, "odoo_group").await?;
-            tx.commit()
-                .await
-                .map_err(crate::org::map_member_write_error)?;
-            Some(role)
-        }
-        _ => {
-            return Err(DomainError::invalid(
-                "role_conflict.invalid_decision",
-                "decisão desconhecida",
-            )
-            .with_field("decision", "keep_current | apply_proposed")
-            .into())
-        }
-    };
-    let n = sqlx::query(
-        "UPDATE role_conflicts SET status = 'resolved', decision = $3, applied_role_id = $4,
-                resolved_by = $5, resolved_at = now()
-          WHERE org_id = $1 AND id = $2 AND status = 'pending'",
-    )
-    .bind(org_id)
-    .bind(conflict_id)
-    .bind(&req.decision)
-    .bind(applied)
-    .bind(auth.user_id)
-    .execute(&state.db)
-    .await?
-    .rows_affected();
-    if n == 0 {
-        return Err(DomainError::conflict(
-            "role_conflict.not_pending",
-            "o conflito já foi decidido",
-        )
-        .into());
-    }
-    crate::audit::log(&state.db, Some(org_id), auth.user_id, "role_conflict.resolved",
-        &audit_json(serde_json::json!({"conflict_id": conflict_id, "user_id": c.user_id,
-            "decision": req.decision, "before_role_id": c.current_role_id, "applied_role_id": applied}))).await;
-    Ok(Json(load().await?))
+    let caller = Caller::verified(auth.user_id, org_id);
+    let resolved = role_conflicts(&state)
+        .resolve(&caller, conflict_id, req)
+        .await?;
+    Ok(Json(resolved))
 }
 
 #[cfg(test)]
