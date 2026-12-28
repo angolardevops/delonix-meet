@@ -14,6 +14,7 @@ pub mod api_key;
 pub mod department;
 pub mod directory;
 pub mod email_proof;
+pub mod invitation;
 pub mod live_page;
 pub mod mfa;
 pub mod passkeys;
