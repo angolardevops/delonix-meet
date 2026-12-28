@@ -3,4 +3,5 @@
 //! padrão Seiva (ver `docs/padrao-seiva-no-delonix-meet.md`).
 
 pub mod live_page;
+pub mod recording_notes;
 pub mod tv_channel;
