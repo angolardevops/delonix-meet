@@ -127,6 +127,11 @@ where
             }
             BulkAction::ChangeDepartment(department_id) => {
                 editable()?;
+                // Quem só gere um departamento não tira de lá um convite, nem
+                // para o deixar sem nenhum.
+                if within.is_some() && department_id != within {
+                    return Err(outside_department());
+                }
                 (inv.role_id, department_id)
             }
             BulkAction::Suspend | BulkAction::Reactivate => {
