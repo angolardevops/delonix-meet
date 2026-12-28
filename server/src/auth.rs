@@ -4,7 +4,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use delonix_meet_application::session_tokens::SessionTokenService;
 use delonix_meet_core::DomainError;
 use delonix_meet_domain::identity::session_tokens::AccessTokenSigner;
