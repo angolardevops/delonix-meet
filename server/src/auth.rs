@@ -5,11 +5,16 @@ use axum::{
     Json,
 };
 use chrono::Utc;
-use delonix_meet_application::session_tokens::SessionTokenService;
+use delonix_meet_application::{session_tokens::SessionTokenService, sign_in::SignInService};
 use delonix_meet_core::DomainError;
-use delonix_meet_domain::identity::session_tokens::AccessTokenSigner;
+use delonix_meet_domain::identity::{session_tokens::AccessTokenSigner, sign_in as rules};
 use delonix_meet_facade::session_tokens::{Device, IssuedTokens, SessionTokens};
-use delonix_meet_store::identity::{session::PgSessions, session_tokens::PgRefreshTokens};
+use delonix_meet_facade::sign_in::{
+    LoginReq, MfaChallenge, MfaReq, SignIn, SignInOutcome, SignedInAccount,
+};
+use delonix_meet_store::identity::{
+    mfa::PgMfa, session::PgSessions, session_tokens::PgRefreshTokens, sign_in::PgAccounts,
+};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -249,12 +254,6 @@ pub struct RegisterReq {
     pub password: String,
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct LoginReq {
-    pub email: String,
-    pub password: String,
-}
-
 #[derive(Serialize)]
 pub struct TokenPair {
     pub access_token: String,
@@ -269,19 +268,6 @@ pub struct TokenPair {
 pub struct AuthOk {
     pub access_token: String,
     pub user: crate::users::UserPublic,
-}
-
-/// Desafio do segundo factor: a password foi aceite mas a conta tem MFA
-/// activo, por isso ainda não há sessão. O `mfa_token` troca-se em
-/// `/api/auth/login/mfa` (código) ou `/api/auth/login/mfa/passkey` (chave).
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct MfaChallenge {
-    /// Sempre `true`.
-    pub mfa_required: bool,
-    /// JWT `typ: "mfa"`, válido 5 minutos; não abre mais nenhum endpoint.
-    pub mfa_token: String,
-    /// Factores que a conta tem: `totp` e/ou `passkey`.
-    pub methods: Vec<String>,
 }
 
 /// Resposta do login: sessão aberta OU desafio de MFA (sem discriminador — o
@@ -598,6 +584,107 @@ where
     )
 }
 
+// ---------- Entrada: portos e composição ----------
+
+struct SsoRule<'a>(&'a Arc<AppState>);
+
+#[async_trait::async_trait]
+impl rules::SsoRequirement for SsoRule<'_> {
+    async fn binds_account(&self, user_id: Uuid, domain: &str) -> Result<bool, DomainError> {
+        sso_enforced_for_account(self.0, user_id, domain)
+            .await
+            .map_err(crate::sessions::to_domain)
+    }
+
+    async fn binds_newcomer(&self, email: &str) -> bool {
+        is_sso_enforced(&self.0.db, email).await
+    }
+}
+
+struct Passwords<'a>(&'a Arc<AppState>);
+
+#[async_trait::async_trait]
+impl rules::PasswordVerifier for Passwords<'_> {
+    async fn matches(&self, credentials: &rules::AccountCredentials, password: &str) -> bool {
+        let account = &credentials.account;
+        let hash = &credentials.password_hash;
+        password_matches(self.0, account.id, &account.email, hash, password).await
+    }
+
+    fn burn(&self, password: &str) {
+        burn_password(password);
+    }
+
+    async fn first_sign_in(&self, email: &str, password: &str) -> Option<rules::Account> {
+        let user = crate::odoo_sso::try_first_login(self.0, email, password).await?;
+        Some(rules::Account {
+            id: user.id,
+            email: user.email,
+            username: user.username,
+            created_at: user.created_at,
+            locale: user.locale,
+        })
+    }
+}
+
+/// O desafio é um JWT `typ: "mfa"`. O `verify_jwt` exige o tipo esperado: um
+/// access token não serve de desafio, nem o desafio de access token.
+struct Challenges<'a>(&'a AppState);
+
+impl rules::ChallengeSigner for Challenges<'_> {
+    fn sign(&self, user_id: Uuid) -> Result<String, DomainError> {
+        mfa_challenge_token(self.0, user_id).map_err(crate::sessions::to_domain)
+    }
+
+    fn verify(&self, token: &str) -> Option<Uuid> {
+        verify_jwt(&self.0.config.jwt_secret, token, "mfa")
+            .ok()
+            .map(|claims| claims.sub)
+    }
+}
+
+struct Throttle<'a>(&'a AppState);
+
+impl rules::SignInThrottle for Throttle<'_> {
+    fn allow(&self, key: &str) -> bool {
+        self.0.login_limiter.check(key)
+    }
+}
+
+type SignInComposition<'a> = SignInService<
+    PgAccounts,
+    PgMfa,
+    SsoRule<'a>,
+    Passwords<'a>,
+    crate::sessions::Proofs<'a>,
+    Challenges<'a>,
+    Throttle<'a>,
+    AuditTrail,
+>;
+
+fn sign_in(state: &Arc<AppState>) -> SignInComposition<'_> {
+    SignInService {
+        accounts: PgAccounts::new(state.db.clone()),
+        factors: PgMfa::new(state.db.clone()),
+        sso: SsoRule(state),
+        passwords: Passwords(state),
+        proofs: crate::sessions::Proofs(state),
+        challenges: Challenges(state),
+        throttle: Throttle(state),
+        audit: AuditTrail::new(state.db.clone()),
+    }
+}
+
+fn user_public(account: SignedInAccount) -> crate::users::UserPublic {
+    crate::users::UserPublic {
+        id: account.id,
+        email: account.email,
+        username: account.username,
+        created_at: account.created_at,
+        locale: account.locale,
+    }
+}
+
 /// Login por email e password.
 ///
 /// Sem MFA, abre sessão: O refresh token vai no cabeçalho `Set-Cookie: dlx_refresh=…; HttpOnly; SameSite=Strict; Path=/api/auth` — nunca no corpo. Com MFA activo devolve só o desafio
@@ -620,104 +707,26 @@ pub async fn login(
     Json(req): Json<LoginReq>,
 ) -> Result<Response, ApiError> {
     let ip = crate::rate_limit::client_ip(&headers, addr.ip(), state.config.trusted_proxy_hops);
-    let email = req.email.trim().to_lowercase();
-
-    // Anti-brute-force por conta (complementa o limite por IP): trava após
-    // demasiadas tentativas na mesma conta, mesmo vindas de vários IPs. É a
-    // PRIMEIRA coisa que responde (R132): nenhuma resposta específica da conta
-    // ou do domínio sai antes dele, senão essas respostas ficam sem travão.
-    if !state.login_limiter.check(&format!("acct:{email}")) {
-        return Err(ApiError::TooManyRequests);
-    }
-
-    let row: Option<(Uuid, String, String, String, chrono::DateTime<Utc>)> = sqlx::query_as(
-        "SELECT id, email, username, password_hash, created_at FROM users WHERE email = $1",
-    )
-    .bind(&email)
-    .fetch_optional(&state.db)
-    .await?;
-
-    // Bloquear login por password se a organização exige SSO exclusivo.
-    //
-    // A3 (revisão de segurança, 2026-10-09): bloquear por DOMÍNIO sozinho
-    // trancava o login por password de QUALQUER conta desse domínio,
-    // mesmo quem nunca teve nada a ver com a organização que activou o
-    // `enforce_sso` -- bastava uma org estranha reivindicar o domínio
-    // (o registo não verifica o email) para bloquear plataforma inteira.
-    // Uma conta que já existe só é bloqueada se for membro de PLENO
-    // DIREITO da organização que o impõe. Quem ainda não tem conta
-    // continua a ser empurrado para SSO -- é o que evita um empregado
-    // novo criar uma conta de password à parte da empresa que já exige SSO.
-    let domain = email.rsplit_once('@').map(|(_, d)| d).unwrap_or("");
-    let sso_enforced = match &row {
-        Some((id, ..)) => sso_enforced_for_account(&state, *id, domain).await?,
-        None => is_sso_enforced(&state.db, &email).await,
-    };
-    if sso_enforced {
-        return Err(ApiError::BadRequest(
-            "Esta organização exige login via SSO — usa o botão «Entrar com SSO»".into(),
-        ));
-    }
-
-    // Verify against a dummy hash when the user doesn't exist so timing
-    // doesn't leak account existence.
-    const DUMMY: &str = "$argon2id$v=19$m=19456,t=2,p=1$YWFhYWFhYWFhYWFhYWFhYQ$m6vRnxkbG10eB0QdjqfLd8Y6M3holKAAvfeFXTiXBdU";
-
-    let Some((id, user_email, username, password_hash, created_at)) = row else {
-        // Sem conta local: antes de recusar, tenta o Odoo da plataforma. É o
-        // que faz o PRIMEIRO login criar a organização e trazer os colegas —
-        // sem isto, alguém teria de provisionar antes de alguém poder entrar.
-        // Devolve `None` quando o login por Odoo está desligado ou as
-        // credenciais não servem, e aí o 401 mantém-se.
-        if let Some(user) = crate::odoo_sso::try_first_login(&state, &email, &req.password).await {
-            crate::audit::log(&state.db, None, user.id, "auth.login_odoo", &user.email).await;
-            let session = SessionMeta::fresh(&headers, ip, crate::sessions::AuthMethod::Odoo);
-            return Ok(auth_ok(&state, open_session(&state, user, session).await?));
+    let (account, method) = match sign_in(&state).with_password(req).await? {
+        SignInOutcome::Challenge(challenge) => {
+            return Ok(Json(LoginResponse::MfaRequired(challenge)).into_response())
         }
-        let _ = verify_password(&req.password, DUMMY);
-        return Err(ApiError::Unauthorized);
+        SignInOutcome::Proven(account) => (account, crate::sessions::AuthMethod::Password),
+        SignInOutcome::ProvenByOdoo(account) => (account, crate::sessions::AuthMethod::Odoo),
     };
-
-    let authenticated = password_matches(&state, id, &email, &password_hash, &req.password).await;
-
-    if authenticated {
-        let user = crate::users::UserPublic {
-            id,
-            email: user_email,
-            username,
-            created_at,
-            locale: "pt".into(),
-        };
-        // Segundo factor: com MFA activo, a password sozinha NÃO produz sessão.
-        // Devolve-se um desafio de curta duração, e os tokens só saem no
-        // `/api/auth/login/mfa`. É o ponto todo do segundo factor — se a password
-        // bastasse para obter o access token, o resto era teatro.
-        let factors = crate::mfa::factors(&state.db, user.id).await?;
-        if factors.any() {
-            crate::audit::log(&state.db, None, user.id, "auth.mfa_challenge", &user.email).await;
-            let mut methods = Vec::new();
-            if factors.totp_enabled {
-                methods.push("totp".to_string());
-            }
-            if factors.passkeys > 0 {
-                methods.push("passkey".to_string());
-            }
-            return Ok(Json(LoginResponse::MfaRequired(MfaChallenge {
-                mfa_required: true,
-                mfa_token: mfa_challenge_token(&state, user.id)?,
-                methods,
-            }))
-            .into_response());
-        }
-        crate::audit::log(&state.db, None, user.id, "auth.login", &user.email).await;
-        let session = SessionMeta::fresh(&headers, ip, crate::sessions::AuthMethod::Password);
-        Ok(auth_ok(&state, open_session(&state, user, session).await?))
-    } else {
-        Err(ApiError::Unauthorized)
-    }
+    let session = SessionMeta::fresh(&headers, ip, method);
+    let pair = open_session(&state, user_public(account), session).await?;
+    Ok(auth_ok(&state, pair))
 }
 
 pub(crate) use delonix_meet_domain::identity::session::PasswordCheck;
+
+/// Verifica contra um hash falso: a demora não diz que ramo correu, nem se a
+/// conta existe.
+fn burn_password(password: &str) {
+    const DUMMY: &str = "$argon2id$v=19$m=19456,t=2,p=1$YWFhYWFhYWFhYWFhYWFhYQ$m6vRnxkbG10eB0QdjqfLd8Y6M3holKAAvfeFXTiXBdU";
+    let _ = verify_password(password, DUMMY);
+}
 
 /// A regra ÚNICA de «esta password é a desta conta», partilhada pelo login e
 /// pela reautenticação (ADR-0004 §5 regra 8).
@@ -728,8 +737,6 @@ async fn password_matches(
     password_hash: &str,
     password: &str,
 ) -> bool {
-    // Verify against a dummy hash so timing doesn't leak which branch ran.
-    const DUMMY: &str = "$argon2id$v=19$m=19456,t=2,p=1$YWFhYWFhYWFhYWFhYWFhYQ$m6vRnxkbG10eB0QdjqfLd8Y6M3holKAAvfeFXTiXBdU";
     // Integração Odoo: se a org do utilizador tem integração activa, validar
     // contra o Odoo primeiro. Em modo offline (Odoo inacessível), usa o hash
     // Argon2 guardado na última autenticação online bem-sucedida.
@@ -766,7 +773,7 @@ async fn password_matches(
             Ok(None) => {
                 // Senha alterada/revogada no Odoo — rejeitar mesmo que o hash
                 // local ainda coincida. O Odoo é a fonte de verdade.
-                let _ = verify_password(password, DUMMY);
+                burn_password(password);
                 false
             }
             Err(_) => {
@@ -834,12 +841,6 @@ fn mfa_challenge_token(state: &AppState, user_id: Uuid) -> Result<String, ApiErr
     )
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct MfaReq {
-    pub mfa_token: String,
-    pub code: String,
-}
-
 /// Segunda metade do login: troca o desafio + código pelos tokens de sessão.
 ///
 /// O código pode ser TOTP ou de recuperação. O refresh token vai no cabeçalho `Set-Cookie: dlx_refresh=…; HttpOnly; SameSite=Strict; Path=/api/auth` — nunca no corpo.
@@ -860,27 +861,10 @@ pub async fn mfa_login(
     Json(req): Json<MfaReq>,
 ) -> Result<Response, ApiError> {
     let ip = crate::rate_limit::client_ip(&headers, addr.ip(), state.config.trusted_proxy_hops);
-    // O `verify_jwt` exige o `typ` esperado: um access token NÃO serve de
-    // desafio, nem o desafio serve de access token. É a mesma chave a assinar
-    // os dois, e sem esta verificação seriam intermutáveis.
-    let claims = verify_jwt(&state.config.jwt_secret, &req.mfa_token, "mfa")
-        .map_err(|_| ApiError::Unauthorized)?;
-    let user_id = claims.sub;
-
-    // Anti-força-bruta: seis dígitos são um milhão de hipóteses, e sem travão
-    // uma rede rápida percorre-as em minutos. O limitador é POR CONTA, não por
-    // IP — distribuir as tentativas por vários IPs não deve ajudar.
-    if !state.login_limiter.check(&format!("mfa:{user_id}")) {
-        return Err(ApiError::TooManyRequests);
-    }
-    if !crate::mfa::consome_codigo(&state, user_id, &req.code).await? {
-        crate::audit::log(&state.db, None, user_id, "auth.mfa_failed", "").await;
-        return Err(ApiError::Unauthorized);
-    }
-    let user = crate::users::fetch_public(&state.db, user_id).await?;
-    crate::audit::log(&state.db, None, user.id, "auth.login_mfa", &user.email).await;
+    let account = sign_in(&state).with_code(req).await?;
     let session = SessionMeta::fresh(&headers, ip, crate::sessions::AuthMethod::Mfa);
-    Ok(auth_ok(&state, open_session(&state, user, session).await?))
+    let pair = open_session(&state, user_public(account), session).await?;
+    Ok(auth_ok(&state, pair))
 }
 
 /// Roda a sessão: consome o refresh token do cookie `dlx_refresh` (revoga-o)

@@ -390,7 +390,7 @@ pub(crate) mod tests {
     }
 
     /// `None`: conta que entra por SSO. O código certo é «123456».
-    struct Proofs(Option<&'static str>);
+    pub(crate) struct Proofs(pub Option<&'static str>);
 
     #[async_trait::async_trait]
     impl rules::IdentityProofs for Proofs {
