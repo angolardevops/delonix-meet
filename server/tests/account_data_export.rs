@@ -338,3 +338,29 @@ async fn uma_exportacao_que_falha_volta_a_fila_com_espera(db: sqlx::PgPool) {
 
     let _ = std::fs::remove_file(&dir);
 }
+
+/// Uma exportação cujo processo morreu três vezes ficava «em curso» para sempre:
+/// a fila já não a levava, e a pessoa recebia 409 a cada pedido novo.
+#[sqlx::test(migrations = "./migrations")]
+async fn uma_exportacao_esgotada_nao_tranca_a_pessoa(db: sqlx::PgPool) {
+    let app = TestApp::spawn(db).await;
+    let a = app.new_org("alfa.test").await;
+    for (status, started) in [("running", "now() - interval '1 hour'"), ("queued", "NULL")] {
+        sqlx::query(&format!(
+            "INSERT INTO data_exports (user_id, status, attempts, started_at)
+             VALUES ($1::uuid, $2, 3, {started})"
+        ))
+        .bind(&a.user_id)
+        .bind(status)
+        .execute(&app.db)
+        .await
+        .unwrap();
+        delonix_server::data_export_run_queue(&app.state).await;
+        let (_, list) = app.get(EXPORTS, Some(&a.token)).await;
+        let last = &list["items"][0];
+        assert_eq!(last["status"], "failed", "{status}: {last}");
+        assert!(last["error"].as_str().unwrap().contains("peça outra"));
+    }
+    let (st, e) = app.post(EXPORTS, Some(&a.token), json!({})).await;
+    assert_eq!(st, 202, "{e}");
+}
