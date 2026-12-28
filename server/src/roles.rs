@@ -29,23 +29,23 @@ use axum::{
     Json,
 };
 use delonix_meet_application::{
-    role::RoleService, role_conflict::RoleConflictService, segregation::SegregationService,
+    role::RoleService, role_admin::RoleAdminService, role_conflict::RoleConflictService,
+    segregation::SegregationService,
 };
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::identity::authorization::{
-    self as authz, Capability, CapabilityValue, ProposedRole, ResourceScope, RoleSet, Subject,
-    SystemRole,
+    self as authz, Capability, ResourceScope, RoleSet, Subject, SystemRole,
 };
-use delonix_meet_domain::identity::role::{violated_alone, RoleRepository};
+use delonix_meet_domain::identity::role::RoleRepository;
 use delonix_meet_domain::identity::role_conflict::RoleGrants;
-use delonix_meet_domain::identity::segregation::{self as rules, SegregationRepository};
+use delonix_meet_domain::identity::segregation as rules;
 use delonix_meet_facade::role::{
     AssignRoleReq, CapabilityCatalog, CapabilityItem, CreateRoleReq, DeleteRoleQuery,
     DuplicateRoleReq, EvaluationItem, EvaluationReq, EvaluationResult, LimitDto, LimitsReq,
     MatrixQuery, MatrixRole, MatrixRow, MyCapabilities, MyCapability, OdooSyncDto,
     PermissionMatrix, PutCapabilitiesReq, Role, RoleAssignment, RoleCapabilities,
     RoleCapabilityRow, RoleLimitsDto, RolePage, RoleRef, RoleScopeDto, RoleWithWarnings, Roles,
-    ScopeReq, SodWarning, UpdateRoleReq,
+    RolesAdmin, ScopeReq, SodWarning, UpdateRoleReq,
 };
 use delonix_meet_facade::role_conflict::{
     ConflictQuery, ResolveConflictReq, RoleConflict, RoleConflictPage, RoleConflicts,
@@ -58,10 +58,10 @@ use delonix_meet_facade::Caller;
 use delonix_meet_store::identity::{
     role::{self as role_store, PgRoles},
     role_conflict::PgRoleConflicts,
+    role_write::PgRoleWriter,
     segregation::PgSegregation,
 };
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -93,6 +93,21 @@ fn roles(state: &Arc<AppState>) -> RolesOfOrg {
         holders: crate::org::PgRoleHolders(state.clone()),
         segregation: PgSegregation::new(state.db.clone()),
         audit: AuditTrail::new(state.db.clone()),
+    }
+}
+
+fn roles_admin(
+    state: &Arc<AppState>,
+) -> RoleAdminService<
+    PgRoles,
+    crate::org::PgRoleHolders,
+    PgSegregation,
+    AuditTrail,
+    PgRoleWriter<crate::org::PgRoleMembers>,
+> {
+    RoleAdminService {
+        roles: roles(state),
+        writer: PgRoleWriter::new(state.db.clone(), crate::org::PgRoleMembers),
     }
 }
 
@@ -153,121 +168,6 @@ async fn require_roles(
 // ---------------------------------------------------------------------------
 //  DTOs
 // ---------------------------------------------------------------------------
-
-fn parse_values(
-    raw: &BTreeMap<String, String>,
-) -> Result<HashMap<Capability, CapabilityValue>, ApiError> {
-    let mut out = HashMap::new();
-    for (k, v) in raw {
-        out.insert(Capability::parse(k)?, CapabilityValue::parse(v)?);
-    }
-    Ok(out)
-}
-
-fn validate_limits(l: &LimitsReq) -> Result<(), ApiError> {
-    for (field, v) in [
-        ("max_session_minutes", l.max_session_minutes),
-        ("max_resolution_p", l.max_resolution_p),
-    ] {
-        if v.is_some() {
-            return Err(DomainError::precondition(
-                "role.limit_not_enforced",
-                format!("{field} ainda não é imposto pelo servidor e não se grava"),
-            )
-            .with_field(field, "null")
-            .into());
-        }
-    }
-    authz::validate_limit(
-        "max_simultaneous_destinations",
-        l.max_simultaneous_destinations,
-    )?;
-    authz::validate_limit(
-        "max_external_guests_per_month",
-        l.max_external_guests_per_month,
-    )?;
-    Ok(())
-}
-
-async fn check_scope(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    org_id: Uuid,
-    scope: &ScopeReq,
-) -> Result<(String, Option<Uuid>), ApiError> {
-    match scope.kind.as_str() {
-        "organization" => Ok(("organization".into(), None)),
-        "department" => {
-            let Some(d) = scope.department_id else {
-                return Err(DomainError::invalid(
-                    "role.department_required",
-                    "um papel de departamento indica o departamento",
-                )
-                .with_field("scope.department_id", "uuid")
-                .into());
-            };
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM departments WHERE org_id = $1 AND id = $2)",
-            )
-            .bind(org_id)
-            .bind(d)
-            .fetch_one(&mut **tx)
-            .await?;
-            if !exists {
-                return Err(DomainError::not_found("department.not_found").into());
-            }
-            Ok(("department".into(), Some(d)))
-        }
-        _ => Err(
-            DomainError::invalid("role.invalid_scope", "âmbito desconhecido")
-                .with_field("scope.kind", "organization | department")
-                .into(),
-        ),
-    }
-}
-
-fn unique_violation(e: &sqlx::Error) -> bool {
-    matches!(e, sqlx::Error::Database(db) if db.is_unique_violation())
-}
-
-/// A org não pode ter um grupo Odoo que dê um papel com capacidades que quem o
-/// mapeia não tem (ADR-0008 §5).
-fn check_group_mapping(
-    set: &RoleSet,
-    role_id: Uuid,
-    actor: Subject,
-    group: Option<&str>,
-) -> Result<Option<String>, ApiError> {
-    let Some(g) = group.map(str::trim).filter(|g| !g.is_empty()) else {
-        return Ok(None);
-    };
-    let g = authz::validate_odoo_group(g)?;
-    if set.get(role_id).and_then(|r| r.system) == Some(SystemRole::Owner) {
-        return Err(DomainError::precondition(
-            "role.odoo_group_owner_forbidden",
-            "um grupo do Odoo nunca dá o papel de Proprietário",
-        )
-        .into());
-    }
-    authz::validate_assignment(set, role_id, actor)?;
-    Ok(Some(g))
-}
-
-async fn sod_warnings(
-    state: &AppState,
-    org_id: Uuid,
-    set: &RoleSet,
-    role_id: Uuid,
-) -> Result<Vec<SodWarning>, ApiError> {
-    let stored = PgSegregation::new(state.db.clone()).all(org_id).await?;
-    let violated = violated_alone(set, stored, role_id).into_iter();
-    Ok(violated
-        .map(|rule| SodWarning {
-            code: "sod.role_grants_combination",
-            rule_id: rule.id,
-            rule_name: rule.name,
-        })
-        .collect())
-}
 
 fn audit_json(v: serde_json::Value) -> String {
     v.to_string()
@@ -435,134 +335,14 @@ pub async fn create_role(
     Json(req): Json<CreateRoleReq>,
 ) -> Result<Response, ApiError> {
     let caller = roles_manager(&state, org_id, auth.user_id).await?;
-    let actor = actor_subject(&state, org_id, auth.user_id).await?;
-    let name = authz::validate_role_name(&req.name)?;
-    let values = parse_values(&req.capabilities)?;
-    let limits = req.limits.unwrap_or_default();
-    validate_limits(&limits)?;
-    let id = Uuid::new_v4();
-    let mut tx = state.db.begin().await?;
-    let set = role_set_tx(&mut tx, org_id).await?;
-    let parent = req.inherits_from.unwrap_or(set.member_role());
-    let actor_allowed = authz::allowed_in_org(&set, actor);
-    authz::validate_role_write(
-        &set,
-        &ProposedRole {
-            id,
-            inherits_from: Some(parent),
-            values: values.clone(),
-        },
-        &actor_allowed,
-    )?;
-    let (scope, scope_dept) = check_scope(
-        &mut tx,
-        org_id,
-        req.scope.as_ref().unwrap_or(&ScopeReq {
-            kind: "organization".into(),
-            department_id: None,
-        }),
-    )
-    .await?;
-    let res = sqlx::query(
-        "INSERT INTO org_roles (id, org_id, name, description, inherits_from, scope, scope_department_id,
-                                max_simultaneous_destinations, max_external_guests_per_month, updated_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-    )
-    .bind(id)
-    .bind(org_id)
-    .bind(&name)
-    .bind(req.description.trim())
-    .bind(parent)
-    .bind(&scope)
-    .bind(scope_dept)
-    .bind(limits.max_simultaneous_destinations)
-    .bind(limits.max_external_guests_per_month)
-    .bind(auth.user_id)
-    .execute(&mut *tx)
-    .await;
-    if let Err(e) = res {
-        return Err(if unique_violation(&e) {
-            DomainError::conflict("role.duplicate_name", "já existe um papel com esse nome").into()
-        } else {
-            e.into()
-        });
-    }
-    write_values(&mut tx, id, &values).await?;
-    role_store::recompute_effective(&mut tx, org_id).await?;
-    // Grupo Odoo: validado com o papel já criado (sem escalada sobre o papel final).
-    let set = role_set_tx(&mut tx, org_id).await?;
-    if let Some(g) = check_group_mapping(&set, id, actor, req.odoo_group.as_deref())? {
-        set_group(&mut tx, id, Some(&g)).await?;
-    }
-    tx.commit().await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "role.created",
-        &audit_json(
-            serde_json::json!({"role_id": id, "name": name, "inherits_from": parent,
-            "scope": scope, "department_id": scope_dept, "capabilities": req.capabilities,
-            "odoo_group": req.odoo_group}),
-        ),
-    )
-    .await;
-    let role = roles(&state).get(&caller, id).await?;
-    let set = load_role_set_db(&state, org_id).await?;
-    let warnings = sod_warnings(&state, org_id, &set, id).await?;
+    let made = roles_admin(&state).create(&caller, req).await?;
+    let location = format!("/api/orgs/{org_id}/roles/{}", made.role.id);
     Ok((
         StatusCode::CREATED,
-        [(header::LOCATION, format!("/api/orgs/{org_id}/roles/{id}"))],
-        Json(RoleWithWarnings { role, warnings }),
+        [(header::LOCATION, location)],
+        Json(made),
     )
         .into_response())
-}
-
-async fn write_values(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    role_id: Uuid,
-    values: &HashMap<Capability, CapabilityValue>,
-) -> Result<(), ApiError> {
-    sqlx::query("DELETE FROM org_role_capabilities WHERE role_id = $1")
-        .bind(role_id)
-        .execute(&mut **tx)
-        .await?;
-    let caps: Vec<String> = values.keys().map(|c| c.as_str().to_string()).collect();
-    let vals: Vec<String> = values.values().map(|v| v.as_str().to_string()).collect();
-    sqlx::query(
-        "INSERT INTO org_role_capabilities (role_id, capability, value)
-         SELECT $1, c, v FROM unnest($2::text[], $3::text[]) AS t(c, v) WHERE v <> 'inherit'",
-    )
-    .bind(role_id)
-    .bind(&caps)
-    .bind(&vals)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-async fn set_group(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    role_id: Uuid,
-    group: Option<&str>,
-) -> Result<(), ApiError> {
-    sqlx::query("UPDATE org_roles SET odoo_group = $2 WHERE id = $1")
-        .bind(role_id)
-        .bind(group)
-        .execute(&mut **tx)
-        .await
-        .map_err(|e| {
-            if unique_violation(&e) {
-                DomainError::conflict(
-                    "role.duplicate_odoo_group",
-                    "esse grupo do Odoo já está ligado a outro papel",
-                )
-                .into()
-            } else {
-                ApiError::from(e)
-            }
-        })?;
-    Ok(())
 }
 
 /// Um papel.
@@ -584,18 +364,6 @@ pub async fn get_role(
 ) -> Result<Json<Role>, ApiError> {
     let caller = roles_manager(&state, org_id, auth.user_id).await?;
     Ok(Json(roles(&state).get(&caller, role_id).await?))
-}
-
-async fn custom_role_or_refuse(set: &RoleSet, role_id: Uuid) -> Result<(), ApiError> {
-    match set.get(role_id) {
-        None => Err(DomainError::not_found("role.not_found").into()),
-        Some(r) if r.system.is_some() => Err(DomainError::precondition(
-            "role.system_immutable",
-            "os papéis de sistema não se alteram nem se apagam",
-        )
-        .into()),
-        Some(_) => Ok(()),
-    }
 }
 
 /// Altera um papel personalizado.
@@ -621,98 +389,8 @@ pub async fn update_role(
     Json(req): Json<UpdateRoleReq>,
 ) -> Result<Json<RoleWithWarnings>, ApiError> {
     let caller = roles_manager(&state, org_id, auth.user_id).await?;
-    let actor = actor_subject(&state, org_id, auth.user_id).await?;
-    let before = roles(&state).get(&caller, role_id).await?;
-    let mut tx = state.db.begin().await?;
-    let set = role_set_tx(&mut tx, org_id).await?;
-    custom_role_or_refuse(&set, role_id).await?;
-    let current = set.get(role_id).cloned().ok_or(ApiError::NotFound)?;
-    let name = req
-        .name
-        .as_deref()
-        .map(authz::validate_role_name)
-        .transpose()?;
-    if let Some(l) = &req.limits {
-        validate_limits(l)?;
-    }
-    if let Some(parent) = req.inherits_from {
-        authz::validate_role_write(
-            &set,
-            &ProposedRole {
-                id: role_id,
-                inherits_from: Some(parent),
-                values: current.values.clone(),
-            },
-            &authz::allowed_in_org(&set, actor),
-        )?;
-    }
-    let scope = match &req.scope {
-        Some(s) => Some(check_scope(&mut tx, org_id, s).await?),
-        None => None,
-    };
-    let res = sqlx::query(
-        "UPDATE org_roles SET
-            name = COALESCE($3, name),
-            description = COALESCE($4, description),
-            inherits_from = COALESCE($5, inherits_from),
-            scope = COALESCE($6, scope),
-            scope_department_id = CASE WHEN $6::text IS NULL THEN scope_department_id ELSE $7 END,
-            max_simultaneous_destinations = CASE WHEN $8 THEN $9 ELSE max_simultaneous_destinations END,
-            max_external_guests_per_month = CASE WHEN $8 THEN $10 ELSE max_external_guests_per_month END,
-            updated_at = now(), updated_by = $11
-          WHERE org_id = $1 AND id = $2",
-    )
-    .bind(org_id)
-    .bind(role_id)
-    .bind(name.as_deref())
-    .bind(req.description.as_deref().map(str::trim))
-    .bind(req.inherits_from)
-    .bind(scope.as_ref().map(|s| s.0.as_str()))
-    .bind(scope.as_ref().and_then(|s| s.1))
-    .bind(req.limits.is_some())
-    .bind(req.limits.as_ref().and_then(|l| l.max_simultaneous_destinations))
-    .bind(req.limits.as_ref().and_then(|l| l.max_external_guests_per_month))
-    .bind(auth.user_id)
-    .execute(&mut *tx)
-    .await;
-    if let Err(e) = res {
-        return Err(if unique_violation(&e) {
-            DomainError::conflict("role.duplicate_name", "já existe um papel com esse nome").into()
-        } else {
-            e.into()
-        });
-    }
-    role_store::recompute_effective(&mut tx, org_id).await?;
-    if let Some(g) = &req.odoo_group {
-        let set = role_set_tx(&mut tx, org_id).await?;
-        let mapped = check_group_mapping(&set, role_id, actor, Some(g))?;
-        set_group(&mut tx, role_id, mapped.as_deref()).await?;
-    }
-    tx.commit().await?;
-    let role = roles(&state).get(&caller, role_id).await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "role.updated",
-        &audit_json(serde_json::json!({
-            "role_id": role_id,
-            "before": {"name": before.name, "description": before.description,
-                       "inherits_from": before.inherits_from, "scope": before.scope.kind,
-                       "department_id": before.scope.department_id, "odoo_group": before.odoo_group,
-                       "max_simultaneous_destinations": before.limits.max_simultaneous_destinations.value,
-                       "max_external_guests_per_month": before.limits.max_external_guests_per_month.value},
-            "after": {"name": role.name, "description": role.description,
-                      "inherits_from": role.inherits_from, "scope": role.scope.kind,
-                      "department_id": role.scope.department_id, "odoo_group": role.odoo_group,
-                      "max_simultaneous_destinations": role.limits.max_simultaneous_destinations.value,
-                      "max_external_guests_per_month": role.limits.max_external_guests_per_month.value},
-        })),
-    )
-    .await;
-    let set = load_role_set_db(&state, org_id).await?;
-    let warnings = sod_warnings(&state, org_id, &set, role_id).await?;
-    Ok(Json(RoleWithWarnings { role, warnings }))
+    let updated = roles_admin(&state).update(&caller, role_id, req).await?;
+    Ok(Json(updated))
 }
 
 /// Apaga um papel personalizado. Com pessoas, exige `reassign_to` e passa-as
@@ -736,79 +414,8 @@ pub async fn delete_role(
     Path((org_id, role_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<DeleteRoleQuery>,
 ) -> Result<StatusCode, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
-    let actor = actor_subject(&state, org_id, auth.user_id).await?;
-    let mut tx = state.db.begin().await?;
-    let set = role_set_tx(&mut tx, org_id).await?;
-    custom_role_or_refuse(&set, role_id).await?;
-    if set.roles().any(|r| r.inherits_from == Some(role_id)) {
-        return Err(DomainError::conflict(
-            "role.has_children",
-            "há papéis que herdam deste — mude-lhes a herança primeiro",
-        )
-        .into());
-    }
-    let counts = crate::org::member_counts_by_role(&state.db, org_id).await?;
-    let people = counts.get(&role_id).copied().unwrap_or(0);
-    let pending_invites: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM org_invitations WHERE org_id = $1 AND role_id = $2 AND status = 'pending'",
-    )
-    .bind(org_id)
-    .bind(role_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let mut moved = Vec::new();
-    if people > 0 || pending_invites > 0 {
-        let Some(to) = q.reassign_to else {
-            return Err(DomainError::precondition(
-                "role.reassignment_required",
-                format!("o papel tem {people} pessoas e {pending_invites} convites — indique reassign_to"),
-            )
-            .with_field("reassign_to", "id de outro papel")
-            .into());
-        };
-        if to == role_id {
-            return Err(DomainError::precondition(
-                "role.reassign_to_self",
-                "reassign_to é o próprio papel",
-            )
-            .into());
-        }
-        authz::validate_assignment(&set, to, actor)?;
-        moved = crate::org::reassign_role_tx(&mut tx, org_id, role_id, to).await?;
-        sqlx::query(
-            "UPDATE org_invitations SET role_id = $3 WHERE org_id = $1 AND role_id = $2 AND status = 'pending'",
-        )
-        .bind(org_id)
-        .bind(role_id)
-        .bind(to)
-        .execute(&mut *tx)
-        .await?;
-    }
-    // Convites já fechados e conflitos resolvidos que apontem para o papel caem com ele.
-    sqlx::query("DELETE FROM org_invitations WHERE org_id = $1 AND role_id = $2")
-        .bind(org_id)
-        .bind(role_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM org_roles WHERE org_id = $1 AND id = $2")
-        .bind(org_id)
-        .bind(role_id)
-        .execute(&mut *tx)
-        .await?;
-    role_store::recompute_effective(&mut tx, org_id).await?;
-    tx.commit()
-        .await
-        .map_err(crate::org::map_member_write_error)?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "role.deleted",
-        &audit_json(serde_json::json!({"role_id": role_id, "name": set.get(role_id).map(|r| r.name.clone()),
-            "reassign_to": q.reassign_to, "moved_user_ids": moved, "moved_invitations": pending_invites})),
-    )
-    .await;
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
+    roles_admin(&state).delete(&caller, role_id, q).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -834,115 +441,13 @@ pub async fn duplicate_role(
     body: Option<Json<DuplicateRoleReq>>,
 ) -> Result<Response, ApiError> {
     let caller = roles_manager(&state, org_id, auth.user_id).await?;
-    let actor = actor_subject(&state, org_id, auth.user_id).await?;
-    let mut tx = state.db.begin().await?;
-    let loaded = role_store::load(&mut tx, org_id).await?;
-    let set = &loaded.set;
-    let src = set
-        .get(role_id)
-        .cloned()
-        .ok_or_else(|| ApiError::from(DomainError::not_found("role.not_found")))?;
-    let description = loaded
-        .find(role_id)
-        .map(|r| r.description.clone())
-        .unwrap_or_default();
-    if src.system == Some(SystemRole::Owner) {
-        return Err(DomainError::precondition(
-            "role.duplicate_owner",
-            "o Proprietário não se duplica",
-        )
-        .into());
-    }
-    // Um papel de sistema duplicado vira um personalizado com os valores explícitos,
-    // menos o que o personalizado não pode ter (só sistema, não imposto).
-    let values: HashMap<Capability, CapabilityValue> = Capability::ALL
-        .into_iter()
-        .filter_map(|c| {
-            let v = if src.system.is_some() {
-                src.value(c)
-            } else {
-                *src.values.get(&c)?
-            };
-            let info = c.info();
-            if info.system_only || !info.enforced {
-                None
-            } else {
-                Some((c, v))
-            }
-        })
-        .collect();
-    let id = Uuid::new_v4();
-    let parent = src.inherits_from.or(Some(set.member_role()));
-    authz::validate_role_write(
-        set,
-        &ProposedRole {
-            id,
-            inherits_from: parent,
-            values: values.clone(),
-        },
-        &authz::allowed_in_org(set, actor),
-    )?;
-    let wanted = body.and_then(|b| b.0.name);
-    let base = match &wanted {
-        Some(n) => authz::validate_role_name(n)?,
-        None => format!("{} (cópia)", src.name),
-    };
-    let mut name = base.clone();
-    for i in 2..50 {
-        let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM org_roles WHERE org_id = $1 AND lower(name) = lower($2))",
-        )
-        .bind(org_id)
-        .bind(&name)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !taken {
-            break;
-        }
-        if wanted.is_some() {
-            return Err(DomainError::conflict(
-                "role.duplicate_name",
-                "já existe um papel com esse nome",
-            )
-            .into());
-        }
-        name = format!("{base} {i}");
-    }
-    sqlx::query(
-        "INSERT INTO org_roles (id, org_id, name, description, inherits_from, scope, scope_department_id,
-                                max_simultaneous_destinations, max_external_guests_per_month, updated_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-    )
-    .bind(id)
-    .bind(org_id)
-    .bind(&name)
-    .bind(&description)
-    .bind(parent)
-    .bind(src.scope.kind())
-    .bind(src.scope.department_id())
-    .bind(src.limits.max_simultaneous_destinations)
-    .bind(src.limits.max_external_guests_per_month)
-    .bind(auth.user_id)
-    .execute(&mut *tx)
-    .await?;
-    write_values(&mut tx, id, &values).await?;
-    role_store::recompute_effective(&mut tx, org_id).await?;
-    tx.commit().await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "role.duplicated",
-        &audit_json(serde_json::json!({"role_id": id, "from_role_id": role_id, "name": name})),
-    )
-    .await;
-    let role = roles(&state).get(&caller, id).await?;
-    let set = load_role_set_db(&state, org_id).await?;
-    let warnings = sod_warnings(&state, org_id, &set, id).await?;
+    let cmd = body.map(|b| b.0).unwrap_or_default();
+    let made = roles_admin(&state).duplicate(&caller, role_id, cmd).await?;
+    let location = format!("/api/orgs/{org_id}/roles/{}", made.role.id);
     Ok((
         StatusCode::CREATED,
-        [(header::LOCATION, format!("/api/orgs/{org_id}/roles/{id}"))],
-        Json(RoleWithWarnings { role, warnings }),
+        [(header::LOCATION, location)],
+        Json(made),
     )
         .into_response())
 }
@@ -990,48 +495,10 @@ pub async fn put_capabilities(
     Json(req): Json<PutCapabilitiesReq>,
 ) -> Result<Json<RoleCapabilities>, ApiError> {
     let caller = roles_manager(&state, org_id, auth.user_id).await?;
-    let actor = actor_subject(&state, org_id, auth.user_id).await?;
-    let values = parse_values(&req.values)?;
-    let mut tx = state.db.begin().await?;
-    let set = role_set_tx(&mut tx, org_id).await?;
-    custom_role_or_refuse(&set, role_id).await?;
-    let current = set.get(role_id).cloned().ok_or(ApiError::NotFound)?;
-    authz::validate_role_write(
-        &set,
-        &ProposedRole {
-            id: role_id,
-            inherits_from: current.inherits_from,
-            values: values.clone(),
-        },
-        &authz::allowed_in_org(&set, actor),
-    )?;
-    write_values(&mut tx, role_id, &values).await?;
-    sqlx::query("UPDATE org_roles SET updated_at = now(), updated_by = $2 WHERE id = $1")
-        .bind(role_id)
-        .bind(auth.user_id)
-        .execute(&mut *tx)
+    let written = roles_admin(&state)
+        .put_capabilities(&caller, role_id, req)
         .await?;
-    role_store::recompute_effective(&mut tx, org_id).await?;
-    tx.commit().await?;
-    let before: BTreeMap<&str, &str> = current
-        .values
-        .iter()
-        .map(|(c, v)| (c.as_str(), v.as_str()))
-        .collect();
-    let after: BTreeMap<&str, &str> = values
-        .iter()
-        .filter(|(_, v)| **v != CapabilityValue::Inherit)
-        .map(|(c, v)| (c.as_str(), v.as_str()))
-        .collect();
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "role.capabilities_updated",
-        &audit_json(serde_json::json!({"role_id": role_id, "before": before, "after": after})),
-    )
-    .await;
-    Ok(Json(roles(&state).capabilities(&caller, role_id).await?))
+    Ok(Json(written))
 }
 
 /// A matriz inteira (capacidades × papéis), em JSON ou CSV.

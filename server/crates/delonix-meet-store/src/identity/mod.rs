@@ -15,6 +15,7 @@ pub mod password_reset;
 pub mod registration;
 pub mod role;
 pub mod role_conflict;
+pub mod role_write;
 pub mod segregation;
 pub mod session;
 pub mod session_tokens;
