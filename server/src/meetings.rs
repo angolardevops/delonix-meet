@@ -9,21 +9,43 @@ use axum::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use delonix_meet_application::agenda::AgendaService;
-use delonix_meet_application::meeting_reading::{invitee as invitee_dto, MeetingReadingService};
+use delonix_meet_application::availability::{ensure_room_is_free, AvailabilityService};
+use delonix_meet_application::meeting_change::MeetingChangeService;
+use delonix_meet_application::meeting_minutes::MinutesWritingService;
+use delonix_meet_application::meeting_options::{self, MeetingOptionsService};
 use delonix_meet_application::quarantine::QuarantineService;
+use delonix_meet_application::{
+    meeting_invitation::MeetingInvitationService, meeting_reading::MeetingReadingService,
+};
+use delonix_meet_core::DomainError;
+use delonix_meet_domain::scheduling::availability::Slot;
 use delonix_meet_domain::scheduling::calendar;
 pub(crate) use delonix_meet_domain::scheduling::calendar::Method as IcsMethod;
-use delonix_meet_domain::scheduling::meeting_reading::MeetingReader;
+use delonix_meet_domain::scheduling::invitation::{external_emails, InvitationNotices};
+use delonix_meet_domain::scheduling::meeting_change::MeetingChangeNotices;
+use delonix_meet_domain::scheduling::minutes::Redactor;
 use delonix_meet_domain::scheduling::recurrence::Rule;
 use delonix_meet_facade::agenda::Agenda;
 pub use delonix_meet_facade::agenda::MeetingItem;
+use delonix_meet_facade::availability::{
+    Availability, ConflictCheckReq, Conflicts, ParticipantConflict, RoomConflict,
+};
+use delonix_meet_facade::meeting_change::{MeetingChanges, RescheduleMeetingReq};
+use delonix_meet_facade::meeting_invitation::{
+    ExternalInviteeReq, ExternalInviteeResp, MeetingInvitations, RespondReq,
+};
+use delonix_meet_facade::meeting_minutes::{MinutesReq, MinutesWriting, MomSummaryState};
+use delonix_meet_facade::meeting_options::{MeetingOptions, PatchMeetingOptionsReq};
+pub use delonix_meet_facade::meeting_options::{SessionOptions, SessionOptionsPatch};
 use delonix_meet_facade::meeting_reading::{
     ExternalInvitee, InviteeResponse, MeetingMinutes, MeetingReading, RoomNotes,
 };
 use delonix_meet_facade::quarantine::{Quarantine, QuarantineRow};
 use delonix_meet_facade::Caller;
 use delonix_meet_store::scheduling::{
-    agenda::PgAgenda, meeting_reading::PgMeetingReader, quarantine::PgQuarantine,
+    agenda::PgAgenda, availability::PgAvailability, invitation::PgInvitations,
+    meeting_change::PgMeetingChanges, meeting_reading::PgMeetingReader, minutes::PgMinutes,
+    quarantine::PgQuarantine, session_options::PgSessionOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -133,164 +155,22 @@ pub const MEETING_COLUMNS: &str =
      recurrence_interval, recurrence_until, recurrence_count, recurrence_byday, \
      recurrence_parent_id, org_id";
 
-/// Opções de sessão de uma reunião (migração 0059).
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct SessionOptions {
-    #[serde(default = "default_format")]
-    pub format: String,
-    #[serde(default)]
-    pub waiting_room: bool,
-    #[serde(default)]
-    pub auto_record: bool,
-    #[serde(default = "default_record_quality")]
-    pub record_quality: String,
-}
-
-pub const MEETING_FORMATS: &[&str] = &["meeting", "training", "broadcast", "hybrid"];
-pub const RECORD_QUALITIES: &[&str] = &["2160p", "1080p", "720p", "audio"];
-
-fn default_format() -> String {
-    "meeting".into()
-}
-fn default_record_quality() -> String {
-    "1080p".into()
-}
-
-fn validate_format(format: &str) -> Result<(), ApiError> {
-    if !MEETING_FORMATS.contains(&format) {
-        return Err(ApiError::BadRequest(
-            "format must be meeting, training, broadcast or hybrid".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_record_quality(quality: &str) -> Result<(), ApiError> {
-    if !RECORD_QUALITIES.contains(&quality) {
-        return Err(ApiError::BadRequest(
-            "record_quality must be 2160p, 1080p, 720p or audio".into(),
-        ));
-    }
-    Ok(())
-}
-
-impl SessionOptions {
-    pub(crate) fn validate(&self) -> Result<(), ApiError> {
-        validate_format(&self.format)?;
-        validate_record_quality(&self.record_quality)
-    }
-}
-
-/// Alteração parcial das opções de sessão: o campo ausente fica como está.
-#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
-pub struct SessionOptionsPatch {
-    #[serde(default)]
-    pub format: Option<String>,
-    #[serde(default)]
-    pub waiting_room: Option<bool>,
-    #[serde(default)]
-    pub auto_record: Option<bool>,
-    #[serde(default)]
-    pub record_quality: Option<String>,
-}
-
-impl SessionOptionsPatch {
-    pub(crate) fn validate(&self) -> Result<(), ApiError> {
-        if let Some(f) = &self.format {
-            validate_format(f)?;
-        }
-        if let Some(q) = &self.record_quality {
-            validate_record_quality(q)?;
-        }
-        Ok(())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.format.is_none()
-            && self.waiting_room.is_none()
-            && self.auto_record.is_none()
-            && self.record_quality.is_none()
-    }
-}
-
-/// Gravação automática numa sala E2EE: o gravador do servidor não tem a chave,
-/// e gravaria ruído cifrado. Recusa-se em vez de aceitar e não gravar.
-pub(crate) fn refuse_auto_record_on_e2ee(auto_record: bool, e2ee: bool) -> Result<(), ApiError> {
-    if auto_record && e2ee {
-        return Err(delonix_meet_core::DomainError::precondition(
-            "meeting.auto_record_e2ee",
-            "a gravação automática do servidor não é possível numa sala com encriptação ponta-a-ponta",
-        )
-        .with_field("auto_record", "incompatível com e2ee")
-        .into());
-    }
-    Ok(())
-}
-
 /// As opções de sessão guardadas de uma reunião.
 pub(crate) async fn load_session_options(
     db: &sqlx::PgPool,
     meeting_id: Uuid,
 ) -> Result<SessionOptions, ApiError> {
-    sqlx::query_as(
-        "SELECT format, waiting_room, auto_record, record_quality FROM meetings WHERE id = $1",
-    )
-    .bind(meeting_id)
-    .fetch_optional(db)
-    .await?
-    .ok_or(ApiError::NotFound)
+    Ok(meeting_options::load(&PgSessionOptions::new(db.clone()), meeting_id).await?)
 }
 
-/// Aplica uma alteração das opções de sessão a uma reunião e, se a sala já
-/// existe, à sala — a mesma função para o `PATCH` da BFF e o da v1. Valida
-/// antes de escrever. Não verifica quem pede: é do chamador. Devolve as opções
-/// como ficaram.
+/// Para o `PATCH` da v1, que já verificou a organização da chave.
 pub(crate) async fn patch_session_options(
     state: &AppState,
     meeting_id: Uuid,
     patch: &SessionOptionsPatch,
 ) -> Result<SessionOptions, ApiError> {
-    patch.validate()?;
-    let current = load_session_options(&state.db, meeting_id).await?;
-    if patch.is_empty() {
-        return Ok(current);
-    }
-    let next = SessionOptions {
-        format: patch.format.clone().unwrap_or(current.format),
-        waiting_room: patch.waiting_room.unwrap_or(current.waiting_room),
-        auto_record: patch.auto_record.unwrap_or(current.auto_record),
-        record_quality: patch
-            .record_quality
-            .clone()
-            .unwrap_or(current.record_quality),
-    };
-    let room_code: Option<String> =
-        sqlx::query_scalar("SELECT room_code FROM meetings WHERE id = $1")
-            .bind(meeting_id)
-            .fetch_one(&state.db)
-            .await?;
-    if let Some(code) = &room_code {
-        let e2ee: Option<bool> = sqlx::query_scalar("SELECT e2ee FROM rooms WHERE code = $1")
-            .bind(code)
-            .fetch_optional(&state.db)
-            .await?;
-        refuse_auto_record_on_e2ee(next.auto_record, e2ee.unwrap_or(false))?;
-    }
-    sqlx::query(
-        "UPDATE meetings SET format = $2, waiting_room = $3, auto_record = $4, record_quality = $5
-         WHERE id = $1",
-    )
-    .bind(meeting_id)
-    .bind(&next.format)
-    .bind(next.waiting_room)
-    .bind(next.auto_record)
-    .bind(&next.record_quality)
-    .execute(&state.db)
-    .await?;
-    if let Some(code) = &room_code {
-        crate::rooms::apply_session_options(&state.db, code, &next).await?;
-    }
-    Ok(next)
+    let repository = PgSessionOptions::new(state.db.clone());
+    Ok(meeting_options::apply(&repository, meeting_id, patch).await?)
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -348,96 +228,10 @@ fn default_rrule_interval() -> i16 {
 
 // ---------- deteção de colisão ----------
 
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct ParticipantConflict {
-    pub user_id: Uuid,
-    pub username: String,
-    pub meeting_id: Uuid,
-    pub meeting_title: String,
-    pub starts_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct RoomConflict {
-    pub meeting_id: Uuid,
-    pub meeting_title: String,
-    pub starts_at: DateTime<Utc>,
-}
-
-/// Sobreposições encontradas. As de participantes só avisam; as de sala
-/// física bloqueiam a criação.
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-pub struct Conflicts {
-    pub participants: Vec<ParticipantConflict>,
-    pub room: Vec<RoomConflict>,
-}
-
-/// Deteta sobreposições de agenda (para os utilizadores dados) e de sala
-/// física, na janela [starts_at, starts_at+duration]. Ignora `exclude`.
-/// Sobreposição: a.start < b.end AND b.start < a.end.
-async fn detect_conflicts(
-    state: &AppState,
-    starts_at: DateTime<Utc>,
-    duration_min: i32,
-    user_ids: &[Uuid],
-    room_ref: Option<Uuid>,
-    exclude: Option<Uuid>,
-) -> Result<Conflicts, ApiError> {
-    let ends_at = starts_at + chrono::Duration::minutes(duration_min as i64);
-
-    let participants: Vec<ParticipantConflict> = if user_ids.is_empty() {
-        vec![]
-    } else {
-        sqlx::query_as(
-            r#"
-            SELECT DISTINCT part.user_id, u.username,
-                   m.id AS meeting_id, m.title AS meeting_title, m.starts_at
-            FROM meetings m
-            JOIN LATERAL (
-                SELECT m.owner_id AS user_id
-                UNION
-                SELECT i.user_id FROM meeting_invitees i
-                WHERE i.meeting_id = m.id AND i.status <> 'declined'
-            ) part ON part.user_id = ANY($3)
-            JOIN users u ON u.id = part.user_id
-            WHERE m.starts_at < $2
-              AND (m.starts_at + make_interval(mins => m.duration_min)) > $1
-              AND ($4::uuid IS NULL OR m.id <> $4)
-            ORDER BY m.starts_at
-            "#,
-        )
-        .bind(starts_at)
-        .bind(ends_at)
-        .bind(user_ids)
-        .bind(exclude)
-        .fetch_all(&state.db)
-        .await?
-    };
-
-    let room: Vec<RoomConflict> = match room_ref {
-        None => vec![],
-        Some(r) => {
-            sqlx::query_as(
-                r#"
-            SELECT m.id AS meeting_id, m.title AS meeting_title, m.starts_at
-            FROM meetings m
-            WHERE m.room_ref = $1
-              AND m.starts_at < $3
-              AND (m.starts_at + make_interval(mins => m.duration_min)) > $2
-              AND ($4::uuid IS NULL OR m.id <> $4)
-            ORDER BY m.starts_at
-            "#,
-            )
-            .bind(r)
-            .bind(starts_at)
-            .bind(ends_at)
-            .bind(exclude)
-            .fetch_all(&state.db)
-            .await?
-        }
-    };
-
-    Ok(Conflicts { participants, room })
+fn availability(state: &AppState) -> AvailabilityService<PgAvailability> {
+    AvailabilityService {
+        reader: PgAvailability::new(state.db.clone()),
+    }
 }
 
 /// Marca em quarentena quem não respondeu (ainda 'pending') a reuniões que
@@ -536,10 +330,10 @@ pub async fn create(
     }
     // Os endereços externos validam-se ANTES de escrever: um endereço mal
     // formado no meio da lista não pode deixar meia reunião criada.
-    let externos = normalize_external_emails(&req.external_emails)?;
+    let externos = external_emails(&req.external_emails)?;
     // `sessions.create` (ADR-0008 §1): o poder de criar, avaliado sobre o dono.
     crate::org::require_session_create(&state, auth.user_id, None).await?;
-    req.options.validate()?;
+    meeting_options::validate(&req.options)?;
     if let Some(min) = req.sms_reminder_min {
         if !crate::sms_notify::REMINDER_MIN_RANGE.contains(&min) {
             return Err(ApiError::BadRequest(
@@ -597,32 +391,15 @@ pub async fn create(
     }
 
     // Colisão de agenda (anfitrião + convidados) e de sala física, antes de criar.
-    let mut all_users: Vec<Uuid> = req
-        .invitee_ids
-        .iter()
-        .copied()
-        .filter(|u| *u != auth.user_id)
-        .collect();
-    all_users.push(auth.user_id);
-    let conflicts = detect_conflicts(
-        &state,
+    let slot = Slot::new(
+        auth.user_id,
+        &req.invitee_ids,
         req.starts_at,
         req.duration_min,
-        &all_users,
         req.room_ref,
-        None,
-    )
-    .await?;
-
-    // Uma sala física não pode acolher duas reuniões em simultâneo — bloqueio.
-    // (A colisão de agenda de participantes só avisa; eles aceitam/recusam.)
-    if !conflicts.room.is_empty() {
-        let other = &conflicts.room[0];
-        return Err(ApiError::Conflict(format!(
-            "a sala presencial já está reservada por «{}» nesse horário",
-            other.meeting_title
-        )));
-    }
+    );
+    let conflicts = availability(&state).conflicts(&slot).await?;
+    ensure_room_is_free(&conflicts)?;
 
     // A SALA NASCE AQUI, antes da transacção (migração 0114). Era criada só no
     // `start`, e por isso uma reunião agendada não tinha link nenhum para
@@ -1149,6 +926,73 @@ pub async fn list(
     Ok(Json(items).into_response())
 }
 
+struct ChangeNotices<'a>(&'a AppState);
+
+impl ChangeNotices<'_> {
+    async fn invite_externals_again(&self, meeting_id: Uuid) -> Result<(), sqlx::Error> {
+        let emails: Vec<String> =
+            sqlx::query_scalar("SELECT email FROM meeting_external_invitees WHERE meeting_id = $1")
+                .bind(meeting_id)
+                .fetch_all(&self.0.db)
+                .await?;
+        // Com a reunião já na hora NOVA: é essa que tem de ir no `.ics`.
+        let meeting: Meeting = sqlx::query_as(&format!(
+            "SELECT {MEETING_COLUMNS} FROM meetings WHERE id = $1"
+        ))
+        .bind(meeting_id)
+        .fetch_one(&self.0.db)
+        .await?;
+        for email in &emails {
+            crate::meeting_invite_mail::send_best_effort(self.0, &meeting, email).await;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl MeetingChangeNotices for ChangeNotices<'_> {
+    type Farewell = Option<crate::notifications::MeetingAudience>;
+
+    async fn moved(&self, meeting_id: Uuid, host_id: Uuid, was_at: DateTime<Utc>) {
+        // A audiência lê-se DEPOIS da mudança: traz a hora nova, e a antiga vai à
+        // parte — quem recebe precisa de saber o que sai da agenda, não só o que
+        // entra.
+        let audience = crate::notifications::meeting_audience(self.0, meeting_id, host_id).await;
+        crate::notifications::meeting_rescheduled(self.0, audience, was_at).await;
+        // Os externos recebem convite NOVO: a chave de dedupe leva a hora, por isso
+        // uma hora diferente sai, e a mesma hora não sai duas vezes. É este segundo
+        // `REQUEST` — mesmo UID, `SEQUENCE` maior — que SUBSTITUI o evento na agenda
+        // de quem está de fora, em vez de lhe deixar dois.
+        if let Err(e) = self.invite_externals_again(meeting_id).await {
+            tracing::warn!(error = %e, %meeting_id, "remarcação: convites externos por mandar");
+        }
+    }
+
+    async fn before_cancel(&self, meeting_id: Uuid, host_id: Uuid) -> Self::Farewell {
+        crate::notifications::meeting_audience_for_cancel(self.0, meeting_id, host_id).await
+    }
+
+    async fn cancelled(&self, farewell: Self::Farewell) {
+        crate::notifications::meeting_cancelled(self.0, farewell).await;
+    }
+}
+
+fn changes(
+    state: &AppState,
+) -> MeetingChangeService<
+    PgMeetingReader,
+    PgMeetingChanges,
+    ChangeNotices<'_>,
+    crate::seiva_ports::AuditTrail,
+> {
+    MeetingChangeService {
+        reader: PgMeetingReader::new(state.db.clone()),
+        repository: PgMeetingChanges::new(state.db.clone()),
+        notices: ChangeNotices(state),
+        audit: crate::seiva_ports::AuditTrail::new(state.db.clone()),
+    }
+}
+
 #[utoipa::path(
     delete, path = "/api/meetings/{meeting_id}", tag = "meetings",
     security(("session" = [])),
@@ -1164,47 +1008,8 @@ pub async fn delete(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    // ANTES do DELETE, e com o que o `.ics` de cancelamento precisa: depois
-    // dele não há `SEQUENCE`, nem sala, nem endereços externos para ler.
-    let audience =
-        crate::notifications::meeting_audience_for_cancel(&state, id, auth.user_id).await;
-    let res = sqlx::query("DELETE FROM meetings WHERE id = $1 AND owner_id = $2")
-        .bind(id)
-        .bind(auth.user_id)
-        .execute(&state.db)
-        .await?;
-    if res.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
-    crate::notifications::meeting_cancelled(&state, audience).await;
+    changes(&state).cancel(auth.user_id, id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct MinutesReq {
-    #[serde(default)]
-    pub minutes: String,
-    #[serde(default)]
-    pub transcript: String,
-    /// Se dado, associa/cria pela sala em vez do id da reunião.
-    #[serde(default)]
-    pub room_code: Option<String>,
-}
-
-/// O estado do resumo da acta pelo LLM, devolvido no `202` de
-/// `POST …/minutes/summary`: é a «operação a consultar» que a checklist da
-/// `delonix-meet-api` pede para trabalho assíncrono.
-#[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct MomSummaryState {
-    /// Quando o pedido entrou na fila.
-    pub queued_at: Option<chrono::DateTime<Utc>>,
-    /// Quantas tentativas já foram gastas (tecto de 3).
-    pub attempts: i32,
-    /// Quando a próxima tentativa pode correr. `null` = pronta já.
-    pub next_attempt_at: Option<chrono::DateTime<Utc>>,
-    /// Preenchido quando o resumo FICOU. É o que o Odoo lê para saber que a
-    /// ata é a versão final.
-    pub summarized_at: Option<chrono::DateTime<Utc>>,
 }
 
 /// Pede (ou repete) o resumo da acta pelo LLM local.
@@ -1235,49 +1040,24 @@ pub async fn request_mom_summary(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<MomSummaryState>), ApiError> {
-    // A MESMA regra de acesso do `save_minutes`: dono ou convidado. A quem não
-    // chega dá-se `404` e não se confirma que a reunião existe.
-    // `(i32,)` e não `(i64,)`: o `length()` do Postgres devolve `integer`, e
-    // descodificá-lo como `bigint` falha no sqlx — o handler respondia `500`
-    // opaco em vez do `422`. O SQL é de runtime neste repo (zero macros
-    // `query!`), por isso o tipo errado só aparece a correr.
-    let transcript_len: Option<(i32,)> = sqlx::query_as(
-        "SELECT length(btrim(COALESCE(m.transcript, ''))) FROM meetings m
-         LEFT JOIN meeting_invitees i ON i.meeting_id = m.id AND i.user_id = $2
-         WHERE m.id = $1 AND (m.owner_id = $2 OR i.user_id IS NOT NULL)",
-    )
-    .bind(id)
-    .bind(auth.user_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some((len,)) = transcript_len else {
-        return Err(ApiError::NotFound);
-    };
-    if len < 80 {
-        return Err(delonix_meet_core::DomainError::precondition(
-            "mom.no_transcript",
-            "esta reunião não tem transcrição suficiente para valer um resumo",
-        )
-        .into());
+    let queued = writing(&state).request_summary(auth.user_id, id).await?;
+    Ok((StatusCode::ACCEPTED, Json(queued)))
+}
+
+struct Dlp;
+
+impl Redactor for Dlp {
+    fn redact(&self, text: &str) -> String {
+        crate::dlp::censor(text)
     }
-    let mut conn = state.db.acquire().await?;
-    crate::ai::enqueue_mom_summary(&mut conn, id).await?;
-    let (queued_at, attempts, next_attempt_at, summarized_at) = sqlx::query_as(
-        "SELECT mom_queued_at, mom_attempts, mom_next_attempt_at, minutes_ai_at
-           FROM meetings WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(MomSummaryState {
-            queued_at,
-            attempts,
-            next_attempt_at,
-            summarized_at,
-        }),
-    ))
+}
+
+fn writing(state: &AppState) -> MinutesWritingService<PgMeetingReader, PgMinutes, Dlp> {
+    MinutesWritingService {
+        reader: PgMeetingReader::new(state.db.clone()),
+        repository: PgMinutes::new(state.db.clone()),
+        redactor: Dlp,
+    }
 }
 
 fn reading(state: &AppState) -> MeetingReadingService<PgMeetingReader> {
@@ -1314,30 +1094,6 @@ pub async fn minutes(
     Ok(Json(reading(&state).minutes(auth.user_id, id).await?))
 }
 
-/// O que fazer a uma acta que chega quando já pode haver outra.
-#[derive(Debug, PartialEq, Eq)]
-enum Acta {
-    /// Traz mais da reunião do que a que havia: fica, e resume-se de novo.
-    Nova,
-    /// A mesma transcrição com outra acta: fica a acta, o resumo não se repete.
-    Corrigida,
-    /// Traz menos: fica a que havia.
-    ADeAntes,
-}
-
-/// Cada participante grava, ao sair, o que o SEU browser ouviu. Fica a mais
-/// longa: gravar sempre a última trocava a reunião inteira pelos dez minutos de
-/// quem entrou tarde.
-fn que_acta_fica(antes: &str, agora: &str) -> Acta {
-    if antes == agora {
-        Acta::Corrigida
-    } else if agora.chars().count() >= antes.chars().count() {
-        Acta::Nova
-    } else {
-        Acta::ADeAntes
-    }
-}
-
 /// Guarda as MoM (notas AI) numa reunião. Dono ou convidado podem guardar.
 #[utoipa::path(
     put, path = "/api/meetings/{meeting_id}/minutes", tag = "meetings",
@@ -1356,83 +1112,7 @@ pub async fn save_minutes(
     Path(id): Path<Uuid>,
     Json(req): Json<MinutesReq>,
 ) -> Result<StatusCode, ApiError> {
-    store_minutes(&state, auth.user_id, id, req).await
-}
-
-async fn store_minutes(
-    state: &AppState,
-    user_id: Uuid,
-    id: Uuid,
-    req: MinutesReq,
-) -> Result<StatusCode, ApiError> {
-    let allowed = {
-        let row: Option<(i32,)> = sqlx::query_as(
-            "SELECT 1 FROM meetings m
-             LEFT JOIN meeting_invitees i ON i.meeting_id = m.id AND i.user_id = $2
-             WHERE m.id = $1 AND (m.owner_id = $2 OR i.user_id IS NOT NULL)",
-        )
-        .bind(id)
-        .bind(user_id)
-        .fetch_optional(&state.db)
-        .await?;
-        row.is_some()
-    };
-    if !allowed {
-        return Err(ApiError::NotFound);
-    }
-    // DLP À ENTRADA (R231). O que o cliente acumula na sala e envia no fim
-    // nunca passava pelo filtro que a sinalização já aplica ao que é
-    // DIFUNDIDO: um cartão de crédito dito em voz alta ficava gravado, ia no
-    // prompt do resumo para o LLM, e saía no webhook `meeting.mom_ready`.
-    // Censurar aqui protege de uma vez todos os leitores a jusante.
-    let minutes = crate::dlp::censor(req.minutes.trim());
-    let transcript = crate::dlp::censor(req.transcript.trim());
-    // A ata e o PEDIDO do resumo numa transacção (trabalho nº4): antes, o
-    // resumo era um `tokio::spawn` sem estado — se o Ollama estivesse em baixo
-    // ou o pod reiniciasse, não havia coluna, nem varredor, nem rota, e o Odoo
-    // ficava a ver para sempre uma reunião sem ata final. Agora o pedido é uma
-    // linha na fila, e ou fica com a ata ou com nenhuma.
-    let mut tx = state.db.begin().await?;
-    let minutes: String = minutes.chars().take(200_000).collect();
-    let transcript: String = transcript.chars().take(200_000).collect();
-    let antes: String =
-        sqlx::query_scalar("SELECT transcript FROM meetings WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-    match que_acta_fica(&antes, &transcript) {
-        // Quem sai a meio grava o que ouviu até ali; quem fica até ao fim ouviu
-        // mais. O resumo feito com a parte de um deixa de valer: apaga-se a
-        // marca, e larga-se a trava, para que uma geração a decorrer com o texto
-        // antigo seja descartada (`grava_ata_e_avisa` escreve só com a sua).
-        Acta::Nova => {
-            sqlx::query(
-                "UPDATE meetings SET minutes = $1, transcript = $2, minutes_ai_at = NULL,
-                        mom_running_at = NULL
-                  WHERE id = $3",
-            )
-            .bind(&minutes)
-            .bind(&transcript)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        // A mesma transcrição: alguém corrigiu a acta à mão.
-        Acta::Corrigida => {
-            sqlx::query("UPDATE meetings SET minutes = $1 WHERE id = $2")
-                .bind(&minutes)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        Acta::ADeAntes => {
-            tracing::debug!(meeting_id = %id, "acta: já há uma com mais da reunião");
-            tx.commit().await?;
-            return Ok(StatusCode::NO_CONTENT);
-        }
-    }
-    crate::ai::enqueue_mom_summary(&mut tx, id).await?;
-    tx.commit().await?;
+    writing(&state).save(auth.user_id, id, req).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1457,37 +1137,12 @@ pub async fn save_minutes_by_room(
     Json(req): Json<MinutesReq>,
 ) -> Result<StatusCode, ApiError> {
     caller.ensure_code(&state, &code).await?;
-    // A AUTORIZAÇÃO VEM PRIMEIRO (R96). Antes, a consulta corria para toda a
-    // gente e a resposta dizia se a sala tinha reunião agendada — a quem
-    // apenas soubesse o código, e de outra organização. O código da sala é uma
-    // capability para VER metadados e PEDIR entrada; não é um passe para saber
-    // o que está agendado lá dentro.
-    //
-    // Encontrado pelo teste de isolamento: `POST` de outro inquilino devolvia
-    // `200 {"ok":false,"reason":"no meeting for room"}`. Nada era escrito — o
-    // delegado `save_minutes` autoriza —, mas o 200 e a razão já eram resposta
-    // a mais.
-    let meeting: Option<(Uuid,)> = sqlx::query_as(
-        // A ordem não é enfeite: numa SÉRIE as ocorrências partilham o código
-        // da sala (migração 0114), e sem ela a acta caía numa ocorrência à
-        // sorte — provavelmente a de daqui a três meses. A acta é da que está
-        // a decorrer, isto é, a última que arrancou.
-        "SELECT m.id FROM meetings m
-         LEFT JOIN meeting_invitees i ON i.meeting_id = m.id AND i.user_id = $2
-         WHERE m.room_code = $1 AND (m.owner_id = $2 OR i.user_id IS NOT NULL)
-         ORDER BY m.started_at DESC NULLS LAST, m.starts_at DESC LIMIT 1",
-    )
-    .bind(&code)
-    .bind(caller.user_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some((mid,)) = meeting else {
-        // Uma resposta só para os dois casos: «não há reunião» e «não é tua».
-        // Distingui-los é o que fazia a fuga — e um `404` é o que as outras
-        // rotas de recurso já devolvem (ver R95).
-        return Err(ApiError::NotFound);
-    };
-    store_minutes(&state, caller.user_id, mid, req).await
+    // Uma resposta só para «não há reunião» e «não é tua» (R96): o código da
+    // sala não é um passe para saber o que está agendado lá dentro.
+    writing(&state)
+        .save_for_room(caller.user_id, &code, req)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Ata e transcrição da reunião associada a uma sala — para o leitor da
@@ -1603,12 +1258,7 @@ pub async fn start(
 
     // As opções agendadas passam à sala. Lidas já aqui porque também vão na
     // resposta — a sala criada ao agendar e a criada agora devolvem as mesmas.
-    let opts: SessionOptions = sqlx::query_as(
-        "SELECT format, waiting_room, auto_record, record_quality FROM meetings WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(&state.db)
-    .await?;
+    let opts = load_session_options(&state.db, id).await?;
 
     // A sala nasce com a reunião desde a migração 0114. Só as agendadas ANTES
     // dela chegam aqui sem sala — e essas só o dono as pode abrir.
@@ -1740,22 +1390,6 @@ pub async fn get_one(
     Ok(Json(meeting))
 }
 
-/// `PATCH /api/meetings/{meeting_id}` — só as opções de sessão (R184). Campos
-/// fora destes são recusados, não ignorados: um título mandado aqui não muda
-/// nada e o cliente tem de o saber.
-#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PatchMeetingOptionsReq {
-    #[serde(default)]
-    pub format: Option<String>,
-    #[serde(default)]
-    pub waiting_room: Option<bool>,
-    #[serde(default)]
-    pub auto_record: Option<bool>,
-    #[serde(default)]
-    pub record_quality: Option<String>,
-}
-
 /// Altera as opções de sessão de uma reunião. Só o anfitrião. Se a sala já
 /// existe, as opções passam-lhe logo: a sala de espera vale para as entradas
 /// seguintes, e a gravação automática para a próxima vez que o anfitrião
@@ -1780,54 +1414,12 @@ pub async fn patch(
     Path(id): Path<Uuid>,
     Json(req): Json<PatchMeetingOptionsReq>,
 ) -> Result<Json<SessionOptions>, ApiError> {
-    let owner: Option<Uuid> = sqlx::query_scalar("SELECT owner_id FROM meetings WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?;
-    match owner {
-        Some(o) if o == auth.user_id => {}
-        Some(o) if is_owner_or_invitee(&state, id, o, auth.user_id).await? => {
-            return Err(
-                delonix_meet_core::DomainError::forbidden("meeting.not_host")
-                    .with_message("só o anfitrião altera as opções da reunião")
-                    .into(),
-            );
-        }
-        _ => return Err(ApiError::NotFound),
-    }
-    let patch = SessionOptionsPatch {
-        format: req.format,
-        waiting_room: req.waiting_room,
-        auto_record: req.auto_record,
-        record_quality: req.record_quality,
+    let service = MeetingOptionsService {
+        reader: PgMeetingReader::new(state.db.clone()),
+        repository: PgSessionOptions::new(state.db.clone()),
     };
-    patch_session_options(&state, id, &patch).await.map(Json)
-}
-
-/// O que se precisa de saber da reunião ANTES de a remarcar. Tem nome próprio
-/// porque a tupla de cinco era «very complex type» para o clippy — e porque os
-/// cinco campos são as cinco perguntas que a rota faz.
-#[derive(sqlx::FromRow)]
-struct EstadoParaRemarcar {
-    owner_id: Uuid,
-    /// A hora que SAI da agenda: vai na notificação, ao lado da nova.
-    starts_at: DateTime<Utc>,
-    /// Não-nulo = já começou, e aí a hora de início é história.
-    started_at: Option<DateTime<Utc>>,
-    /// Não-nulo = é o pai de uma série.
-    recurrence_freq: Option<String>,
-    /// Não-nulo = é uma instância de uma série.
-    recurrence_parent_id: Option<Uuid>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct RescheduleMeetingReq {
-    /// A hora nova. Tem de estar no futuro.
-    pub starts_at: DateTime<Utc>,
-    /// Nova duração em minutos (5–1440). Omissa = mantém a que está.
-    #[serde(default)]
-    pub duration_min: Option<i32>,
+    let options = service.change(auth.user_id, id, req.into()).await?;
+    Ok(Json(options))
 }
 
 // PORQUE É UMA ROTA PRÓPRIA, e não um campo do PATCH: o
@@ -1872,108 +1464,14 @@ pub async fn reschedule(
     Path(id): Path<Uuid>,
     Json(req): Json<RescheduleMeetingReq>,
 ) -> Result<Json<Meeting>, ApiError> {
-    let atual: Option<EstadoParaRemarcar> = sqlx::query_as(
-        "SELECT owner_id, starts_at, started_at, recurrence_freq, recurrence_parent_id
-           FROM meetings WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some(m0) = atual else {
-        return Err(ApiError::NotFound);
-    };
-    let (owner_id, was_at) = (m0.owner_id, m0.starts_at);
-    if owner_id != auth.user_id {
-        // Um convidado fica a saber que a reunião existe (já o sabia); quem não
-        // é nem dono nem convidado não fica.
-        return Err(
-            if is_owner_or_invitee(&state, id, owner_id, auth.user_id).await? {
-                delonix_meet_core::DomainError::forbidden("meeting.not_host")
-                    .with_message("só o anfitrião remarca a reunião")
-                    .into()
-            } else {
-                ApiError::NotFound
-            },
-        );
-    }
-    if m0.recurrence_freq.is_some() || m0.recurrence_parent_id.is_some() {
-        return Err(delonix_meet_core::DomainError::conflict(
-            "meeting.recurring_unsupported",
-            "remarcar uma reunião recorrente ainda não existe: cancele a série e marque outra",
-        )
-        .into());
-    }
-    if m0.started_at.is_some() {
-        return Err(delonix_meet_core::DomainError::conflict(
-            "meeting.already_started",
-            "a reunião já começou: a hora de início deixou de ser uma marcação",
-        )
-        .into());
-    }
-    if req.starts_at <= Utc::now() {
-        return Err(ApiError::BadRequest(
-            "meeting.starts_in_past: a hora nova tem de estar no futuro".into(),
-        ));
-    }
-    if let Some(d) = req.duration_min {
-        if !(5..=1440).contains(&d) {
-            return Err(ApiError::BadRequest("duration must be 5-1440 min".into()));
-        }
-    }
-
-    sqlx::query(
-        "UPDATE meetings
-            SET starts_at = $2,
-                duration_min = COALESCE($3, duration_min),
-                sequence = sequence + 1,
-                -- O lembrete que já saiu para a hora antiga tem de sair outra
-                -- vez para a nova.
-                sms_reminder_done_at = NULL
-          WHERE id = $1",
-    )
-    .bind(id)
-    .bind(req.starts_at)
-    .bind(req.duration_min)
-    .execute(&state.db)
-    .await?;
-
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "meeting.rescheduled",
-        &serde_json::json!({"meeting_id": id, "was_at": was_at, "starts_at": req.starts_at})
-            .to_string(),
-    )
-    .await;
-
-    // A audiência lê-se DEPOIS do UPDATE: traz a hora nova, e a antiga vai à
-    // parte — quem recebe precisa de saber o que sai da agenda, não só o que
-    // entra.
-    let audience = crate::notifications::meeting_audience(&state, id, auth.user_id).await;
-    crate::notifications::meeting_rescheduled(&state, audience, was_at).await;
-    // Os externos recebem convite NOVO: a chave de dedupe leva a hora, por isso
-    // uma hora diferente sai, e a mesma hora não sai duas vezes. É este segundo
-    // `REQUEST` — mesmo UID, `SEQUENCE` maior — que SUBSTITUI o evento na agenda
-    // de quem está de fora, em vez de lhe deixar dois.
-    let externos: Vec<String> =
-        sqlx::query_scalar("SELECT email FROM meeting_external_invitees WHERE meeting_id = $1")
-            .bind(id)
-            .fetch_all(&state.db)
-            .await
-            .unwrap_or_default();
-
-    let m: Meeting = sqlx::query_as(&format!(
+    changes(&state).reschedule(auth.user_id, id, req).await?;
+    let meeting: Meeting = sqlx::query_as(&format!(
         "SELECT {MEETING_COLUMNS} FROM meetings WHERE id = $1"
     ))
     .bind(id)
     .fetch_one(&state.db)
     .await?;
-    // Com a reunião já na hora NOVA: é essa que tem de ir no `.ics`.
-    for email in &externos {
-        crate::meeting_invite_mail::send_best_effort(&state, &m, email).await;
-    }
-    Ok(Json(m))
+    Ok(Json(meeting))
 }
 
 /// O link da sala, **absoluto ou nada**.
@@ -2166,18 +1664,6 @@ pub async fn ics(
 
 // ---------- pré-verificação de conflitos (antes de agendar) ----------
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct ConflictCheckReq {
-    pub starts_at: DateTime<Utc>,
-    #[serde(default = "default_duration")]
-    #[schema(default = 30)]
-    pub duration_min: i32,
-    #[serde(default)]
-    pub invitee_ids: Vec<Uuid>,
-    #[serde(default)]
-    pub room_ref: Option<Uuid>,
-}
-
 #[utoipa::path(
     post, path = "/api/meetings/check-conflicts", tag = "meetings",
     security(("session" = [])),
@@ -2192,102 +1678,72 @@ pub async fn check_conflicts(
     auth: AuthUser,
     Json(req): Json<ConflictCheckReq>,
 ) -> Result<Json<Conflicts>, ApiError> {
-    let mut users: Vec<Uuid> = req
-        .invitee_ids
-        .iter()
-        .copied()
-        .filter(|u| *u != auth.user_id)
-        .collect();
-    users.push(auth.user_id);
-    let c = detect_conflicts(
-        &state,
-        req.starts_at,
-        req.duration_min,
-        &users,
-        req.room_ref,
-        None,
-    )
-    .await?;
-    Ok(Json(c))
+    Ok(Json(availability(&state).check(auth.user_id, req).await?))
 }
 
 // ---------- respostas dos convidados ----------
 
-/// Quantos endereços externos uma reunião aceita. Não é um número redondo por
-/// gosto: cada um é um email a sair e um `.ics` a construir, e uma lista sem
-/// tecto era um caminho para mandar correio em nome desta instalação.
-pub(crate) const MAX_EXTERNAL_INVITEES: usize = 50;
+/// O que sai da plataforma por causa de um convite: o aviso em tempo real ao
+/// anfitrião e o correio para quem é de fora.
+struct Notices<'a>(&'a AppState);
 
-/// Normaliza e valida a lista de endereços externos, **sem repetidos**.
-///
-/// A regra do que é um email válido NÃO se escreve aqui: vem de
-/// `identity::validation`, que é quem a tem para os convites de organização e
-/// para o registo. Copiá-la era a cópia que a catraca persegue.
-pub(crate) fn normalize_external_emails(brutos: &[String]) -> Result<Vec<String>, ApiError> {
-    use delonix_meet_domain::identity::validation::{normalize_email, validate_email};
-    if brutos.len() > MAX_EXTERNAL_INVITEES {
-        return Err(delonix_meet_core::DomainError::invalid(
-            "meeting.too_many_external_invitees",
-            format!("no máximo {MAX_EXTERNAL_INVITEES} endereços externos por reunião"),
-        )
-        .into());
-    }
-    let mut out: Vec<String> = Vec::with_capacity(brutos.len());
-    for bruto in brutos {
-        let email = normalize_email(bruto);
-        validate_email(&email).map_err(|m| {
-            ApiError::from(delonix_meet_core::DomainError::invalid(
-                "meeting.invalid_external_email",
-                m,
-            ))
-        })?;
-        if !out.contains(&email) {
-            out.push(email);
-        }
-    }
-    Ok(out)
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct ExternalInviteeReq {
-    /// O endereço a convidar. Normalizado e validado como em qualquer outro
-    /// sítio da casa (`identity::validation`).
-    pub email: String,
-}
-
-#[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct ExternalInviteeResp {
-    pub email: String,
-    /// `email` se o convite entrou na fila do correio, `manual` se não há por
-    /// onde sair (sem relay ou sem `PUBLIC_URL`) — e aí o anfitrião entrega o
-    /// link à mão, como no convite de organização.
-    pub delivery_channel: String,
-}
-
-/// Só o anfitrião mexe nos convidados externos; um convidado com conta recebe
-/// 403 e quem não tem nada a ver com a reunião recebe 404 — a mesma escada do
-/// `invitees`, para não revelar que a reunião existe.
-async fn require_host(state: &AppState, id: Uuid, user_id: Uuid) -> Result<Meeting, ApiError> {
-    let meeting: Option<Meeting> = sqlx::query_as(&format!(
-        "SELECT {MEETING_COLUMNS} FROM meetings WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some(meeting) = meeting else {
-        return Err(ApiError::NotFound);
-    };
-    if meeting.owner_id == user_id {
-        return Ok(meeting);
-    }
-    if is_owner_or_invitee(state, id, meeting.owner_id, user_id).await? {
-        return Err(
-            delonix_meet_core::DomainError::forbidden("meeting.not_host")
-                .with_message("só o anfitrião convida de fora")
-                .into(),
+#[async_trait::async_trait]
+impl InvitationNotices for Notices<'_> {
+    async fn refused(
+        &self,
+        meeting_id: Uuid,
+        user_id: Uuid,
+        reason: &str,
+    ) -> Result<(), DomainError> {
+        let found: Option<(Uuid, String)> =
+            sqlx::query_as("SELECT owner_id, title FROM meetings WHERE id = $1")
+                .bind(meeting_id)
+                .fetch_optional(&self.0.db)
+                .await
+                .map_err(DomainError::internal)?;
+        let Some((owner, meeting_title)) = found else {
+            return Ok(());
+        };
+        let me = crate::users::fetch_public(&self.0.db, user_id)
+            .await
+            .map_err(crate::sessions::to_domain)?;
+        self.0.presence.notify(
+            owner,
+            crate::presence::CallServerMsg::MeetingDeclined {
+                meeting_id,
+                meeting_title,
+                by_id: user_id,
+                by_name: me.username,
+                reason: reason.to_string(),
+            },
         );
+        Ok(())
     }
-    Err(ApiError::NotFound)
+
+    async fn invite_external(
+        &self,
+        meeting_id: Uuid,
+        email: &str,
+    ) -> Result<&'static str, DomainError> {
+        let meeting: Meeting = sqlx::query_as(&format!(
+            "SELECT {MEETING_COLUMNS} FROM meetings WHERE id = $1"
+        ))
+        .bind(meeting_id)
+        .fetch_one(&self.0.db)
+        .await
+        .map_err(DomainError::internal)?;
+        Ok(crate::meeting_invite_mail::send_best_effort(self.0, &meeting, email).await)
+    }
+}
+
+fn invitations(
+    state: &AppState,
+) -> MeetingInvitationService<PgMeetingReader, PgInvitations, Notices<'_>> {
+    MeetingInvitationService {
+        reader: PgMeetingReader::new(state.db.clone()),
+        repository: PgInvitations::new(state.db.clone()),
+        notices: Notices(state),
+    }
 }
 
 /// Os convidados externos de uma reunião (só o anfitrião vê).
@@ -2333,38 +1789,11 @@ pub async fn add_external_invitee(
     Path(id): Path<Uuid>,
     Json(req): Json<ExternalInviteeReq>,
 ) -> Result<Json<ExternalInviteeResp>, ApiError> {
-    let meeting = require_host(&state, id, auth.user_id).await?;
-    let email = normalize_external_emails(std::slice::from_ref(&req.email))?
-        .pop()
-        .ok_or_else(|| ApiError::BadRequest("email em falta".into()))?;
-    // O tecto conta a lista INTEIRA, não só o que chega agora: senão
-    // acrescentava-se um a um até não haver tecto nenhum.
-    let quantos: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM meeting_external_invitees WHERE meeting_id = $1")
-            .bind(id)
-            .fetch_one(&state.db)
-            .await?;
-    if quantos as usize >= MAX_EXTERNAL_INVITEES {
-        return Err(delonix_meet_core::DomainError::invalid(
-            "meeting.too_many_external_invitees",
-            format!("no máximo {MAX_EXTERNAL_INVITEES} endereços externos por reunião"),
-        )
-        .into());
-    }
-    sqlx::query(
-        "INSERT INTO meeting_external_invitees (meeting_id, email, invited_by)
-         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-    )
-    .bind(id)
-    .bind(&email)
-    .bind(auth.user_id)
-    .execute(&state.db)
-    .await?;
-    let channel = crate::meeting_invite_mail::send_best_effort(&state, &meeting, &email).await;
-    Ok(Json(ExternalInviteeResp {
-        email,
-        delivery_channel: channel.to_string(),
-    }))
+    let service = invitations(&state);
+    let sent = service
+        .invite_external(auth.user_id, id, &req.email)
+        .await?;
+    Ok(Json(sent))
 }
 
 /// Tira um endereço externo da reunião. **Não desconvida quem já recebeu o
@@ -2389,12 +1818,8 @@ pub async fn remove_external_invitee(
     auth: AuthUser,
     Path((id, email)): Path<(Uuid, String)>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    require_host(&state, id, auth.user_id).await?;
-    let email = delonix_meet_domain::identity::validation::normalize_email(&email);
-    sqlx::query("DELETE FROM meeting_external_invitees WHERE meeting_id = $1 AND email = $2")
-        .bind(id)
-        .bind(&email)
-        .execute(&state.db)
+    invitations(&state)
+        .remove_external(auth.user_id, id, &email)
         .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -2419,15 +1844,6 @@ pub async fn invitees(
     Ok(Json(reading(&state).invitees(auth.user_id, id).await?))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct RespondReq {
-    /// `accepted` | `declined` | `tentative`.
-    pub status: String,
-    /// Obrigatório quando `status` é `declined`.
-    #[serde(default)]
-    pub reason: String,
-}
-
 /// O convidado aceita ou recusa (recusar exige motivo). Ao recusar, o
 /// anfitrião é notificado em tempo real (se online) com o motivo.
 #[utoipa::path(
@@ -2448,67 +1864,8 @@ pub async fn respond(
     Path(id): Path<Uuid>,
     Json(req): Json<RespondReq>,
 ) -> Result<Json<InviteeResponse>, ApiError> {
-    if !matches!(req.status.as_str(), "accepted" | "declined" | "tentative") {
-        return Err(ApiError::BadRequest("status inválido".into()));
-    }
-    let reason = req.reason.trim();
-    if req.status == "declined" && reason.is_empty() {
-        return Err(ApiError::BadRequest(
-            "é obrigatório indicar o motivo da recusa".into(),
-        ));
-    }
-
-    let res = sqlx::query(
-        "UPDATE meeting_invitees SET status = $1, decline_reason = $2, responded_at = now()
-         WHERE meeting_id = $3 AND user_id = $4",
-    )
-    .bind(&req.status)
-    .bind(reason)
-    .bind(id)
-    .bind(auth.user_id)
-    .execute(&state.db)
-    .await?;
-    if res.rows_affected() == 0 {
-        return Err(ApiError::NotFound); // não é convidado desta reunião
-    }
-
-    // Sair da quarentena desta reunião — respondeu.
-    sqlx::query("DELETE FROM meet_quarantine WHERE meeting_id = $1 AND user_id = $2")
-        .bind(id)
-        .bind(auth.user_id)
-        .execute(&state.db)
-        .await?;
-
-    // Notificar o anfitrião da recusa (tempo real, se online).
-    if req.status == "declined" {
-        if let Some((owner, title)) = sqlx::query_as::<_, (Uuid, String)>(
-            "SELECT owner_id, title FROM meetings WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?
-        {
-            let me = crate::users::fetch_public(&state.db, auth.user_id).await?;
-            state.presence.notify(
-                owner,
-                crate::presence::CallServerMsg::MeetingDeclined {
-                    meeting_id: id,
-                    meeting_title: title,
-                    by_id: auth.user_id,
-                    by_name: me.username,
-                    reason: reason.to_string(),
-                },
-            );
-        }
-    }
-
-    let me = PgMeetingReader::new(state.db.clone())
-        .invitees(id, Some(auth.user_id))
-        .await?
-        .pop()
-        .map(invitee_dto)
-        .ok_or(ApiError::NotFound)?;
-    Ok(Json(me))
+    let mine = invitations(&state).respond(auth.user_id, id, req).await?;
+    Ok(Json(mine))
 }
 
 // ---------- analytics de quarentena ----------

@@ -606,33 +606,7 @@ struct PorResumir {
     transcript: String,
 }
 
-/// **Enfileira** o resumo. Chama-se na transacção de quem grava a ata, para que
-/// a ata e o pedido de resumo nasçam juntos.
-///
-/// `WHERE … mom_running_at IS NULL OR stale`: é a outra metade da correcção —
-/// sem isto, chamar duas vezes quase ao mesmo tempo (o botão manual "Guardar
-/// acta" e o `beforeunload`, por exemplo) reabria a reivindicação ZERANDO
-/// `mom_attempts` mesmo que um worker já tivesse a reunião a meio da chamada
-/// ao Ollama. Enquanto a reivindicação em curso não estiver "stale" (mesmo
-/// tecto de [`FILA_MOM`]), esta chamada não mexe em nada: a reivindicação a
-/// decorrer já vai escrever o resultado, e nada se perde — `mom_queued_at` já
-/// cá estava de uma chamada anterior. Uma reivindicação REALMENTE morta
-/// continua a destrancar-se sozinha, aqui como no `ready_when`.
-pub(crate) async fn enqueue_mom_summary(
-    conn: &mut sqlx::PgConnection,
-    meeting_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE meetings
-            SET mom_queued_at = now(), mom_attempts = 0, mom_next_attempt_at = NULL
-          WHERE id = $1
-            AND (mom_running_at IS NULL OR mom_running_at < now() - interval '660 seconds')",
-    )
-    .bind(meeting_id)
-    .execute(conn)
-    .await?;
-    Ok(())
-}
+pub(crate) use delonix_meet_store::scheduling::minutes::enqueue_mom_summary;
 
 /// Uma volta da fila: reivindica até duas reuniões e resume-as. Devolve quantas.
 pub async fn mom_summary_due(state: &Arc<AppState>) -> Result<usize, sqlx::Error> {

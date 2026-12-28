@@ -14,6 +14,7 @@
 
 pub mod agenda;
 pub mod api_key;
+pub mod availability;
 pub mod bulk;
 pub mod caller;
 pub mod department;
@@ -25,6 +26,10 @@ pub mod entry_rules;
 pub mod import;
 pub mod invitation;
 pub mod live_page;
+pub mod meeting_change;
+pub mod meeting_invitation;
+pub mod meeting_minutes;
+pub mod meeting_options;
 pub mod meeting_reading;
 pub mod member;
 pub mod mfa;
