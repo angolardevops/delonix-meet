@@ -3399,73 +3399,91 @@ pub(crate) async fn owner_missing(db: &sqlx::PgPool, org_id: Uuid) -> Result<boo
     .await?)
 }
 
-/// Resumo de lugares (ADR-0008 §7).
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-pub struct SeatSummary {
-    /// Tecto do operador; `null` = sem tecto.
-    pub limit: Option<i64>,
-    /// Pessoas activas que ocupam lugar (sem o utilizador de serviço nem convidados externos).
-    pub used: i64,
-    pub available: Option<i64>,
-    /// Ocupantes com entrada desde o início do mês (fuso `Africa/Luanda`).
-    pub active_this_month: i64,
-    /// Dias usados para `inactive`.
-    pub inactive_days: i64,
-    /// Ocupantes sem entrar há `inactive_days` (inclui quem nunca entrou e existe há mais do que isso).
-    pub inactive: i64,
-    pub owner_missing: bool,
+/// Os lugares da organização, medidos nas pertenças activas.
+pub(crate) struct PgSeats(pub sqlx::PgPool);
+
+impl PgSeats {
+    async fn measure(
+        &self,
+        org_id: Uuid,
+        inactive_days: i64,
+    ) -> Result<delonix_meet_domain::organization::seats::SeatUsage, ApiError> {
+        let mut tx = self.0.begin().await?;
+        let (used, limit) = seat_usage_tx(&mut tx, org_id, false).await?;
+        let (active_this_month, inactive): (i64, i64) = sqlx::query_as(&format!(
+            "SELECT
+                COUNT(*) FILTER (WHERE su.last_access_at >=
+                     (date_trunc('month', now() AT TIME ZONE 'Africa/Luanda') AT TIME ZONE 'Africa/Luanda')),
+                COUNT(*) FILTER (WHERE COALESCE(su.last_access_at, m.created_at) < now() - make_interval(days => $3))
+               FROM org_members m {SEAT_JOIN}
+              WHERE m.org_id = $1 AND {SEAT_OCCUPIED}"
+        ))
+        .bind(org_id)
+        .bind(SERVICE_ACCOUNT_EMAIL)
+        .bind(inactive_days as i32)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(delonix_meet_domain::organization::seats::SeatUsage {
+            limit,
+            used,
+            active_this_month,
+            inactive,
+            owner_missing: owner_missing(&self.0, org_id).await?,
+        })
+    }
+
+    async fn archive_inactive(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        actor: Uuid,
+    ) -> Result<bool, ApiError> {
+        let mut tx = self.0.begin().await?;
+        let changed = archive_member_tx(&mut tx, org_id, user_id, "inactive", Some(actor)).await?;
+        tx.commit().await.map_err(map_member_write_error)?;
+        Ok(changed)
+    }
 }
 
-pub(crate) async fn seat_summary(
-    state: &AppState,
-    org_id: Uuid,
-    inactive_days: i64,
-) -> Result<SeatSummary, ApiError> {
-    let mut tx = state.db.begin().await?;
-    let (used, limit) = seat_usage_tx(&mut tx, org_id, false).await?;
-    let (active_this_month, inactive): (i64, i64) = sqlx::query_as(&format!(
-        "SELECT
-            COUNT(*) FILTER (WHERE su.last_access_at >=
-                 (date_trunc('month', now() AT TIME ZONE 'Africa/Luanda') AT TIME ZONE 'Africa/Luanda')),
-            COUNT(*) FILTER (WHERE COALESCE(su.last_access_at, m.created_at) < now() - make_interval(days => $3))
-           FROM org_members m {SEAT_JOIN}
-          WHERE m.org_id = $1 AND {SEAT_OCCUPIED}"
-    ))
-    .bind(org_id)
-    .bind(SERVICE_ACCOUNT_EMAIL)
-    .bind(inactive_days as i32)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(SeatSummary {
-        limit,
-        used,
-        available: delonix_meet_domain::organization::seats::remaining(used, limit),
-        active_this_month,
-        inactive_days,
-        inactive,
-        owner_missing: owner_missing(&state.db, org_id).await?,
-    })
-}
+#[async_trait::async_trait]
+impl delonix_meet_domain::organization::seats::SeatRepository for PgSeats {
+    async fn usage(
+        &self,
+        org_id: Uuid,
+        inactive_days: i64,
+    ) -> Result<delonix_meet_domain::organization::seats::SeatUsage, DomainError> {
+        self.measure(org_id, inactive_days)
+            .await
+            .map_err(crate::sessions::to_domain)
+    }
 
-/// Ocupantes inactivos há `days` (candidatos a «libertar lugares»), sem donos.
-pub(crate) async fn inactive_occupants(
-    db: &sqlx::PgPool,
-    org_id: Uuid,
-    days: i64,
-) -> Result<Vec<Uuid>, ApiError> {
-    Ok(sqlx::query_scalar(&format!(
-        "SELECT m.user_id FROM org_members m {SEAT_JOIN}
-          WHERE m.org_id = $1 AND {SEAT_OCCUPIED}
-            AND sr.system_key IS DISTINCT FROM 'owner'
-            AND COALESCE(su.last_access_at, m.created_at) < now() - make_interval(days => $3)
-          ORDER BY su.last_access_at NULLS FIRST, m.user_id"
-    ))
-    .bind(org_id)
-    .bind(SERVICE_ACCOUNT_EMAIL)
-    .bind(days as i32)
-    .fetch_all(db)
-    .await?)
+    async fn inactive_occupants(&self, org_id: Uuid, days: i64) -> Result<Vec<Uuid>, DomainError> {
+        sqlx::query_scalar(&format!(
+            "SELECT m.user_id FROM org_members m {SEAT_JOIN}
+              WHERE m.org_id = $1 AND {SEAT_OCCUPIED}
+                AND sr.system_key IS DISTINCT FROM 'owner'
+                AND COALESCE(su.last_access_at, m.created_at) < now() - make_interval(days => $3)
+              ORDER BY su.last_access_at NULLS FIRST, m.user_id"
+        ))
+        .bind(org_id)
+        .bind(SERVICE_ACCOUNT_EMAIL)
+        .bind(days as i32)
+        .fetch_all(&self.0)
+        .await
+        .map_err(DomainError::internal)
+    }
+
+    async fn suspend_inactive(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        actor: Uuid,
+    ) -> Result<bool, DomainError> {
+        self.archive_inactive(org_id, user_id, actor)
+            .await
+            .map_err(crate::sessions::to_domain)
+    }
 }
 
 /// Convidados externos cujo acesso expirou → arquivados com `guest_expired`.

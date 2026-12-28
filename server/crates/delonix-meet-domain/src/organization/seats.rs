@@ -5,7 +5,33 @@
 //! O tecto é `organizations.max_seats`; `None` = sem tecto. O utilizador de
 //! serviço e o `external_guest` não ocupam lugar.
 
+use async_trait::async_trait;
 use delonix_meet_core::DomainError;
+use uuid::Uuid;
+
+/// O uso dos lugares, medido.
+#[derive(Debug, Clone, Default)]
+pub struct SeatUsage {
+    pub limit: Option<i64>,
+    pub used: i64,
+    pub active_this_month: i64,
+    pub inactive: i64,
+    pub owner_missing: bool,
+}
+
+#[async_trait]
+pub trait SeatRepository: Send + Sync {
+    async fn usage(&self, org_id: Uuid, inactive_days: i64) -> Result<SeatUsage, DomainError>;
+    /// Quem ocupa lugar e não entra há `days`. Nunca um Proprietário.
+    async fn inactive_occupants(&self, org_id: Uuid, days: i64) -> Result<Vec<Uuid>, DomainError>;
+    /// Suspende por inactividade. `false`: já não estava activo.
+    async fn suspend_inactive(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        actor: Uuid,
+    ) -> Result<bool, DomainError>;
+}
 
 /// Lugares ainda livres. `None` = sem tecto; nunca negativo.
 pub fn remaining(used: i64, limit: Option<i64>) -> Option<i64> {
