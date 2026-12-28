@@ -568,6 +568,27 @@ mod tests {
         let none = s.list(&who, other, InvitationQuery::default()).await;
         assert!(none.ok().unwrap().items.is_empty());
     }
+
+    #[tokio::test]
+    async fn a_department_manager_keeps_invitations_in_the_department() {
+        use crate::bulk::InvitationActions;
+        use delonix_meet_domain::organization::bulk::BulkAction::ChangeDepartment;
+        let (s, who, row) = fixture();
+        let (own, other) = (row.department_id, Some(Uuid::new_v4()));
+        for to in [other, None] {
+            let moved = s.act(&who, own, ChangeDepartment(to), row.id).await;
+            assert_eq!(moved.err().unwrap().code, "authz.missing_capability");
+        }
+        assert!(s
+            .act(&who, own, ChangeDepartment(own), row.id)
+            .await
+            .is_ok());
+        for to in [other, None] {
+            let moved = s.act(&who, None, ChangeDepartment(to), row.id).await;
+            assert!(moved.is_ok());
+        }
+    }
+
     fn ask(email: &str) -> CreateInvitationReq {
         CreateInvitationReq {
             email: email.into(),

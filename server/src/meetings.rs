@@ -7,7 +7,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use delonix_meet_application::agenda::AgendaService;
 use delonix_meet_application::availability::{ensure_room_is_free, AvailabilityService};
 use delonix_meet_application::meeting_change::MeetingChangeService;
@@ -26,6 +26,7 @@ use delonix_meet_domain::scheduling::invitation::{external_emails, InvitationNot
 use delonix_meet_domain::scheduling::meeting_change::MeetingChangeNotices;
 use delonix_meet_domain::scheduling::meeting_start::{MeetingRooms, StartSignal};
 use delonix_meet_domain::scheduling::minutes::Redactor;
+use delonix_meet_domain::scheduling::recurrence::Rule;
 use delonix_meet_domain::scheduling::session_options::Options;
 use delonix_meet_facade::agenda::Agenda;
 pub use delonix_meet_facade::agenda::MeetingItem;
@@ -1873,61 +1874,60 @@ pub async fn quarantine_analytics(
 
 // ─── Recorrência ─────────────────────────────────────────────────────────────
 
-/// Gera instâncias filhas para uma reunião recorrente.
-/// Produz ocorrências de agora até 6 meses no futuro.
+/// Gera as instâncias que faltam a uma reunião recorrente, até 6 meses no
+/// futuro. Uma falha não derruba quem chama: a passagem diária volta a tentar.
 pub async fn generate_instances(db: &sqlx::PgPool, parent: &Meeting, invitee_ids: &[Uuid]) {
-    let freq = match parent.recurrence_freq.as_deref() {
-        Some(f) => f,
-        None => return,
+    if let Err(e) = write_missing_instances(db, parent, invitee_ids).await {
+        tracing::warn!(meeting_id = %parent.id, error = %e, "série: instâncias por gerar");
+    }
+}
+
+async fn write_missing_instances(
+    db: &sqlx::PgPool,
+    parent: &Meeting,
+    invitee_ids: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    let Some(freq) = parent.recurrence_freq.as_deref() else {
+        return Ok(());
+    };
+    let rule = Rule {
+        freq,
+        interval: parent.recurrence_interval,
+        until: parent.recurrence_until,
+        count: parent.recurrence_count,
+        byday: parent.recurrence_byday.as_deref(),
     };
     let horizon = Utc::now() + ChronoDuration::days(183);
-    let byday: Vec<&str> = parent
-        .recurrence_byday
-        .as_deref()
-        .unwrap_or("MON,TUE,WED,THU,FRI")
-        .split(',')
-        .collect();
-    let interval = parent.recurrence_interval.max(1) as i64;
+    let occurrences = rule.occurrences(parent.starts_at, horizon);
 
-    let mut occurs: Vec<DateTime<Utc>> = Vec::new();
-    let mut cursor = parent.starts_at;
-
-    // Avança cursor para a próxima ocorrência após o pai.
-    loop {
-        cursor = next_occurrence(cursor, freq, interval, &byday);
-        if parent
-            .recurrence_until
-            .is_some_and(|u| cursor.date_naive() > u)
-        {
-            break;
-        }
-        if cursor > horizon {
-            break;
-        }
-        if let Some(max) = parent.recurrence_count {
-            if occurs.len() as i16 >= max - 1 {
-                // -1 porque o pai conta como a 1ª ocorrência
-                occurs.push(cursor);
-                break;
-            }
-        }
-        occurs.push(cursor);
-    }
-
-    for ts in occurs {
-        let child_id: Option<(Uuid,)> = sqlx::query_as(
+    let mut tx = db.begin().await?;
+    // A mãe fica trancada: duas réplicas a arrancar ao mesmo tempo geravam a
+    // série duas vezes. Nada na base impede duas instâncias à mesma hora.
+    sqlx::query("SELECT 1 FROM meetings WHERE id = $1 FOR UPDATE")
+        .bind(parent.id)
+        .execute(&mut *tx)
+        .await?;
+    // Só o que vem DEPOIS da última que já existe: gerar tudo outra vez
+    // duplicava a série em cada passagem, e trazia de volta a ocorrência que o
+    // anfitrião cancelou.
+    let last: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT max(starts_at) FROM meetings WHERE recurrence_parent_id = $1")
+            .bind(parent.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    for starts_at in occurrences.into_iter().filter(|t| Some(*t) > last) {
+        let child_id: Uuid = sqlx::query_scalar(
             "INSERT INTO meetings (owner_id, title, description, kind, starts_at, duration_min, room_ref,
                                    recurrence_freq, recurrence_interval, recurrence_until, recurrence_count,
                                    recurrence_byday, recurrence_parent_id, org_id, room_code)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-             ON CONFLICT DO NOTHING
              RETURNING id",
         )
         .bind(parent.owner_id)
         .bind(&parent.title)
         .bind(&parent.description)
         .bind(&parent.kind)
-        .bind(ts)
+        .bind(starts_at)
         .bind(parent.duration_min)
         .bind(parent.room_ref)
         .bind(&parent.recurrence_freq)
@@ -1945,77 +1945,28 @@ pub async fn generate_instances(db: &sqlx::PgPool, parent: &Meeting, invitee_ids
         // Quem desempata a ocorrência que acabou é o `started_at`
         // (`on_room_emptied`).
         .bind(&parent.room_code)
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten();
-
-        if let Some((child_id,)) = child_id {
-            for uid in invitee_ids {
-                let _ = sqlx::query(
-                    "INSERT INTO meeting_invitees (meeting_id, user_id) VALUES ($1, $2)
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(child_id)
-                .bind(uid)
-                .execute(db)
-                .await;
-            }
-        }
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO meeting_invitees (meeting_id, user_id)
+             SELECT $1, u FROM unnest($2::uuid[]) u ON CONFLICT DO NOTHING",
+        )
+        .bind(child_id)
+        .bind(invitee_ids)
+        .execute(&mut *tx)
+        .await?;
     }
     // As ocorrências herdam as opções de sessão da reunião-mãe.
-    let _ = sqlx::query(
+    sqlx::query(
         "UPDATE meetings c SET format = p.format, waiting_room = p.waiting_room,
                 auto_record = p.auto_record, record_quality = p.record_quality
          FROM meetings p
          WHERE p.id = $1 AND c.recurrence_parent_id = p.id",
     )
     .bind(parent.id)
-    .execute(db)
-    .await;
-}
-
-fn next_occurrence(
-    from: DateTime<Utc>,
-    freq: &str,
-    interval: i64,
-    byday: &[&str],
-) -> DateTime<Utc> {
-    match freq {
-        "daily" => from + ChronoDuration::days(interval),
-        "monthly" => {
-            let y = from.year();
-            let m = from.month() as i64 + interval;
-            let (ny, nm) = ((y as i64 + (m - 1) / 12) as i32, ((m - 1) % 12 + 1) as u32);
-            let day = from.day().min(days_in_month(ny, nm));
-            from.with_year(ny)
-                .and_then(|d| d.with_month(nm))
-                .and_then(|d| d.with_day(day))
-                .unwrap_or(from)
-        }
-        "yearly" => from
-            .with_year(from.year() + interval as i32)
-            .unwrap_or(from),
-        "weekly" => {
-            // Avança dia a dia até encontrar o próximo dia permitido
-            let day_names = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
-            let mut next = from + ChronoDuration::days(1);
-            // Limite de 7*interval dias para não entrar em loop infinito
-            let max = 7 * interval + 1;
-            let mut tried = 0i64;
-            while tried < max {
-                let wd = next.weekday().number_from_monday() as usize - 1;
-                if byday.contains(&day_names[wd]) {
-                    return next;
-                }
-                next += ChronoDuration::days(1);
-                tried += 1;
-                // Quando completamos N semanas, só voltamos se passámos N semanas completas
-            }
-            next
-        }
-        _ => from + ChronoDuration::days(1),
-    }
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 /// Cron diário: para cada reunião recorrente (pai) ainda ativa, garante que
@@ -2059,18 +2010,6 @@ pub async fn extend_recurrence_horizon(db: &sqlx::PgPool) {
 
         generate_instances(db, &parent, &invitees).await;
     }
-}
-
-fn days_in_month(year: i32, month: u32) -> u32 {
-    let next_month = if month == 12 {
-        NaiveDate::from_ymd_opt(year + 1, 1, 1)
-    } else {
-        NaiveDate::from_ymd_opt(year, month + 1, 1)
-    };
-    next_month
-        .and_then(|d| d.pred_opt())
-        .map(|d| d.day())
-        .unwrap_or(30)
 }
 
 // ─── Auto-ring de reuniões agendadas ─────────────────────────────────────────
