@@ -77,6 +77,11 @@ pub struct Claims {
     /// conta e entrou pelo link sem convite — e esse pode receber papéis.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub guest: bool,
+    /// Room token: emitido por bilhete para a sala embebida (`entry.rs`). É o
+    /// único token de sala que abre rotas `/api`, e só as DAQUELA sala que
+    /// levam `entry::RoomCaller`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub embed: bool,
 }
 
 /// Valor de `Claims::origin` de quem entrou pelo link (com ou sem conta).
@@ -159,6 +164,7 @@ pub fn access_token(state: &AppState, user_id: Uuid, sid: Uuid) -> Result<String
             wr: None,
             sid: Some(sid),
             guest: false,
+            embed: false,
         },
     )
 }
@@ -823,6 +829,7 @@ fn mfa_challenge_token(state: &AppState, user_id: Uuid) -> Result<String, ApiErr
             wr: None,
             sid: None,
             guest: false,
+            embed: false,
         },
     )
 }
@@ -2119,6 +2126,7 @@ mod tests {
                 wr: None,
                 sid: None,
                 guest: false,
+                embed: false,
             },
         )
         .unwrap();
@@ -2154,6 +2162,7 @@ mod tests {
                 wr: None,
                 sid: None,
                 guest: false,
+                embed: false,
             },
         )
         .unwrap();

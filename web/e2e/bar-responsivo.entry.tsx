@@ -11,6 +11,8 @@ import type { LocalMedia } from '../src/room/useLocalMedia'
 import type { Layout } from '../src/room/useLayout'
 
 const nada = () => {}
+// `?cheia`: tudo ligado ao mesmo tempo, que é quando a barra é mais larga.
+const cheia = location.search === '?cheia'
 const media = {
   micOn: true,
   camOn: true,
@@ -63,18 +65,18 @@ createRoot(document.getElementById('barra')!).render(
     onReturnToMain={nada}
     breakoutEndsAt={Math.floor(Date.now() / 1000) + 600}
     timerEndsAt={Math.floor(Date.now() / 1000) + 300}
-    ccOn={false}
+    ccOn={cheia}
     onToggleCc={nada}
     onReaction={nada}
-    sharing={false}
+    sharing={cheia}
     shareNeedsPermission={false}
     onShare={nada}
-    handRaised={false}
+    handRaised={cheia}
     onToggleHand={nada}
-    recording={false}
+    recording={cheia}
     recBusy={false}
     onToggleRecording={nada}
-    wbOpen={false}
+    wbOpen={cheia}
     onToggleWhiteboard={nada}
     transcribing
     unreadChat={12}

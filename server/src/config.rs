@@ -98,6 +98,11 @@ pub struct Config {
     /// exactos, nunca redes. O host de `PLATFORM_ODOO_URL` entra sozinho (ver
     /// `net_guard`).
     pub outbound_allow_hosts: Vec<String>,
+    /// Origens que podem mostrar a sala em `/embed` (`EMBED_ORIGINS`, separadas
+    /// por vírgula, exactas: `https://360.exemplo.ao`). Vazio (omissão) =>
+    /// ninguém embebe e nenhum bilhete de entrada se emite. O resto da web
+    /// recusa sempre ser embebido.
+    pub embed_origins: Vec<String>,
     pub cookie_secure: bool,
     /// Segredo partilhado que a camada de media (FreeSWITCH/provider) usa para
     /// chamar a API interna de IVR. Vazio => API interna de voz DESATIVADA.
@@ -516,6 +521,70 @@ impl Source<'_> {
     }
 }
 
+/// Um modelo que o Ollama local só encaminha para a nuvem dele (`:cloud`, `-cloud`).
+fn modelo_fora_da_instalacao(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.ends_with(":cloud") || m.ends_with("-cloud")
+}
+
+/// O serviço de IA em `url` é desta instalação: um endereço ou um nome da rede
+/// privada, ou um servidor que o operador escreveu em `AI_HOSTS`. O que se diz
+/// numa reunião não vai para o servidor de outra empresa.
+fn servico_da_instalacao(url: &str, nomeados: &[String]) -> Result<(), String> {
+    use std::net::IpAddr;
+    fn privado(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => v4.is_loopback() || v4.is_private(),
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => privado(v4.into()),
+                None => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+            },
+        }
+    }
+    let lido = reqwest::Url::parse(url).map_err(|e| format!("«{url}» não é um endereço: {e}"))?;
+    let host = lido
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let da_rede = match host.parse::<IpAddr>() {
+        Ok(ip) => privado(ip),
+        // Um nome sem ponto é um serviço da mesma rede (compose, Kubernetes).
+        Err(_) => {
+            (!host.is_empty() && !host.contains('.'))
+                || [".localhost", ".local", ".internal", ".lan", ".svc"]
+                    .iter()
+                    .any(|s| host.ends_with(s))
+        }
+    };
+    if da_rede || nomeados.iter().any(|n| n.eq_ignore_ascii_case(&host)) {
+        return Ok(());
+    }
+    Err(format!(
+        "«{host}» não está na rede privada. Se for um servidor desta instalação, escreve-o em AI_HOSTS"
+    ))
+}
+
+/// Uma origem que pode embeber: exacta, sem caminho nem `*`, e `https` — a
+/// excepção é a própria máquina, para desenvolver. Vai parar a um cabeçalho,
+/// por isso tem de ser igual ao que o browser escreve.
+fn origem_de_embeber(o: &str) -> Result<(), String> {
+    let u = reqwest::Url::parse(o).map_err(|e| format!("«{o}» não é uma origem: {e}"))?;
+    if u.origin().ascii_serialization() != o {
+        return Err(format!(
+            "«{o}» tem de ser só a origem, como {}",
+            u.origin().ascii_serialization()
+        ));
+    }
+    let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if u.scheme() == "https" || (u.scheme() == "http" && local) {
+        Ok(())
+    } else {
+        Err(format!("«{o}» tem de ser https"))
+    }
+}
+
 impl Config {
     pub fn from_env() -> Self {
         Self::from_source(&Source(&|k| env::var(k).ok()))
@@ -585,6 +654,35 @@ impl Config {
         let ollama_model_summary = src
             .var("OLLAMA_MODEL_SUMMARY")
             .unwrap_or_else(|_| "qwen2.5:1.5b".into());
+        // Um modelo `…-cloud` do Ollama tem endereço local e corre nos servidores
+        // da Ollama: o texto da reunião saía da instalação sem ninguém dar conta.
+        for nome in [
+            "OLLAMA_MODEL_SUMMARY",
+            "OLLAMA_MODEL_TRANSLATE",
+            "OLLAMA_MODEL_STUDIO",
+        ] {
+            if let Some(m) = opt(nome).filter(|m| modelo_fora_da_instalacao(m)) {
+                panic!("{nome}: «{m}» corre nos servidores da Ollama, não nesta instalação");
+            }
+        }
+        // As atas, as legendas e a dobragem mandam para aqui o que se disse.
+        let ai_hosts: Vec<String> = opt("AI_HOSTS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+            .collect();
+        for nome in ["OLLAMA_URL", "TTS_URL"] {
+            if let Some(Err(porque)) = opt(nome).map(|u| servico_da_instalacao(&u, &ai_hosts)) {
+                panic!("{nome}: {porque}");
+            }
+        }
+        let embed_origins = csv_env(src, "EMBED_ORIGINS");
+        for o in &embed_origins {
+            if let Err(porque) = origem_de_embeber(o) {
+                panic!("EMBED_ORIGINS: {porque}");
+            }
+        }
         // Os dois tectos da admissão (ADR-0017). O que impede «sem tecto» é o
         // do NÓ: por ADR-0001 todos os pares de uma sala são servidos pelo
         // MESMO pod, logo o pod É o limite da sala, e é ele que tem omissão.
@@ -608,6 +706,7 @@ impl Config {
                 n => Some(n as u32),
             },
             org_max_participants,
+            embed_origins,
             migrate_on_start: src.var("DELONIX_MIGRATE").ok().as_deref() != Some("0"),
             log_json: src.var("LOG_FORMAT").ok().as_deref() == Some("json"),
             internal_bind_addr: opt("INTERNAL_BIND_ADDR"),
@@ -1247,6 +1346,48 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn um_modelo_da_nuvem_do_ollama_nao_e_local() {
+        for m in ["gpt-oss:120b-cloud", "glm-5:cloud", " Qwen3:CLOUD "] {
+            assert!(super::modelo_fora_da_instalacao(m), "{m}");
+        }
+        for m in ["qwen2.5:1.5b", "llama3", "cloudy:7b"] {
+            assert!(!super::modelo_fora_da_instalacao(m), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_ia_so_corre_nesta_instalacao() {
+        let nomeado = ["ia.ngolacloud.ao".to_owned()];
+        for url in [
+            "http://127.0.0.1:11434",
+            "http://localhost:11434",
+            "http://ollama:11434",
+            "http://10.4.0.9:11434",
+            "http://[::1]:11434",
+            "http://host.docker.internal:11434",
+            "http://delonix-ollama.ngolacloud-meet.svc.cluster.local:11434",
+            "https://IA.ngolacloud.ao",
+        ] {
+            assert_eq!(super::servico_da_instalacao(url, &nomeado), Ok(()), "{url}");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "https://ollama.com",
+            "https://8.8.8.8",
+            "http://169.254.169.254",
+            "http://127.0.0.1:1@exemplo.com/",
+            "https://localhost.exemplo.com",
+            "https://outra.ngolacloud.ao",
+            "ollama:11434",
+        ] {
+            assert!(
+                super::servico_da_instalacao(url, &nomeado).is_err(),
+                "{url}"
+            );
+        }
+    }
+
     use super::*;
     use std::collections::HashMap;
 

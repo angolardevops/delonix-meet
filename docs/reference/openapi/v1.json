@@ -140,6 +140,49 @@
         ],
         "type": "object"
       },
+      "EntryTicketReq": {
+        "additionalProperties": false,
+        "properties": {
+          "email": {
+            "description": "A pessoa, pelo email. Tem de ser da organização da chave.",
+            "type": "string"
+          },
+          "name": {
+            "description": "O nome, para a conta que ainda não exista.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "origin": {
+            "description": "A origem da página que vai mostrar a sala (`https://360.exemplo.ao`).\nTem de estar em `EMBED_ORIGINS`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "email",
+          "origin"
+        ],
+        "type": "object"
+      },
+      "EntryTicketResp": {
+        "properties": {
+          "expires_in": {
+            "description": "Validade, em segundos.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "ticket": {
+            "description": "256 bits; serve uma vez.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket",
+          "expires_in"
+        ],
+        "type": "object"
+      },
       "ErrorBody": {
         "description": "Envelope de erro de todas as superfícies (ver `error.rs`).",
         "properties": {
@@ -461,6 +504,14 @@
       "V1MeetingNotes": {
         "description": "Ata e transcrição de uma reunião.",
         "properties": {
+          "ended_at": {
+            "description": "Quando a sala ficou vazia. `null`: a reunião ainda decorre, ou é de\nantes de isto se guardar.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -508,6 +559,14 @@
           "duration_min": {
             "format": "int32",
             "type": "integer"
+          },
+          "ended_at": {
+            "description": "Quando a sala ficou vazia; `null` enquanto a reunião decorre.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "format": {
             "description": "Opções de sessão (R184): `meeting|training|broadcast|hybrid`.",
@@ -1667,6 +1726,115 @@
           }
         ],
         "summary": "`POST /api/v1/rooms/{code}/bots` — gera um room_token para um bot headless.\nO token contorna a sala de espera.",
+        "tags": [
+          "v1"
+        ]
+      }
+    },
+    "/api/v1/rooms/{room_code}/entry-tickets": {
+      "post": {
+        "operationId": "issue",
+        "parameters": [
+          {
+            "description": "Código da sala.",
+            "in": "path",
+            "name": "room_code",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EntryTicketReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EntryTicketResp"
+                }
+              }
+            },
+            "description": ""
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "email inválido"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "chave ausente, inválida, revogada ou expirada"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "a chave não tem o escopo `entry:issue` (`api_key.scope_missing`), ou a origem não está em `EMBED_ORIGINS`"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "a sala não existe ou não é da organização da chave"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "a pessoa não é da organização, ou foi arquivada"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "limite por chave"
+          }
+        },
+        "security": [
+          {
+            "api_key": [
+              "entry:issue"
+            ]
+          }
+        ],
+        "summary": "`POST /api/v1/rooms/{code}/entry-tickets` — um bilhete para uma pessoa da\norganização entrar nesta sala, dentro da página de outro produto.",
         "tags": [
           "v1"
         ]

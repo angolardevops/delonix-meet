@@ -28,9 +28,18 @@ export interface AuthOk {
   user: User
 }
 
-let accessToken: string | null = localStorage.getItem('dx_access')
+/** Na sala embebida não há conta: a sessão que este browser tenha no Meet é de outra história. */
+const naSalaEmbebida = typeof location !== 'undefined' && location.pathname === '/embed'
+
+let accessToken: string | null = naSalaEmbebida ? null : localStorage.getItem('dx_access')
+
+/** O token da sala embebida (`embebida.ts`). Vive só em memória. */
+export function renovarComToken(token: string | null) {
+  accessToken = token
+}
 
 export function currentUser(): User | null {
+  if (naSalaEmbebida) return null
   const raw = localStorage.getItem('dx_user')
   return raw ? JSON.parse(raw) : null
 }
@@ -136,7 +145,7 @@ async function request<T>(path: string, options: RequestInit = {}, retry = true)
   if (accessToken) headers['Authorization'] = `Bearer ${accessToken}`
   const res = await fetch(path, { ...options, headers, credentials: 'same-origin' })
   // 401 + temos utilizador em sessão → tenta renovar via cookie de refresh.
-  if (res.status === 401 && retry && localStorage.getItem('dx_user')) {
+  if (res.status === 401 && retry && !naSalaEmbebida && localStorage.getItem('dx_user')) {
     await refreshSession()
     return request<T>(path, options, false)
   }
