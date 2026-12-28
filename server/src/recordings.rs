@@ -27,14 +27,20 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use delonix_meet_application::recording_notes::RecordingNotesService;
+use delonix_meet_application::recording_sharing::RecordingSharingService;
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::content::recording as rules;
 use delonix_meet_domain::content::recording_notes::{ensure_manager, RecordingAccess, Seen};
+use delonix_meet_domain::content::recording_sharing::{
+    LinkPasswords, Person, Showable, ShowingGate,
+};
 use delonix_meet_facade::recording_notes::{
     Chapter, ChapterPage, Comment, CommentPage, CreateChapterReq, CreateCommentReq, RecordingNotes,
     UpdateCommentReq,
 };
+pub use delonix_meet_facade::recording_sharing::{CreateLinkReq, ShareLink, ShareReq};
 use delonix_meet_store::content::recording_notes::{PgChapters, PgComments};
+use delonix_meet_store::content::recording_sharing::PgSharing;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
@@ -1384,14 +1390,6 @@ fn is_unsatisfiable(raw: &str, total: u64) -> bool {
     }
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-#[schema(as = RecordingShareReq)]
-pub struct ShareReq {
-    /// Utilizador com quem partilhar (só-leitura). Não é verificado que exista
-    /// nem que seja da mesma organização.
-    pub user_id: Uuid,
-}
-
 /// Partilha só-leitura de uma gravação com outro utilizador.
 /// Apenas quem fez o upload (o "dono") pode partilhar. Idempotente.
 ///
@@ -1418,36 +1416,15 @@ pub async fn share(
     Path(id): Path<Uuid>,
     Json(req): Json<ShareReq>,
 ) -> Result<Response, ApiError> {
-    let rec = owned_item(&state, id, auth.user_id).await?;
-    if req.user_id == auth.user_id {
-        return Err(ApiError::BadRequest("cannot share with yourself".into()));
-    }
-    // Antes era um 500 (chave estrangeira) para um id que não existe.
-    let target = crate::users::fetch_public(&state.db, req.user_id)
-        .await
-        .map_err(|_| ApiError::NotFound)?;
-    // O estado por último, como em `publish`: primeiro o pedido tem de estar
-    // bem formado e o destino existir.
-    rules::require_file(rec.processing_facts())?;
-    let res = sqlx::query(
-        "INSERT INTO recording_shares (recording_id, user_id, shared_by) VALUES ($1, $2, $3)
-         ON CONFLICT (recording_id, user_id) DO NOTHING",
-    )
-    .bind(id)
-    .bind(req.user_id)
-    .bind(auth.user_id)
-    .execute(&state.db)
-    .await?;
-    if res.rows_affected() == 0 {
-        return Ok(Json(target).into_response());
+    let service = sharing(&state);
+    let (person, new) = service.share(auth.user_id, id, req.user_id).await?;
+    let target = Json(public_user(person));
+    if !new {
+        return Ok(target.into_response());
     }
     let location = format!("/api/recordings/{id}/shares/{}", req.user_id);
-    Ok((
-        StatusCode::CREATED,
-        [(header::LOCATION, location)],
-        Json(target),
-    )
-        .into_response())
+    let headers = [(header::LOCATION, location)];
+    Ok((StatusCode::CREATED, headers, target).into_response())
 }
 
 /// Remove a partilha com um utilizador (só o dono).
@@ -1467,46 +1444,11 @@ pub async fn unshare(
     auth: AuthUser,
     Path((id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    owned_item(&state, id, auth.user_id).await?;
-    let res = sqlx::query("DELETE FROM recording_shares WHERE recording_id = $1 AND user_id = $2")
-        .bind(id)
-        .bind(user_id)
-        .execute(&state.db)
-        .await?;
-    if res.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
+    sharing(&state).unshare(auth.user_id, id, user_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------- Links públicos de partilha ----------
-
-/// Link público de uma gravação. O hash da password nunca sai.
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-#[schema(as = RecordingShareLink)]
-pub struct ShareLink {
-    pub id: Uuid,
-    pub recording_id: Uuid,
-    pub token: String,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-#[schema(as = RecordingLinkReq)]
-pub struct CreateLinkReq {
-    /// Password opcional; vazia = sem password.
-    #[serde(default)]
-    pub password: Option<String>,
-    #[serde(default)]
-    pub expires_at: Option<DateTime<Utc>>,
-}
-
-/// 128 bits do SO, em hexadecimal (32 caracteres — a mesma forma do UUID sem
-/// hífens que se usava antes, por isso os links já emitidos continuam válidos).
-fn gen_token() -> String {
-    delonix_meet_core::crypto::random_hex(16)
-}
 
 /// Cria (ou substitui) um link público de partilha. Substituir roda o token:
 /// o link anterior deixa de funcionar.
@@ -1533,48 +1475,8 @@ pub async fn create_link(
     Path(id): Path<Uuid>,
     Json(req): Json<CreateLinkReq>,
 ) -> Result<Json<ShareLink>, ApiError> {
-    let rec = owned_item(&state, id, auth.user_id).await?;
-    rules::require_file(rec.processing_facts())?;
-
-    let password_hash = if let Some(ref pw) = req.password {
-        if pw.is_empty() {
-            None
-        } else {
-            Some(crate::auth::hash_password(pw)?)
-        }
-    } else {
-        None
-    };
-
-    let token = gen_token();
-    let link: ShareLink = sqlx::query_as(
-        "INSERT INTO recording_share_links (recording_id, token, password_hash, expires_at, created_by)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (recording_id) DO UPDATE
-           SET token = EXCLUDED.token,
-               password_hash = EXCLUDED.password_hash,
-               expires_at = EXCLUDED.expires_at,
-               created_by = EXCLUDED.created_by,
-               created_at = now()
-         RETURNING id, recording_id, token, expires_at, created_at",
-    )
-    .bind(id)
-    .bind(&token)
-    .bind(&password_hash)
-    .bind(req.expires_at)
-    .bind(auth.user_id)
-    .fetch_one(&state.db)
-    .await?;
-
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "recording.link_created",
-        &id.to_string(),
-    )
-    .await;
-    Ok(Json(link))
+    let service = sharing(&state);
+    Ok(Json(service.replace_link(auth.user_id, id, &req).await?))
 }
 
 /// Devolve o link público existente de uma gravação (sem expor password_hash).
@@ -1594,15 +1496,7 @@ pub async fn get_link(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Option<ShareLink>>, ApiError> {
-    owned_item(&state, id, auth.user_id).await?;
-    let link: Option<ShareLink> = sqlx::query_as(
-        "SELECT id, recording_id, token, expires_at, created_at
-         FROM recording_share_links WHERE recording_id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?;
-    Ok(Json(link))
+    Ok(Json(sharing(&state).link(auth.user_id, id).await?))
 }
 
 /// Revoga o link público de partilha. Idempotente.
@@ -1622,22 +1516,7 @@ pub async fn revoke_link(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    owned_item(&state, id, auth.user_id).await?;
-    let res = sqlx::query("DELETE FROM recording_share_links WHERE recording_id = $1")
-        .bind(id)
-        .execute(&state.db)
-        .await?;
-    if res.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "recording.link_revoked",
-        &id.to_string(),
-    )
-    .await;
+    sharing(&state).revoke_link(auth.user_id, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1899,18 +1778,8 @@ pub async fn shares(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<UserPublic>>, ApiError> {
-    owned_item(&state, id, auth.user_id).await?;
-    let users = sqlx::query_as::<_, UserPublic>(
-        // `locale` é campo de `UserPublic` — sem ele, sempre 500 (ver users::search).
-        "SELECT u.id, u.email, u.username, u.created_at, COALESCE(u.locale, 'pt') AS locale
-         FROM recording_shares s
-         JOIN users u ON u.id = s.user_id
-         WHERE s.recording_id = $1 ORDER BY u.username",
-    )
-    .bind(id)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(users))
+    let people = sharing(&state).shared_with(auth.user_id, id).await?;
+    Ok(Json(people.into_iter().map(public_user).collect()))
 }
 
 // ---------- Metadados (G4) ----------
@@ -2049,6 +1918,45 @@ impl RecordingAccess for Gate<'_> {
             duration_ms: r.duration_ms,
             can_manage: r.facts().can_manage(),
         }))
+    }
+}
+
+#[async_trait::async_trait]
+impl ShowingGate for Gate<'_> {
+    async fn showable(&self, recording_id: Uuid, user_id: Uuid) -> Result<Showable, DomainError> {
+        let row = owned_item(self.0, recording_id, user_id).await;
+        let row = row.map_err(crate::sessions::to_domain)?;
+        Ok(Showable { status: row.status })
+    }
+}
+
+/// A mesma guarda das palavras-passe das contas.
+struct AccountHashing;
+
+impl LinkPasswords for AccountHashing {
+    fn hash(&self, password: &str) -> Result<String, DomainError> {
+        crate::auth::hash_password(password).map_err(crate::sessions::to_domain)
+    }
+}
+
+fn sharing(
+    state: &AppState,
+) -> RecordingSharingService<Gate<'_>, PgSharing, AccountHashing, AuditTrail> {
+    RecordingSharingService {
+        gate: Gate(state),
+        repository: PgSharing::new(state.db.clone()),
+        passwords: AccountHashing,
+        audit: AuditTrail::new(state.db.clone()),
+    }
+}
+
+fn public_user(p: Person) -> UserPublic {
+    UserPublic {
+        id: p.id,
+        email: p.email,
+        username: p.username,
+        created_at: p.created_at,
+        locale: p.locale,
     }
 }
 
