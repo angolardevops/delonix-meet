@@ -43,7 +43,8 @@ src/telephony_fs_xml.rs | execute_on_answer=record_session ${recordings_dir}/del
 
 # ---- Noutra árvore ----
 src/data_exports.rs | {id}.zip | fora-do-recordings-dir | Exportação de dados pessoais, no `data_exports_dir`.
-src/data_exports.rs | transcripts/{rid}.txt | fora-do-recordings-dir | Entrada DENTRO do zip da exportação, não um caminho no disco.
+crates/delonix-meet-domain/src/identity/data_export.rs | transcripts/{}.txt | fora-do-recordings-dir | Entrada DENTRO do zip da exportação, não um caminho no disco.
+crates/delonix-meet-domain/src/identity/data_export.rs | transcripts/{id}.txt | fixture | A mesma entrada, no teste do conteúdo do zip.
 src/broadcast.rs | {k}.bin | fora-do-recordings-dir | Chave de directo, no directório de segredos.
 src/broadcast.rs | {k}.marca | fora-do-recordings-dir | Marca de uma chave de directo, idem.
 src/broadcast.rs | {chave_b}.bin | fixture | Caso de teste do directório de chaves.
@@ -52,9 +53,15 @@ src/broadcast.rs | {bom}.bin | fixture | Caso de teste do directório de chaves.
 # ---- Texto, não caminhos ----
 src/recordings.rs | {}-{stamp}.webm | nome-de-exibicao | O `recordings.filename` que o utilizador vê na biblioteca. O caminho no disco é `{id}.webm` e vem do `composed_path`.
 src/recorder.rs | Reunião {code} — servidor — {stamp}.webm | nome-de-exibicao | Idem, para a gravação de servidor.
-src/transcription.rs | {id}.webm | nome-de-exibicao | O NOME que vai no trabalho de transcrição (`media_file`), para o worker o pedir pela rota. Leitor, não produtor.
+crates/delonix-meet-domain/src/content/transcription.rs | {}.webm | nome-de-exibicao | O NOME que vai no trabalho de transcrição (`media_file`), para o worker o pedir pela rota. Leitor, não produtor.
+
+src/recording_clips.rs | {}.webm | nome-de-exibicao | O nome com que o browser guarda o recorte que se descarrega, a partir do título que lhe deram.
+crates/delonix-meet-store/src/content/recording_clips.rs | clip-{}.webm | nome-de-exibicao | O nome gravado na linha do recorte. O ficheiro escreve-o e regista-o o `src/recording_clips.rs`.
+crates/delonix-meet-domain/src/content/live_page.rs | seg_{n}.ts | fora-do-recordings-dir | Segmento HLS de um directo, na pasta do directo.
 
 # ---- Testes ----
+src/sms_smpp.rs | delonix-smpps-test-ca-{}.pem | fixture | Certificado temporário do teste do SMPP cifrado.
+crates/delonix-meet-domain/src/organization/entry_rules.rs | d{i}.ao | fixture | Um domínio de internet num teste, não um ficheiro.
 src/recording_artifacts.rs | {id}.webm | fixture | O teste que exige que `canonicos` e `composed_path` não divirjam.
 src/recording_artifacts.rs | {id}.jpg | fixture | Idem, para a miniatura.
 src/recorder.rs | iso-{rec} | fixture | Raiz temporária dos testes da gravação ISO.
