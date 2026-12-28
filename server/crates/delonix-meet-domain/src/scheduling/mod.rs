@@ -3,4 +3,5 @@
 //! `meetings.rs` até à fatia D do ADR-0006.
 
 pub mod calendar;
+pub mod meeting_reading;
 pub mod search;
