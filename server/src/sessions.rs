@@ -73,6 +73,12 @@ pub(crate) fn to_domain(e: ApiError) -> DomainError {
             "auth.unauthenticated",
             "unauthorized",
         ),
+        ApiError::BadRequest(m) => DomainError::invalid("invalid_argument", m),
+        ApiError::NotFound => DomainError::new(ErrorKind::NotFound, "not_found", "not found"),
+        ApiError::Forbidden => {
+            DomainError::forbidden("permission_denied").with_message("forbidden")
+        }
+        ApiError::Conflict(m) => DomainError::conflict("conflict", m),
         other => DomainError::internal(format!("{other:?}")),
     }
 }

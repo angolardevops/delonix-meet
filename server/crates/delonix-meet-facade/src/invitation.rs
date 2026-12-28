@@ -63,10 +63,45 @@ pub struct InvitationPage {
     pub next_page_token: Option<String>,
 }
 
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct CreateInvitationReq {
+    pub email: String,
+    pub role_id: Uuid,
+    #[serde(default)]
+    pub department_id: Option<Uuid>,
+    /// `link` (omissão) | `code`.
+    #[serde(default)]
+    pub delivery: Option<String>,
+    /// Omissão: 168 h; convidado externo: `external_guest_ttl_hours` das regras.
+    #[serde(default)]
+    pub expires_in_hours: Option<i64>,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct AcceptInvitationReq {
+    pub token: String,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct AcceptedInvitation {
+    pub org_id: Uuid,
+    pub role_id: Uuid,
+    pub access_expires_at: Option<DateTime<Utc>>,
+}
+
 /// `within` é o departamento a que quem pede está preso, decidido pelo bordo a
 /// partir do papel; `None` é a organização inteira.
 #[facade(version = "v1")]
 pub trait Invitations {
+    /// Convida uma pessoa. O token só existe nesta resposta.
+    #[requires("admin.manage_accounts")]
+    async fn create(
+        &self,
+        caller: &Caller,
+        within: Option<Uuid>,
+        cmd: CreateInvitationReq,
+    ) -> Result<InvitationWithToken, DomainError>;
+
     #[requires("admin.manage_accounts")]
     async fn list(
         &self,
@@ -99,4 +134,16 @@ pub trait Invitations {
         within: Option<Uuid>,
         id: Uuid,
     ) -> Result<InvitationWithToken, DomainError>;
+}
+
+#[facade(version = "v1")]
+pub trait InvitationEntry {
+    /// Aceita um convite. `#[public]` porque quem aceita ainda não é da
+    /// organização: a sessão diz quem é, e o token é a credencial.
+    #[public]
+    async fn accept(
+        &self,
+        user_id: Uuid,
+        cmd: AcceptInvitationReq,
+    ) -> Result<AcceptedInvitation, DomainError>;
 }
