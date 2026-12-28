@@ -136,42 +136,6 @@ pub(crate) async fn apply_session_options(
     Ok(())
 }
 
-// ---------- Sala pessoal («a minha sala», G2) ----------
-//
-// Uma sala como as outras (as regras de acesso são as de `room_access`), com
-// `is_personal = true`. As regras de forma estão em
-// `delonix_meet_domain::conferencing::personal_room`.
-
-pub(crate) async fn ensure_personal_room(
-    db: &sqlx::PgPool,
-    owner_id: Uuid,
-    default_name: &str,
-) -> Result<Room, ApiError> {
-    let room = rooms(db).ensure_personal(owner_id, default_name).await?;
-    Ok(to_dto(room))
-}
-
-/// Altera nome e/ou sala de espera da sala pessoal (que tem de existir).
-pub(crate) async fn update_personal_room(
-    db: &sqlx::PgPool,
-    owner_id: Uuid,
-    name: Option<&str>,
-    waiting_room: Option<bool>,
-) -> Result<Room, ApiError> {
-    let rooms = rooms(db);
-    let changed = rooms.change_personal(owner_id, name, waiting_room).await?;
-    changed.map(to_dto).ok_or(ApiError::NotFound)
-}
-
-/// Dá um código novo à sala pessoal (que tem de existir). O antigo passa a `404`.
-pub(crate) async fn rotate_personal_room_code(
-    db: &sqlx::PgPool,
-    owner_id: Uuid,
-) -> Result<Room, ApiError> {
-    let rotated = rooms(db).rotate_personal_code(owner_id).await?;
-    rotated.map(to_dto).ok_or(ApiError::NotFound)
-}
-
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ListRoomsQuery {
@@ -180,7 +144,7 @@ pub struct ListRoomsQuery {
     pub page_token: Option<String>,
 }
 
-fn rooms(db: &sqlx::PgPool) -> PgRooms {
+pub(crate) fn rooms(db: &sqlx::PgPool) -> PgRooms {
     PgRooms {
         db: db.clone(),
         new_code: generate_room_code,

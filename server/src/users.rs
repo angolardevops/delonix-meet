@@ -3,11 +3,19 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use delonix_meet_application::own_account::OwnAccountService;
+use delonix_meet_application::{own_account::OwnAccountService, personal_room::MyRoomService};
 use delonix_meet_core::DomainError;
-use delonix_meet_domain::identity::own_account::PasswordChange;
-use delonix_meet_facade::own_account::{OwnAccount, OwnSession, PublicAccount, UpdateMeReq};
-use delonix_meet_store::identity::own_account::PgOwnAccount;
+use delonix_meet_domain::{
+    conferencing::personal_room::RoomLinks, identity::own_account::PasswordChange,
+};
+use delonix_meet_facade::{
+    own_account::{OwnAccount, OwnSession, PublicAccount, UpdateMeReq},
+    personal_room::{MyRoom, PersonalRoom, UpdatePersonalRoomReq},
+};
+use delonix_meet_store::{
+    conferencing::{dial_in::PgDialIns, rooms::PgRooms},
+    identity::own_account::PgOwnAccount,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -211,52 +219,32 @@ pub async fn search(
 // tocar na sala de outro. Entrar na sala segue `rooms::room_access`, como
 // qualquer outra.
 
-/// A sala pessoal, o link para a partilhar e o dial-in, se houver.
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-pub struct PersonalRoom {
-    #[serde(flatten)]
-    pub room: crate::rooms::Room,
-    /// Link partilhável (`https://<domínio da org>/#/r/<código>`, ou relativo
-    /// se a organização não tem domínio).
-    pub join_url: String,
-    /// Número e PIN, se uma organização do dono tiver uma sala de voz ACTIVA
-    /// ligada a este código. Só leitura: esta rota não cria DIDs.
-    pub dial_in: Option<crate::voice::DialIn>,
+struct Links<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl RoomLinks for Links<'_> {
+    async fn orgs_of(&self, user: Uuid) -> Vec<Uuid> {
+        crate::org::orgs_of_user(self.0, user).await
+    }
+
+    async fn link(&self, org: Option<Uuid>, code: &str) -> String {
+        match org {
+            Some(org) => crate::apikeys::room_link(self.0, org, code).await,
+            None => format!("/#/r/{code}"),
+        }
+    }
 }
 
-/// Campos alteráveis. Um campo desconhecido é recusado (`422`): um campo que o
-/// cliente escreve e o servidor ignora é pior do que não existir.
-#[derive(Debug, Deserialize, Default, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct UpdatePersonalRoomReq {
-    /// 1–100 caracteres (depois de `trim`).
-    pub name: Option<String>,
-    pub waiting_room: Option<bool>,
-}
-
-async fn personal_room_view(
-    state: &AppState,
-    user_id: Uuid,
-    room: crate::rooms::Room,
-) -> Result<PersonalRoom, ApiError> {
-    let orgs = crate::org::orgs_of_user(state, user_id).await;
-    let join_url = match orgs.first() {
-        Some(org) => crate::apikeys::room_link(state, *org, &room.code).await,
-        None => format!("/#/r/{}", room.code),
-    };
-    let dial_in = crate::voice::dial_in_for_room(state, &orgs, &room.code).await?;
-    Ok(PersonalRoom {
-        room,
-        join_url,
-        dial_in,
-    })
-}
-
-async fn ensure_my_room(state: &AppState, user_id: Uuid) -> Result<crate::rooms::Room, ApiError> {
-    let user = fetch_public(&state.db, user_id).await?;
-    let default_name =
-        delonix_meet_domain::conferencing::personal_room::default_name(&user.username);
-    crate::rooms::ensure_personal_room(&state.db, user_id, &default_name).await
+fn personal_room(state: &AppState) -> MyRoomService<PgRooms, PgDialIns, Links<'_>, AuditTrail> {
+    MyRoomService {
+        rooms: crate::rooms::rooms(&state.db),
+        dial_ins: PgDialIns {
+            db: state.db.clone(),
+            new_pin: crate::voice::gen_pin,
+        },
+        links: Links(state),
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
 /// A sala pessoal de quem está autenticado. Na primeira chamada é criada (com
@@ -273,8 +261,7 @@ pub async fn my_room(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<PersonalRoom>, ApiError> {
-    let room = ensure_my_room(&state, auth.user_id).await?;
-    Ok(Json(personal_room_view(&state, auth.user_id, room).await?))
+    Ok(Json(personal_room(&state).show(auth.user_id).await?))
 }
 
 /// Altera o nome e/ou a sala de espera. Valida tudo antes de escrever.
@@ -294,20 +281,8 @@ pub async fn update_my_room(
     auth: AuthUser,
     Json(req): Json<UpdatePersonalRoomReq>,
 ) -> Result<Json<PersonalRoom>, ApiError> {
-    let name = req
-        .name
-        .as_deref()
-        .map(delonix_meet_domain::conferencing::personal_room::validate_name)
-        .transpose()?;
-    ensure_my_room(&state, auth.user_id).await?;
-    let room = crate::rooms::update_personal_room(
-        &state.db,
-        auth.user_id,
-        name.as_deref(),
-        req.waiting_room,
-    )
-    .await?;
-    Ok(Json(personal_room_view(&state, auth.user_id, room).await?))
+    let changed = personal_room(&state).change(auth.user_id, req).await?;
+    Ok(Json(changed))
 }
 
 /// Método personalizado: dá à sala pessoal um código novo. O link antigo
@@ -325,17 +300,8 @@ pub async fn rotate_my_room_code(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<PersonalRoom>, ApiError> {
-    let old = ensure_my_room(&state, auth.user_id).await?;
-    let room = crate::rooms::rotate_personal_room_code(&state.db, auth.user_id).await?;
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "personal_room.code_rotated",
-        &old.id.to_string(),
-    )
-    .await;
-    Ok(Json(personal_room_view(&state, auth.user_id, room).await?))
+    let rotated = personal_room(&state).rotate_code(auth.user_id).await?;
+    Ok(Json(rotated))
 }
 
 /// Método personalizado: «Novo PIN» do dial-in da sala pessoal. O PIN antigo
@@ -353,23 +319,6 @@ pub async fn rotate_my_room_pin(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<PersonalRoom>, ApiError> {
-    let room = ensure_my_room(&state, auth.user_id).await?;
-    let orgs = crate::org::orgs_of_user(&state, auth.user_id).await;
-    let Some((org_id, _)) = crate::voice::rotate_dial_in_pin(&state, &orgs, &room.code).await?
-    else {
-        return Err(delonix_meet_core::DomainError::conflict(
-            "personal_room.no_dial_in",
-            "a sua sala pessoal não tem número de dial-in: peça a um administrador que o ligue",
-        )
-        .into());
-    };
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "personal_room.pin_rotated",
-        &room.id.to_string(),
-    )
-    .await;
-    Ok(Json(personal_room_view(&state, auth.user_id, room).await?))
+    let rotated = personal_room(&state).rotate_pin(auth.user_id).await?;
+    Ok(Json(rotated))
 }

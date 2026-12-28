@@ -11,7 +11,10 @@
 //! - o nome segue a forma de uma sala (1–100 caracteres depois de `trim`);
 //! - rodar o código invalida o link antigo — é a única forma de o revogar.
 
+use super::room::Room;
+use async_trait::async_trait;
 use delonix_meet_core::DomainError;
+use uuid::Uuid;
 
 pub const MAX_NAME: usize = 100;
 
@@ -42,6 +45,46 @@ pub fn validate_name(name: &str) -> Result<String, DomainError> {
         .with_field("name", format!("1-{MAX_NAME} caracteres")));
     }
     Ok(n.to_string())
+}
+
+/// Como entrar na sala pelo telefone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DialIn {
+    /// Em +E.164.
+    pub number: String,
+    pub pin: String,
+}
+
+#[async_trait]
+pub trait PersonalRooms: Send + Sync {
+    async fn owner_name(&self, owner: Uuid) -> Result<String, DomainError>;
+    /// A sala do dono, criada com este nome se ainda não existir.
+    async fn ensure(&self, owner: Uuid, default_name: &str) -> Result<Room, DomainError>;
+    async fn change(
+        &self,
+        owner: Uuid,
+        name: Option<&str>,
+        waiting_room: Option<bool>,
+    ) -> Result<Room, DomainError>;
+    /// O código antigo deixa de existir no mesmo instante.
+    async fn rotate_code(&self, owner: Uuid) -> Result<Room, DomainError>;
+}
+
+/// O dial-in ACTIVO de uma sala, dado por uma destas organizações. Uma de fora
+/// que use o mesmo código não conta.
+#[async_trait]
+pub trait DialIns: Send + Sync {
+    /// Só lê: não cria sala de voz nem escolhe número.
+    async fn of_room(&self, orgs: &[Uuid], code: &str) -> Result<Option<DialIn>, DomainError>;
+    /// Dá-lhe um PIN novo; o antigo deixa de abrir no mesmo instante. Devolve a
+    /// organização dona do número, ou `None` se não houver dial-in.
+    async fn rotate_pin(&self, orgs: &[Uuid], code: &str) -> Result<Option<Uuid>, DomainError>;
+}
+
+#[async_trait]
+pub trait RoomLinks: Send + Sync {
+    async fn orgs_of(&self, user: Uuid) -> Vec<Uuid>;
+    async fn link(&self, org: Option<Uuid>, code: &str) -> String;
 }
 
 #[cfg(test)]
