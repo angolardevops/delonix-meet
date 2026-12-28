@@ -10,8 +10,8 @@ use delonix_meet_domain::{
     integration::{
         webhook_delivery::DeliveryStatus,
         webhooks::{
-            self as rules, DeliveryDispatcher, DeliveryFilter, DestinationGuard, SecretSealer,
-            WebhookRepository,
+            self as rules, Attempt, Closing, DeliveryDispatcher, DeliveryFilter, DeliveryLog,
+            Destination, DestinationGuard, SecretSealer, WebhookRepository,
         },
     },
 };
@@ -32,6 +32,33 @@ pub struct WebhookService<R, G, S, D, A> {
     pub secrets: S,
     pub sender: D,
     pub audit: A,
+}
+
+/// O envio, fora do pedido de quem o causou.
+pub struct DeliverySender<L, H> {
+    pub log: L,
+    pub destination: H,
+}
+
+impl<L: DeliveryLog, H: Destination> DeliverySender<L, H> {
+    /// Envia uma tentativa já gravada e regista como correu. Se o registo
+    /// falhar, ela fica `pending` e o varredor volta a agendá-la.
+    pub async fn send(&self, attempt: &Attempt) -> Result<(), DomainError> {
+        let started = std::time::Instant::now();
+        let outcome = self.destination.post(attempt).await;
+        let elapsed = i32::try_from(started.elapsed().as_millis()).unwrap_or(i32::MAX);
+        let closing = Closing::of(&outcome, elapsed, attempt.number);
+        self.log.close(attempt.delivery_id, &closing).await
+    }
+
+    /// Repete o que já venceu. O envio vem depois de reclamar, para não segurar
+    /// linhas da base durante HTTP. Devolve quantas enviou e os erros de registo.
+    pub async fn retry_due(&self) -> Result<(usize, Vec<DomainError>), DomainError> {
+        let due = self.log.claim_due().await?;
+        let sent = futures_util::future::join_all(due.iter().map(|a| self.send(a))).await;
+        let errors = sent.into_iter().filter_map(Result::err).collect();
+        Ok((due.len(), errors))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -204,7 +231,14 @@ where
         let next = self.webhooks.requeue(&original).await?;
         self.record(caller, "webhook.redelivered", delivery_id.to_string())
             .await;
-        self.sender.dispatch(webhook, &next, payload);
+        self.sender.dispatch(rules::Attempt {
+            webhook,
+            event: next.event.clone(),
+            payload,
+            delivery_id: next.id,
+            event_id: next.event_id,
+            number: next.attempt,
+        });
         Ok(delivery_dto(next))
     }
 }
@@ -324,8 +358,8 @@ mod tests {
     }
 
     impl DeliveryDispatcher for &Desk {
-        fn dispatch(&self, _: rules::Webhook, next: &rules::Delivery, payload: serde_json::Value) {
-            self.add_line(format!("send #{} {payload}", next.attempt));
+        fn dispatch(&self, next: rules::Attempt) {
+            self.add_line(format!("send #{} {}", next.number, next.payload));
         }
     }
 
@@ -446,5 +480,53 @@ mod tests {
         };
         let page = service(&d).deliveries(&admin(ORG), HOOK, query).await;
         assert!(page.is_err());
+    }
+
+    struct Queue(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl DeliveryLog for &Queue {
+        async fn close(&self, id: Uuid, closing: &Closing) -> Result<(), DomainError> {
+            let line = format!("{} {}", id.as_u128(), closing.status.as_str());
+            self.0.lock().unwrap().push(line);
+            Ok(())
+        }
+        async fn claim_due(&self) -> Result<Vec<Attempt>, DomainError> {
+            Ok([1, 2]
+                .map(|n| Attempt {
+                    webhook: hook(),
+                    event: "meeting.created".into(),
+                    payload: serde_json::json!({}),
+                    delivery_id: Uuid::from_u128(n),
+                    event_id: Uuid::from_u128(77),
+                    number: 2,
+                })
+                .into())
+        }
+    }
+
+    /// O segundo destino está em baixo.
+    #[async_trait::async_trait]
+    impl Destination for &Queue {
+        async fn post(&self, attempt: &Attempt) -> rules::Outcome {
+            match attempt.delivery_id.as_u128() {
+                1 => rules::Outcome::Http(200),
+                _ => rules::Outcome::Transport("recusada".into()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn one_dead_destination_does_not_stop_the_others() {
+        let q = Queue(Mutex::default());
+        let sender = DeliverySender {
+            log: &q,
+            destination: &q,
+        };
+        let (sent, errors) = sender.retry_due().await.unwrap();
+        assert_eq!((sent, errors.len()), (2, 0));
+        let mut lines = q.0.lock().unwrap().clone();
+        lines.sort();
+        assert_eq!(lines, ["1 succeeded", "2 failed"]);
     }
 }

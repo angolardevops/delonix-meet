@@ -2278,7 +2278,7 @@ fn fire_stream_event(
             }
         }
         drop(conn);
-        crate::webhooks::envia(&state, name, fila).await;
+        crate::webhooks::envia(&state, fila).await;
     });
 }
 

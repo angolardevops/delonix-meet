@@ -1394,6 +1394,7 @@ dependencies = [
  "delonix-meet-core",
  "delonix-meet-domain",
  "delonix-meet-facade",
+ "futures-util",
  "seiva-core",
  "serde",
  "serde_json",

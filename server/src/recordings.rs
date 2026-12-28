@@ -322,7 +322,7 @@ pub(crate) async fn enqueue_recording_ready(
     orgs: Vec<Uuid>,
     conn: &mut sqlx::PgConnection,
     r: ReadyRecording<'_>,
-) -> Result<Vec<crate::webhooks::Enfileirada>, sqlx::Error> {
+) -> Result<Vec<crate::webhooks::Attempt>, sqlx::Error> {
     let ReadyRecording {
         id: rec_id,
         uploader,
@@ -544,7 +544,7 @@ pub async fn upload(
             Vec::new()
         }
     };
-    crate::webhooks::envia(&state, "recording.ready", fila).await;
+    crate::webhooks::envia(&state, fila).await;
     Ok(Json(UploadResp {
         recording: rec,
         kind: kind.to_string(),
