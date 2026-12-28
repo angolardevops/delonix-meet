@@ -16,9 +16,13 @@
 //! - [`reauth_is_recent`]: registar/remover factores e gerar códigos novos
 //!   exige ter provado a identidade há menos de [`REAUTH_WINDOW_SECS`].
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use delonix_meet_core::DomainError;
 use serde::Serialize;
+use uuid::Uuid;
+
+pub use super::api_key::RepositoryError;
 
 /// Janela de reautenticação para alterar factores.
 pub const REAUTH_WINDOW_SECS: i64 = 5 * 60;
@@ -134,6 +138,119 @@ pub fn require_recent_reauth(
             )),
         )
     }
+}
+
+/// Como a sessão foi aberta.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMethod {
+    Password,
+    Mfa,
+    Passkey,
+    Sso,
+    Odoo,
+    /// Autorização de um agente por OAuth 2.1 (ADR-0028). É uma sessão como as
+    /// outras de propósito: aparece na lista, e «terminar» mata o agente.
+    Oauth,
+    Legacy,
+}
+
+impl AuthMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AuthMethod::Password => "password",
+            AuthMethod::Mfa => "mfa",
+            AuthMethod::Passkey => "passkey",
+            AuthMethod::Sso => "sso",
+            AuthMethod::Odoo => "odoo",
+            AuthMethod::Oauth => "oauth",
+            AuthMethod::Legacy => "legacy",
+        }
+    }
+}
+
+/// O que se regista de uma sessão ao abrir, e a cada refresh.
+#[derive(Clone, Debug)]
+pub struct SessionRecord {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub method: AuthMethod,
+    pub user_agent: String,
+    pub ip: String,
+    pub started_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SessionState {
+    pub user_id: Uuid,
+    pub revoked: bool,
+    pub last_seen_at: DateTime<Utc>,
+    pub reauthenticated_at: Option<DateTime<Utc>>,
+}
+
+/// Uma sessão com uma credencial de renovação viva.
+#[derive(Clone, Debug)]
+pub struct LiveSession {
+    pub id: Uuid,
+    pub user_agent: Option<String>,
+    pub ip: Option<String>,
+    pub started_at: DateTime<Utc>,
+    pub last_seen_at: DateTime<Utc>,
+    /// O hash do refresh token VIVO desta sessão, quando é um refresh de
+    /// browser. `None` numa sessão de agente (o refresh dela vive noutra
+    /// tabela, e nunca viaja num cookie): aí o «sou eu» decide-se pelo `sid`.
+    pub token_hash: Option<String>,
+}
+
+#[async_trait]
+pub trait SessionRepository: Send + Sync {
+    /// Um login faz nascer a sessão, já com prova recente de identidade; um
+    /// refresh só toca no «visto por último» e no dispositivo. Uma sessão
+    /// `legacy` nasce sem prova.
+    async fn upsert(&self, session: &SessionRecord) -> Result<(), RepositoryError>;
+    async fn state(&self, id: Uuid) -> Result<Option<SessionState>, RepositoryError>;
+    async fn touch(&self, id: Uuid) -> Result<(), RepositoryError>;
+    async fn live(&self, user_id: Uuid) -> Result<Vec<LiveSession>, RepositoryError>;
+    /// As sessões por terminar, menos `keep`.
+    async fn active_ids(
+        &self,
+        user_id: Uuid,
+        keep: Option<Uuid>,
+    ) -> Result<Vec<Uuid>, RepositoryError>;
+    /// Termina a sessão e os refresh tokens dela, se forem de `user_id`.
+    /// `false`: não havia nada a terminar.
+    async fn revoke(&self, user_id: Uuid, id: Uuid, reason: &str) -> Result<bool, RepositoryError>;
+    /// `None`: a sessão já não está activa.
+    async fn mark_reauthenticated(
+        &self,
+        user_id: Uuid,
+        id: Uuid,
+    ) -> Result<Option<DateTime<Utc>>, RepositoryError>;
+}
+
+/// Fecha as ligações de tempo real de uma sessão, em todos os nós.
+#[async_trait]
+pub trait ConnectionCloser: Send + Sync {
+    async fn close(&self, session_id: Uuid);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordCheck {
+    Valid,
+    Invalid,
+    /// Não confere, e a conta entra por SSO: não tem password local que a
+    /// pessoa conheça.
+    NoLocalPassword,
+}
+
+/// Provas de identidade. As regras são do login e do MFA; não se copiam.
+#[async_trait]
+pub trait IdentityProofs: Send + Sync {
+    async fn check_password(
+        &self,
+        user_id: Uuid,
+        password: &str,
+    ) -> Result<PasswordCheck, DomainError>;
+    async fn consume_code(&self, user_id: Uuid, code: &str) -> Result<bool, DomainError>;
 }
 
 #[cfg(test)]

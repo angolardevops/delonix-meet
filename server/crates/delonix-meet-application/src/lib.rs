@@ -16,4 +16,5 @@ pub mod live_page;
 pub mod mfa;
 pub mod passkeys;
 pub mod password_recovery;
+pub mod session;
 pub mod tv_channel;

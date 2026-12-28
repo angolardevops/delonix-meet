@@ -744,15 +744,7 @@ pub async fn login(
     }
 }
 
-/// Resultado de verificar a password de uma conta.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PasswordCheck {
-    Valid,
-    Invalid,
-    /// A password não confere e a conta entra por SSO: não tem password local
-    /// que a pessoa conheça.
-    NoLocalPassword,
-}
+pub(crate) use delonix_meet_domain::identity::session::PasswordCheck;
 
 /// A regra ÚNICA de «esta password é a desta conta», partilhada pelo login e
 /// pela reautenticação (ADR-0004 §5 regra 8).
