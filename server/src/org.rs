@@ -3644,6 +3644,66 @@ pub(crate) async fn expire_guests(state: &AppState) -> Result<u64, ApiError> {
     Ok(n)
 }
 
+/// Quem tem os papéis, visto por eles.
+pub(crate) struct PgRoleHolders(pub Arc<AppState>);
+
+#[async_trait::async_trait]
+impl delonix_meet_domain::identity::role::RoleHolders for PgRoleHolders {
+    async fn counts(
+        &self,
+        org_id: Uuid,
+    ) -> Result<std::collections::HashMap<Uuid, i64>, DomainError> {
+        let counts = member_counts_by_role(&self.0.db, org_id).await;
+        counts.map_err(crate::sessions::to_domain)
+    }
+
+    async fn group_sync(
+        &self,
+        org_id: Uuid,
+        group: &str,
+        role_id: Uuid,
+    ) -> Result<delonix_meet_domain::identity::role::GroupSync, DomainError> {
+        let found = odoo_group_sync_counts(&self.0.db, org_id, group, role_id).await;
+        let (total, synced) = found.map_err(crate::sessions::to_domain)?;
+        Ok(delonix_meet_domain::identity::role::GroupSync { total, synced })
+    }
+
+    async fn subject(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<delonix_meet_domain::identity::authorization::Subject>, DomainError> {
+        let found = member_subject(&self.0.db, org_id, user_id).await;
+        let subject =
+            |(role_id, department_id)| delonix_meet_domain::identity::authorization::Subject {
+                role_id,
+                department_id,
+            };
+        Ok(found.map_err(crate::sessions::to_domain)?.map(subject))
+    }
+
+    async fn own(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<delonix_meet_domain::identity::role::OwnCapabilities>, DomainError> {
+        use delonix_meet_domain::identity::role::{EffectiveCapability, OwnCapabilities};
+        let found = my_capabilities(&self.0, org_id, user_id).await;
+        let item = |r: MyCapabilityRow| EffectiveCapability {
+            capability: r.capability,
+            organization: r.org_decision,
+            own_department: r.dept_decision,
+        };
+        let own = |(grant, rows): (Grant, Vec<MyCapabilityRow>)| OwnCapabilities {
+            role_id: grant.role_id,
+            role_key: grant.system.map(SystemRole::key),
+            department_id: grant.department_id,
+            items: rows.into_iter().map(item).collect(),
+        };
+        Ok(found.map_err(crate::sessions::to_domain)?.map(own))
+    }
+}
+
 /// Pessoa → papel efectivo para a simulação: (role_id, departamento).
 pub(crate) async fn member_subject(
     db: &sqlx::PgPool,
