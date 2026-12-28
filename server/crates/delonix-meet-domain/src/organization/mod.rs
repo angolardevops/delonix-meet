@@ -2,6 +2,7 @@
 
 pub mod department;
 pub mod directory;
+pub mod entry_rules;
 pub mod invitation;
 pub mod seats;
 pub mod slug;
