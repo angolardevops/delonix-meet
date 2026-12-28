@@ -31,6 +31,7 @@ pub mod password_recovery;
 pub mod password_reset;
 pub mod profile;
 pub mod provisioning;
+pub mod quarantine;
 pub mod registration;
 pub mod role;
 pub mod role_admin;
