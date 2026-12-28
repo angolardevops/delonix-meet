@@ -22,13 +22,15 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use delonix_meet_application::{
-    department::DepartmentService, directory::DirectoryService, invitation::InvitationService,
+    department::DepartmentService, directory::DirectoryService, entry_rules::EntryRulesService,
+    invitation::InvitationService,
 };
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::identity::authorization::{
     Capability, Decision, ResourceScope, SystemRole,
 };
 use delonix_meet_domain::organization::directory::NAMED_FILTERS;
+use delonix_meet_domain::organization::entry_rules::domain_allowed;
 use delonix_meet_domain::organization::invitation::{
     new_token, token_hash, GuestPolicy, InvitationMailer, InvitationRepository,
     DEFAULT_INVITE_HOURS,
@@ -38,11 +40,14 @@ use delonix_meet_facade::directory::{
     Directory, DirectoryCounts, DirectoryEntry, DirectoryGroup, DirectoryPage, ListDirectory,
     UsersQuery,
 };
+use delonix_meet_facade::entry_rules::{AttendanceLog, EntryRules, EntryRulesAdmin, EntryRulesReq};
 use delonix_meet_facade::invitation::{
     Invitation, InvitationPage, InvitationQuery, InvitationWithToken, Invitations,
 };
 use delonix_meet_facade::Caller;
-use delonix_meet_store::organization::{department::PgDepartments, invitation::PgInvitations};
+use delonix_meet_store::organization::{
+    department::PgDepartments, entry_rules::PgEntryRules, invitation::PgInvitations,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -218,6 +223,20 @@ pub struct AcceptedInvitation {
     pub access_expires_at: Option<DateTime<Utc>>,
 }
 
+fn entry_rules(db: &sqlx::PgPool) -> EntryRulesService<PgEntryRules, AuditTrail> {
+    EntryRulesService {
+        repository: PgEntryRules::new(db.clone()),
+        audit: AuditTrail::new(db.clone()),
+    }
+}
+
+pub(crate) async fn entry_rules_of(
+    db: &sqlx::PgPool,
+    org_id: Uuid,
+) -> Result<EntryRules, ApiError> {
+    Ok(entry_rules(db).of(org_id).await?)
+}
+
 struct EntryPolicy<'a>(&'a AppState);
 
 #[async_trait::async_trait]
@@ -261,58 +280,6 @@ fn invitations(
         mailer: Mailer(state),
         audit: AuditTrail::new(state.db.clone()),
     }
-}
-
-#[derive(sqlx::FromRow)]
-struct EntryRulesRow {
-    create_account_on_first_login: bool,
-    approved_domains: Vec<String>,
-    suspend_on_odoo_exit: bool,
-    external_guest_ttl_hours: i32,
-    updated_at: Option<DateTime<Utc>>,
-}
-
-pub(crate) async fn entry_rules_of(
-    db: &sqlx::PgPool,
-    org_id: Uuid,
-) -> Result<EntryRules, ApiError> {
-    let row: Option<EntryRulesRow> = sqlx::query_as(
-        "SELECT create_account_on_first_login, approved_domains, suspend_on_odoo_exit,
-                external_guest_ttl_hours, updated_at
-           FROM org_entry_rules WHERE org_id = $1",
-    )
-    .bind(org_id)
-    .fetch_optional(db)
-    .await?;
-    let r = row.unwrap_or(EntryRulesRow {
-        create_account_on_first_login: true,
-        approved_domains: Vec::new(),
-        suspend_on_odoo_exit: false,
-        external_guest_ttl_hours: 24,
-        updated_at: None,
-    });
-    Ok(EntryRules {
-        create_account_on_first_login: r.create_account_on_first_login,
-        approved_domains: r.approved_domains,
-        suspend_on_odoo_exit: r.suspend_on_odoo_exit,
-        external_guest_ttl_hours: r.external_guest_ttl_hours,
-        attendance_log: AttendanceLog {
-            enabled: false,
-            available: false,
-            reason: "não existe integração com hr.attendance nesta instalação",
-        },
-        updated_at: r.updated_at,
-    })
-}
-
-/// O correio pode ser convidado como pessoa da org (não externa)?
-pub(crate) fn domain_allowed(email: &str, approved: &[String], org_domain: &str) -> bool {
-    let domain = email.rsplit('@').next().unwrap_or("").to_lowercase();
-    if approved.is_empty() && org_domain.is_empty() {
-        return true;
-    }
-    approved.iter().any(|d| d.eq_ignore_ascii_case(&domain))
-        || (!org_domain.is_empty() && org_domain == domain)
 }
 
 struct NewInvitation<'a> {
@@ -2035,37 +2002,6 @@ pub async fn operator_set_quotas(
 //  Aprovisionamento e regras de entrada
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct AttendanceLog {
-    pub enabled: bool,
-    /// `false` enquanto não houver integração com `hr.attendance`.
-    pub available: bool,
-    pub reason: &'static str,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct EntryRules {
-    /// Criar conta na primeira entrada pelo Odoo (só para `approved_domains`, se houver).
-    pub create_account_on_first_login: bool,
-    pub approved_domains: Vec<String>,
-    /// Suspender (razão `odoo_exit`) quem deixa de estar activo no Odoo.
-    pub suspend_on_odoo_exit: bool,
-    pub external_guest_ttl_hours: i32,
-    pub attendance_log: AttendanceLog,
-    pub updated_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct EntryRulesReq {
-    pub create_account_on_first_login: bool,
-    pub approved_domains: Vec<String>,
-    pub suspend_on_odoo_exit: bool,
-    pub external_guest_ttl_hours: i32,
-    /// Recusado a `true` enquanto a integração não existir.
-    #[serde(default)]
-    pub attendance_log_enabled: bool,
-}
-
 /// Regras de entrada.
 #[utoipa::path(
     get, path = "/api/orgs/{org_id}/entry-rules", tag = "directory",
@@ -2079,15 +2015,8 @@ pub async fn get_entry_rules(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<EntryRules>, ApiError> {
-    crate::org::require_capability(
-        &state,
-        org_id,
-        auth.user_id,
-        Capability::AdminManageAccounts,
-        ResourceScope::Organization,
-    )
-    .await?;
-    Ok(Json(entry_rules_of(&state.db, org_id).await?))
+    let caller = accounts_manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(entry_rules(&state.db).get(&caller).await?))
 }
 
 /// Substitui as regras de entrada.
@@ -2108,83 +2037,8 @@ pub async fn put_entry_rules(
     Path(org_id): Path<Uuid>,
     Json(req): Json<EntryRulesReq>,
 ) -> Result<Json<EntryRules>, ApiError> {
-    crate::org::require_capability(
-        &state,
-        org_id,
-        auth.user_id,
-        Capability::AdminManageAccounts,
-        ResourceScope::Organization,
-    )
-    .await?;
-    if req.attendance_log_enabled {
-        return Err(DomainError::precondition(
-            "entry_rules.attendance_unavailable",
-            "o registo de presenças só se liga quando existir a integração com hr.attendance",
-        )
-        .into());
-    }
-    if !(1..=8760).contains(&req.external_guest_ttl_hours) {
-        return Err(DomainError::invalid(
-            "entry_rules.invalid_ttl",
-            "external_guest_ttl_hours é 1–8760",
-        )
-        .with_field("external_guest_ttl_hours", "1–8760")
-        .into());
-    }
-    let mut domains = BTreeSet::new();
-    for d in &req.approved_domains {
-        let d = d.trim().trim_start_matches('@').to_lowercase();
-        let ok = d.len() <= 253
-            && d.contains('.')
-            && d.split('.')
-                .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
-        if !ok {
-            return Err(DomainError::invalid(
-                "entry_rules.invalid_domain",
-                format!("domínio inválido: {d}"),
-            )
-            .with_field("approved_domains", "domínios como empresa.co.ao")
-            .into());
-        }
-        domains.insert(d);
-    }
-    if domains.len() > 50 {
-        return Err(
-            DomainError::invalid("entry_rules.invalid_domain", "no máximo 50 domínios")
-                .with_field("approved_domains", "≤ 50")
-                .into(),
-        );
-    }
-    let before = entry_rules_of(&state.db, org_id).await?;
-    let domains: Vec<String> = domains.into_iter().collect();
-    sqlx::query(
-        "INSERT INTO org_entry_rules (org_id, create_account_on_first_login, approved_domains,
-                                      suspend_on_odoo_exit, external_guest_ttl_hours, updated_at, updated_by)
-         VALUES ($1, $2, $3, $4, $5, now(), $6)
-         ON CONFLICT (org_id) DO UPDATE SET
-            create_account_on_first_login = EXCLUDED.create_account_on_first_login,
-            approved_domains = EXCLUDED.approved_domains,
-            suspend_on_odoo_exit = EXCLUDED.suspend_on_odoo_exit,
-            external_guest_ttl_hours = EXCLUDED.external_guest_ttl_hours,
-            updated_at = now(), updated_by = EXCLUDED.updated_by",
-    )
-    .bind(org_id)
-    .bind(req.create_account_on_first_login)
-    .bind(&domains)
-    .bind(req.suspend_on_odoo_exit)
-    .bind(req.external_guest_ttl_hours)
-    .bind(auth.user_id)
-    .execute(&state.db)
-    .await?;
-    crate::audit::log(&state.db, Some(org_id), auth.user_id, "entry_rules.updated",
-        &serde_json::json!({
-            "before": {"create_account_on_first_login": before.create_account_on_first_login,
-                       "approved_domains": before.approved_domains, "suspend_on_odoo_exit": before.suspend_on_odoo_exit,
-                       "external_guest_ttl_hours": before.external_guest_ttl_hours},
-            "after": {"create_account_on_first_login": req.create_account_on_first_login,
-                      "approved_domains": domains, "suspend_on_odoo_exit": req.suspend_on_odoo_exit,
-                      "external_guest_ttl_hours": req.external_guest_ttl_hours}}).to_string()).await;
-    Ok(Json(entry_rules_of(&state.db, org_id).await?))
+    let caller = accounts_manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(entry_rules(&state.db).replace(&caller, req).await?))
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -2344,18 +2198,6 @@ mod tests {
             split_csv_line("x;\"diz \"\"olá\"\"\";", ';'),
             vec!["x", "diz \"olá\"", ""]
         );
-    }
-
-    #[test]
-    fn domain_rule() {
-        assert!(
-            domain_allowed("a@x.ao", &[], ""),
-            "sem regra: qualquer domínio"
-        );
-        assert!(domain_allowed("a@x.ao", &[], "x.ao"));
-        assert!(!domain_allowed("a@y.ao", &[], "x.ao"));
-        assert!(domain_allowed("a@y.ao", &["y.ao".into()], "x.ao"));
-        assert!(!domain_allowed("a@z.ao", &["y.ao".into()], ""));
     }
 
     #[test]
