@@ -2,6 +2,7 @@
 
 pub mod agenda;
 pub mod invitation;
+pub mod meeting_change;
 pub mod meeting_reading;
 pub mod minutes;
 pub mod quarantine;
