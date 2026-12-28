@@ -125,6 +125,13 @@ where
         if !new_role && !new_department {
             return Ok(Outcome::of("unchanged", Some(open.id)));
         }
+        // Antes de escrever: um papel não muda se o departamento for recusado, e
+        // a simulação responde o mesmo que a importação.
+        let within = run.within;
+        let leaves = new_department && want.department_id != within;
+        if within.is_some() && (open.department_id != within || leaves) {
+            return Err(outside_department());
+        }
         if run.dry_run {
             return Ok(Outcome::of("would_update", Some(open.id)));
         }
@@ -453,6 +460,25 @@ mod tests {
         let lines = import(&world, None, true, csv).await;
         assert_eq!(names(&lines), ["authz.escalation", "authz.escalation"]);
         assert!(world.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_department_manager_does_not_move_invitations_out() {
+        let world = World::default();
+        for csv in [
+            "email,role,department\npendente@kaeso.ao,admin,TI",
+            "email,department\npendente@kaeso.ao,",
+        ] {
+            for dry_run in [true, false] {
+                let lines = import(&world, Some(RH), dry_run, csv).await;
+                assert_eq!(names(&lines), ["authz.missing_capability"]);
+            }
+        }
+        assert!(world.0.lock().unwrap().is_empty());
+        // Quem gere a organização toda continua a poder.
+        let csv = "email,department\npendente@kaeso.ao,TI";
+        let lines = import(&world, None, false, csv).await;
+        assert_eq!(names(&lines), ["updated"]);
     }
 
     #[tokio::test]

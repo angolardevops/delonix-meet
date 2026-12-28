@@ -5,6 +5,7 @@
 //! Portado de `web/e2e/isolamento.mjs` (secção «reuniões, gravações e quadros»).
 mod common;
 
+use chrono::Datelike;
 use chrono::{Duration, Utc};
 use common::{assert_denied, TestApp, INVENTED_ID};
 use serde_json::{json, Value};
@@ -226,6 +227,71 @@ async fn recurring_meeting_current_behavior_count_off_by_one(db: sqlx::PgPool) {
             .count(),
         3
     );
+}
+
+/// Uma série mensal a partir do dia 31 punha o servidor num ciclo sem fim: a
+/// data seguinte (31 de Fevereiro) não existe, e a conta ficava parada.
+#[sqlx::test(migrations = "./migrations")]
+async fn a_monthly_series_on_the_31st_is_created(db: sqlx::PgPool) {
+    let app = TestApp::spawn(db).await;
+    let a = app.new_org("alfa.test").await;
+    // O próximo dia 31 seguido de um mês sem dia 31.
+    let start = (1..)
+        .map(|d| chrono::Utc::now() + chrono::Duration::days(d))
+        .find(|t| t.day() == 31 && !matches!(t.month(), 7 | 12))
+        .unwrap();
+    let create = app.post(
+        "/api/meetings",
+        Some(&a.token),
+        json!({"title": "Fecho", "starts_at": start.to_rfc3339(), "recurrence_freq": "monthly"}),
+    );
+    let (st, m) = tokio::time::timeout(std::time::Duration::from_secs(20), create)
+        .await
+        .expect("a criação da série não acabou");
+    assert_eq!(st, 200, "{m}");
+    let (_, list) = app.get("/api/meetings", Some(&a.token)).await;
+    let months: std::collections::BTreeSet<&str> = (list.as_array().unwrap().iter())
+        .map(|x| &x["starts_at"].as_str().unwrap()[..7])
+        .collect();
+    assert_eq!(months.len(), list.as_array().unwrap().len(), "uma por mês");
+    assert!(months.len() > 2, "{months:?}");
+}
+
+/// A passagem que estende as séries corre em cada arranque e todos os dias: não
+/// pode repetir o que já lá está nem trazer de volta o que se cancelou.
+#[sqlx::test(migrations = "./migrations")]
+async fn extending_a_series_neither_duplicates_nor_revives(db: sqlx::PgPool) {
+    let app = TestApp::spawn(db).await;
+    let a = app.new_org("alfa.test").await;
+    let (st, m) = app
+        .post(
+            "/api/meetings",
+            Some(&a.token),
+            json!({"title": "Semanal", "starts_at": in_hours(1),
+                   "recurrence_freq": "weekly", "recurrence_byday": "MON"}),
+        )
+        .await;
+    assert_eq!(st, 200, "{m}");
+    let children = |list: &serde_json::Value| -> Vec<String> {
+        let list = list.as_array().unwrap().iter();
+        list.filter(|x| x["recurrence_parent_id"] == m["id"])
+            .map(|x| x["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (_, list) = app.get("/api/meetings", Some(&a.token)).await;
+    let mut before = children(&list);
+    assert!(before.len() > 20, "{}", before.len());
+
+    let cancelled = before.remove(3);
+    sqlx::query("DELETE FROM meetings WHERE id = $1::uuid")
+        .bind(&cancelled)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let dup = delonix_server::extend_recurrence_horizon(&app.db);
+    tokio::join!(dup, delonix_server::extend_recurrence_horizon(&app.db));
+    let (_, list) = app.get("/api/meetings", Some(&a.token)).await;
+    assert_eq!(children(&list), before);
 }
 
 #[sqlx::test(migrations = "./migrations")]
