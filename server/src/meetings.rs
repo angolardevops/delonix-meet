@@ -8,8 +8,14 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
+use delonix_meet_application::meeting_reading::{invitee as invitee_dto, MeetingReadingService};
 use delonix_meet_domain::scheduling::calendar;
 pub(crate) use delonix_meet_domain::scheduling::calendar::Method as IcsMethod;
+use delonix_meet_domain::scheduling::meeting_reading::MeetingReader;
+use delonix_meet_facade::meeting_reading::{
+    ExternalInvitee, InviteeResponse, MeetingMinutes, MeetingReading, RoomNotes,
+};
+use delonix_meet_store::scheduling::meeting_reading::PgMeetingReader;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -1362,26 +1368,10 @@ pub async fn request_mom_summary(
     ))
 }
 
-#[derive(sqlx::FromRow)]
-struct MinutesRow {
-    owner_id: Uuid,
-    title: String,
-    minutes: String,
-    transcript: String,
-    minutes_ai_at: Option<DateTime<Utc>>,
-}
-
-/// A acta (MoM) e a transcrição de uma reunião.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct MeetingMinutes {
-    pub id: Uuid,
-    pub title: String,
-    /// Acta (MoM). Vazia enquanto ninguém a gravar.
-    pub minutes: String,
-    /// Transcrição bruta.
-    pub transcript: String,
-    /// Presente quando a acta já é a versão final do LLM local.
-    pub minutes_ai_at: Option<DateTime<Utc>>,
+fn reading(state: &AppState) -> MeetingReadingService<PgMeetingReader> {
+    MeetingReadingService {
+        reader: PgMeetingReader::new(state.db.clone()),
+    }
 }
 
 /// Lê a acta de uma reunião que ESTA pessoa alcança.
@@ -1409,26 +1399,7 @@ pub async fn minutes(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<MeetingMinutes>, ApiError> {
-    let row: Option<MinutesRow> = sqlx::query_as(
-        "SELECT owner_id, title, minutes, transcript, minutes_ai_at
-           FROM meetings WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some(r) = row else {
-        return Err(ApiError::NotFound);
-    };
-    if !is_owner_or_invitee(&state, id, r.owner_id, auth.user_id).await? {
-        return Err(ApiError::NotFound);
-    }
-    Ok(Json(MeetingMinutes {
-        id,
-        title: r.title,
-        minutes: r.minutes,
-        transcript: r.transcript,
-        minutes_ai_at: r.minutes_ai_at,
-    }))
+    Ok(Json(reading(&state).minutes(auth.user_id, id).await?))
 }
 
 /// O que fazer a uma acta que chega quando já pode haver outra.
@@ -1607,13 +1578,6 @@ pub async fn save_minutes_by_room(
     store_minutes(&state, caller.user_id, mid, req).await
 }
 
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-pub struct RoomNotes {
-    pub title: String,
-    pub minutes: String,
-    pub transcript: String,
-}
-
 /// Ata e transcrição da reunião associada a uma sala — para o leitor da
 /// biblioteca de gravações. Só participantes da sala têm acesso.
 #[utoipa::path(
@@ -1631,32 +1595,7 @@ pub async fn notes_by_room(
     auth: AuthUser,
     Path(code): Path<String>,
 ) -> Result<Json<RoomNotes>, ApiError> {
-    let participated: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM room_participants rp JOIN rooms r ON r.id = rp.room_id
-         WHERE r.code = $1 AND rp.user_id = $2",
-    )
-    .bind(&code)
-    .bind(auth.user_id)
-    .fetch_optional(&state.db)
-    .await?;
-    if participated.is_none() {
-        return Err(ApiError::NotFound);
-    }
-    let row: Option<(String, String, String)> = sqlx::query_as(
-        // Mesma razão da `save_minutes_by_room`: numa série, a que interessa é
-        // a que arrancou por último, não a mais distante no calendário.
-        "SELECT title, minutes, transcript FROM meetings WHERE room_code = $1
-         ORDER BY started_at DESC NULLS LAST, starts_at DESC LIMIT 1",
-    )
-    .bind(&code)
-    .fetch_optional(&state.db)
-    .await?;
-    let (title, minutes, transcript) = row.unwrap_or_default();
-    Ok(Json(RoomNotes {
-        title,
-        minutes,
-        transcript,
-    }))
+    Ok(Json(reading(&state).room_notes(auth.user_id, &code).await?))
 }
 
 /// Resposta de `POST /api/meetings/{id}/start`.
@@ -2362,16 +2301,6 @@ pub async fn check_conflicts(
 
 // ---------- respostas dos convidados ----------
 
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct InviteeResponse {
-    pub user_id: Uuid,
-    pub username: String,
-    /// `pending` | `accepted` | `declined` | `tentative`.
-    pub status: String,
-    pub decline_reason: String,
-    pub responded_at: Option<DateTime<Utc>>,
-}
-
 /// Quantos endereços externos uma reunião aceita. Não é um número redondo por
 /// gosto: cada um é um email a sair e um `.ics` a construir, e uma lista sem
 /// tecto era um caminho para mandar correio em nome desta instalação.
@@ -2405,13 +2334,6 @@ pub(crate) fn normalize_external_emails(brutos: &[String]) -> Result<Vec<String>
         }
     }
     Ok(out)
-}
-
-/// Um convidado externo de uma reunião: um endereço, sem conta aqui.
-#[derive(serde::Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct ExternalInvitee {
-    pub email: String,
-    pub created_at: DateTime<Utc>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -2473,15 +2395,9 @@ pub async fn external_invitees(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<ExternalInvitee>>, ApiError> {
-    require_host(&state, id, auth.user_id).await?;
-    let rows: Vec<ExternalInvitee> = sqlx::query_as(
-        "SELECT email, created_at FROM meeting_external_invitees
-          WHERE meeting_id = $1 ORDER BY email",
-    )
-    .bind(id)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(rows))
+    Ok(Json(
+        reading(&state).external_invitees(auth.user_id, id).await?,
+    ))
 }
 
 /// Convida um endereço externo para uma reunião que já existe, e manda-lhe o
@@ -2588,30 +2504,7 @@ pub async fn invitees(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Vec<InviteeResponse>>, ApiError> {
-    let owner: Option<(Uuid,)> = sqlx::query_as("SELECT owner_id FROM meetings WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?;
-    match owner {
-        Some((o,)) if o == auth.user_id => {}
-        Some((o,)) if is_owner_or_invitee(&state, id, o, auth.user_id).await? => {
-            return Err(
-                delonix_meet_core::DomainError::forbidden("meeting.not_host")
-                    .with_message("só o anfitrião vê as respostas dos convidados")
-                    .into(),
-            );
-        }
-        _ => return Err(ApiError::NotFound),
-    }
-    let rows: Vec<InviteeResponse> = sqlx::query_as(
-        "SELECT i.user_id, u.username, i.status, i.decline_reason, i.responded_at
-         FROM meeting_invitees i JOIN users u ON u.id = i.user_id
-         WHERE i.meeting_id = $1 ORDER BY u.username",
-    )
-    .bind(id)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(rows))
+    Ok(Json(reading(&state).invitees(auth.user_id, id).await?))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -2697,15 +2590,12 @@ pub async fn respond(
         }
     }
 
-    let me: InviteeResponse = sqlx::query_as(
-        "SELECT i.user_id, u.username, i.status, i.decline_reason, i.responded_at
-         FROM meeting_invitees i JOIN users u ON u.id = i.user_id
-         WHERE i.meeting_id = $1 AND i.user_id = $2",
-    )
-    .bind(id)
-    .bind(auth.user_id)
-    .fetch_one(&state.db)
-    .await?;
+    let me = PgMeetingReader::new(state.db.clone())
+        .invitees(id, Some(auth.user_id))
+        .await?
+        .pop()
+        .map(invitee_dto)
+        .ok_or(ApiError::NotFound)?;
     Ok(Json(me))
 }
 
