@@ -38,5 +38,6 @@ pub mod session;
 pub mod session_tokens;
 pub mod sign_in;
 pub mod sso;
+pub mod structure;
 pub mod tenant;
 pub mod tv_channel;

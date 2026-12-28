@@ -15,12 +15,16 @@ use uuid::Uuid;
 use delonix_meet_application::{
     member::{dto as member_dto, MemberService},
     role_assignment::AssignmentGuard,
+    structure::StructureService,
 };
 use delonix_meet_domain::organization::member::{Member, MemberRepository, NewMember};
 pub use delonix_meet_facade::member::Employee;
 use delonix_meet_facade::member::{AddEmployeeReq, AddEmployeeResp, Members, UpdateEmployeeReq};
+use delonix_meet_facade::structure::{
+    Branch, CreateBranchReq, CreateGroupReq, CreateMeetingRoomReq, Group, MeetingRoom, Structure,
+};
 use delonix_meet_facade::Caller;
-use delonix_meet_store::identity::role::PgRoles;
+use delonix_meet_store::{identity::role::PgRoles, organization::structure::PgStructure};
 
 use crate::{auth::AuthUser, error::ApiError, AppState};
 
@@ -297,60 +301,6 @@ pub async fn update_settings(
         chat_retention_days: chat_retention,
     }))
 }
-
-/// Faz cumprir uma quota da organização: se o limite (`limit_col`) estiver
-/// definido e a contagem atual em `count_sql` já o atingir, devolve 409.
-/// `count_sql` deve contar por `org_id = $1` (grupos/salas) — ver chamadas.
-async fn enforce_quota(
-    state: &AppState,
-    org_id: Uuid,
-    limit_col: &str,
-    count_sql: &str,
-) -> Result<(), ApiError> {
-    let limit: Option<i32> = sqlx::query_scalar(&format!(
-        "SELECT {limit_col} FROM organizations WHERE id = $1"
-    ))
-    .bind(org_id)
-    .fetch_one(&state.db)
-    .await?;
-    if let Some(max) = limit {
-        let count: i64 = sqlx::query_scalar(count_sql)
-            .bind(org_id)
-            .fetch_one(&state.db)
-            .await?;
-        if count >= max as i64 {
-            return Err(ApiError::Conflict(format!(
-                "limite da organização atingido ({max})"
-            )));
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Serialize, utoipa::ToSchema, sqlx::FromRow)]
-pub struct Branch {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    pub name: String,
-    pub location: String,
-    pub created_at: DateTime<Utc>,
-}
-
-/// Ver ADR-0004 (mesmo padrão de `meetings::MEETING_COLUMNS`): estava copiada
-/// à mão em `create_branch` e `list_branches`.
-const BRANCH_COLUMNS: &str = "id, org_id, name, location, created_at";
-
-#[derive(Debug, Serialize, utoipa::ToSchema, sqlx::FromRow)]
-pub struct Group {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    pub name: String,
-    pub member_count: i64,
-}
-
-/// Estava copiada à mão em `create_group` e `list_groups` (ADR-0004).
-const GROUP_COLUMNS: &str = "g.id, g.org_id, g.name, \
-     (SELECT COUNT(*) FROM group_members gm WHERE gm.group_id = g.id) AS member_count";
 
 // ---------- helpers ----------
 
@@ -797,13 +747,13 @@ pub async fn chat_retention_days_for_owner(
     .await
 }
 
-// ---------- branches ----------
+// ---------- filiais, grupos e salas físicas ----------
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateBranchReq {
-    pub name: String,
-    #[serde(default)]
-    pub location: String,
+fn structure(state: &AppState) -> StructureService<PgStructure, ActiveMembership> {
+    StructureService {
+        repository: PgStructure::new(state.db.clone()),
+        membership: ActiveMembership(state.db.clone()),
+    }
 }
 
 /// Cria uma filial (só admin).
@@ -827,20 +777,8 @@ pub async fn create_branch(
     Json(req): Json<CreateBranchReq>,
 ) -> Result<Json<Branch>, ApiError> {
     require_admin(&state, org_id, auth.user_id).await?;
-    let name = req.name.trim();
-    if name.is_empty() || name.len() > 120 {
-        return Err(ApiError::BadRequest("nome da filial inválido".into()));
-    }
-    let branch: Branch = sqlx::query_as(&format!(
-        "INSERT INTO branches (org_id, name, location) VALUES ($1, $2, $3)
-         RETURNING {BRANCH_COLUMNS}"
-    ))
-    .bind(org_id)
-    .bind(name)
-    .bind(req.location.trim())
-    .fetch_one(&state.db)
-    .await?;
-    Ok(Json(branch))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(structure(&state).create_branch(&caller, req).await?))
 }
 
 /// Filiais da organização (membros).
@@ -860,13 +798,8 @@ pub async fn list_branches(
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<Vec<Branch>>, ApiError> {
     require_member(&state, org_id, auth.user_id).await?;
-    let branches: Vec<Branch> = sqlx::query_as(&format!(
-        "SELECT {BRANCH_COLUMNS} FROM branches WHERE org_id = $1 ORDER BY name"
-    ))
-    .bind(org_id)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(branches))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(structure(&state).branches(&caller).await?))
 }
 
 // ---------- employees ----------
@@ -1013,13 +946,6 @@ pub async fn remove_employee(
 
 // ---------- groups ----------
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateGroupReq {
-    pub name: String,
-    #[serde(default)]
-    pub member_ids: Vec<Uuid>,
-}
-
 /// Cria um grupo de colaboradores (qualquer membro). O criador entra sempre;
 /// `member_ids` que não sejam membros da organização são ignorados.
 #[utoipa::path(
@@ -1042,73 +968,8 @@ pub async fn create_group(
     Json(req): Json<CreateGroupReq>,
 ) -> Result<Json<Group>, ApiError> {
     require_member(&state, org_id, auth.user_id).await?;
-    let name = req.name.trim();
-    if name.is_empty() || name.len() > 120 {
-        return Err(ApiError::BadRequest("nome do grupo inválido".into()));
-    }
-    // RLS (migração 0024): employee_groups corre no contexto de tenant. O limite
-    // de quota vive em `organizations` (sem RLS); o COUNT dos grupos existentes
-    // corre na MESMA tx (sob RLS) para ser correto. Ver AppState::tenant_tx.
-    // Os membros validam-se ANTES de abrir a transacção: `role_in_org` usa a
-    // pool, e pedir uma segunda ligação com a tx aberta prendia duas ligações
-    // por pedido — com a pool cheia, o pedido esperava por si próprio até ao
-    // timeout e dava 500 (medido nos testes de integração, 2026-09-16).
-    let mut ids = req.member_ids.clone();
-    ids.push(auth.user_id);
-    ids.sort();
-    ids.dedup();
-    let mut members = Vec::with_capacity(ids.len());
-    for uid in ids {
-        if role_in_org(&state, org_id, uid).await?.is_some() {
-            members.push(uid);
-        }
-    }
-    let mut tx = state.tenant_tx(auth.user_id).await?;
-    let limit: Option<i32> =
-        sqlx::query_scalar("SELECT max_groups FROM organizations WHERE id = $1")
-            .bind(org_id)
-            .fetch_one(&mut *tx)
-            .await?;
-    if let Some(max) = limit {
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM employee_groups WHERE org_id = $1")
-                .bind(org_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        if count >= max as i64 {
-            return Err(ApiError::Conflict(format!(
-                "limite da organização atingido ({max})"
-            )));
-        }
-    }
-    let (group_id,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO employee_groups (org_id, name, created_by) VALUES ($1, $2, $3) RETURNING id",
-    )
-    .bind(org_id)
-    .bind(name)
-    .bind(auth.user_id)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    // O criador entra sempre; membros já validados como pertencentes à org.
-    for uid in members {
-        sqlx::query(
-            "INSERT INTO group_members (group_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-        )
-        .bind(group_id)
-        .bind(uid)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    let group: Group = sqlx::query_as(&format!(
-        "SELECT {GROUP_COLUMNS} FROM employee_groups g WHERE g.id = $1"
-    ))
-    .bind(group_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Json(group))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(structure(&state).create_group(&caller, req).await?))
 }
 
 /// Grupos da organização (membros).
@@ -1128,41 +989,11 @@ pub async fn list_groups(
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<Vec<Group>>, ApiError> {
     require_member(&state, org_id, auth.user_id).await?;
-    // RLS: employee_groups tem Row-Level Security (migração 0024). A query corre
-    // no contexto de tenant do utilizador — ver AppState::tenant_tx / ADR-0002.
-    let mut tx = state.tenant_tx(auth.user_id).await?;
-    let groups: Vec<Group> = sqlx::query_as(&format!(
-        "SELECT {GROUP_COLUMNS} FROM employee_groups g WHERE g.org_id = $1 ORDER BY g.name"
-    ))
-    .bind(org_id)
-    .fetch_all(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(Json(groups))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(structure(&state).groups(&caller).await?))
 }
 
 // ---------- salas presenciais (físicas) ----------
-
-#[derive(Debug, Serialize, utoipa::ToSchema, sqlx::FromRow)]
-pub struct MeetingRoom {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    pub name: String,
-    pub location: String,
-    pub capacity: i32,
-}
-
-/// Estava copiada à mão em `create_meeting_room` e `list_meeting_rooms` (ADR-0004).
-const MEETING_ROOM_COLUMNS: &str = "id, org_id, name, location, capacity";
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateMeetingRoomReq {
-    pub name: String,
-    #[serde(default)]
-    pub location: String,
-    #[serde(default)]
-    pub capacity: i32,
-}
 
 /// Cria uma sala presencial (física) da organização (só admin).
 #[utoipa::path(
@@ -1186,28 +1017,10 @@ pub async fn create_meeting_room(
     Json(req): Json<CreateMeetingRoomReq>,
 ) -> Result<Json<MeetingRoom>, ApiError> {
     require_admin(&state, org_id, auth.user_id).await?;
-    let name = req.name.trim();
-    if name.is_empty() || name.len() > 120 {
-        return Err(ApiError::BadRequest("nome da sala inválido".into()));
-    }
-    enforce_quota(
-        &state,
-        org_id,
-        "max_rooms",
-        "SELECT COUNT(*) FROM meeting_rooms WHERE org_id = $1",
-    )
-    .await?;
-    let room: MeetingRoom = sqlx::query_as(&format!(
-        "INSERT INTO meeting_rooms (org_id, name, location, capacity) VALUES ($1, $2, $3, $4)
-         RETURNING {MEETING_ROOM_COLUMNS}"
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(
+        structure(&state).create_meeting_room(&caller, req).await?,
     ))
-    .bind(org_id)
-    .bind(name)
-    .bind(req.location.trim())
-    .bind(req.capacity.max(0))
-    .fetch_one(&state.db)
-    .await?;
-    Ok(Json(room))
 }
 
 /// Salas presenciais da organização (membros).
@@ -1227,13 +1040,8 @@ pub async fn list_meeting_rooms(
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<Vec<MeetingRoom>>, ApiError> {
     require_member(&state, org_id, auth.user_id).await?;
-    let rooms: Vec<MeetingRoom> = sqlx::query_as(&format!(
-        "SELECT {MEETING_ROOM_COLUMNS} FROM meeting_rooms WHERE org_id = $1 ORDER BY name"
-    ))
-    .bind(org_id)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(rooms))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(structure(&state).meeting_rooms(&caller).await?))
 }
 
 // ---------- Estatísticas da organização (consola admin) ----------
@@ -3418,6 +3226,24 @@ async fn listed_members(
     .fetch_all(db)
     .await?;
     Ok(rows.into_iter().map(Member::from).collect())
+}
+
+/// Quem, de uma lista, é membro activo.
+struct ActiveMembership(sqlx::PgPool);
+
+#[async_trait::async_trait]
+impl delonix_meet_domain::organization::structure::Membership for ActiveMembership {
+    async fn active_among(&self, org_id: Uuid, ids: &[Uuid]) -> Result<Vec<Uuid>, DomainError> {
+        sqlx::query_scalar(
+            "SELECT user_id FROM org_members
+              WHERE org_id = $1 AND user_id = ANY($2) AND archived_at IS NULL",
+        )
+        .bind(org_id)
+        .bind(ids)
+        .fetch_all(&self.0)
+        .await
+        .map_err(DomainError::internal)
+    }
 }
 
 /// A pertença gerida pelo administrador.

@@ -15,7 +15,7 @@ só ao nível dos segredos (`config.rs`).
 Adicionar **Postgres Row-Level Security como defesa em profundidade**, sem remover o
 isolamento defensivo (que continua como primeira linha). O modelo:
 
-- **Contexto de tenant por-request:** `AppState::tenant_tx(user_id)` abre uma transação e
+- **Contexto de tenant por-request:** `tenant_tx(db, user_id)` (`delonix-meet-store`) abre uma transação e
   define `SET LOCAL app.user_id = <uuid>` (via `set_config(..., is_local := true)`,
   parametrizado — sem injeção). As queries a tabelas com RLS correm nessa `tx`.
 - **Política por tabela** (`org_id`): uma linha só é visível/escrevível se a sua org

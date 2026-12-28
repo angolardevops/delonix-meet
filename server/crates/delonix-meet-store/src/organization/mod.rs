@@ -6,4 +6,5 @@ pub mod entry_rules;
 pub mod import;
 pub mod invitation;
 pub mod provisioning;
+pub mod structure;
 pub mod tenant;

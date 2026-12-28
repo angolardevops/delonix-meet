@@ -15,3 +15,4 @@ pub mod storage_quota;
 pub mod tenant;
 
 pub mod search;
+pub mod structure;
