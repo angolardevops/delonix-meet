@@ -43,6 +43,15 @@ impl seiva_core::ports::AuditSink for AuditTrail {
     }
 }
 
+/// O DLP da plataforma, sobre o texto que as pessoas escrevem.
+pub struct Dlp;
+
+impl delonix_meet_domain::scheduling::minutes::Redactor for Dlp {
+    fn redact(&self, text: &str) -> String {
+        crate::dlp::censor(text)
+    }
+}
+
 /// O correio da plataforma para uma conta: sem organização e sem dedupe, porque
 /// quem pede outra vez QUER outra mensagem.
 pub struct AccountMail {

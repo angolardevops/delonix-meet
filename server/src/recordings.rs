@@ -26,17 +26,26 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use delonix_meet_core::{
-    page::{Page, PageRequest},
-    DomainError,
-};
+use delonix_meet_application::recording_notes::RecordingNotesService;
+use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::content::recording as rules;
+use delonix_meet_domain::content::recording_notes::{ensure_manager, RecordingAccess, Seen};
+use delonix_meet_facade::recording_notes::{
+    Chapter, ChapterPage, Comment, CommentPage, CreateChapterReq, CreateCommentReq, RecordingNotes,
+    UpdateCommentReq,
+};
+use delonix_meet_store::content::recording_notes::{PgChapters, PgComments};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
 use uuid::Uuid;
 
 use crate::{
-    auth::AuthUser, error::ApiError, media_probe::MediaInfo, rooms::Room, users::UserPublic,
+    auth::AuthUser,
+    error::ApiError,
+    media_probe::MediaInfo,
+    rooms::Room,
+    seiva_ports::{AuditTrail, Dlp},
+    users::UserPublic,
     AppState,
 };
 
@@ -496,11 +505,7 @@ async fn seen_item(state: &AppState, id: Uuid, user_id: Uuid) -> Result<ItemRow,
 /// Como [`seen_item`], e além disso tem de a poder gerir (`403` se só a vê).
 async fn managed_item(state: &AppState, id: Uuid, user_id: Uuid) -> Result<ItemRow, ApiError> {
     let row = seen_item(state, id, user_id).await?;
-    if !row.facts().can_manage() {
-        return Err(DomainError::forbidden("recording.not_manager")
-            .with_message("só o dono da gravação ou um administrador da organização a altera")
-            .into());
-    }
+    ensure_manager(row.facts().can_manage())?;
     Ok(row)
 }
 
@@ -2015,42 +2020,6 @@ pub async fn update(
 
 // ---------- Capítulos (G5) ----------
 
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-#[schema(as = RecordingChapter)]
-pub struct Chapter {
-    pub id: Uuid,
-    pub recording_id: Uuid,
-    /// Milissegundos desde o início.
-    pub t_ms: i64,
-    pub title: String,
-    /// `auto` (gerado do texto pelo LLM local) | `manual` (escrito à mão).
-    /// Voltar a gerar apaga os `auto` e nunca toca nos `manual`.
-    pub source: String,
-    /// `null` num capítulo automático, ou de uma conta já apagada.
-    pub created_by: Option<Uuid>,
-    pub created_at: DateTime<Utc>,
-}
-
-const CHAPTER_COLUMNS: &str = "id, recording_id, t_ms, title, source, created_by, created_at";
-
-#[derive(Serialize, utoipa::ToSchema)]
-#[schema(as = RecordingChapterPage)]
-pub struct ChapterPage {
-    pub items: Vec<Chapter>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-#[schema(as = RecordingChapterReq)]
-pub struct CreateChapterReq {
-    /// Milissegundos desde o início; `0..=duration_ms` (ou `0..=172800000`
-    /// quando a duração não é conhecida).
-    pub t_ms: i64,
-    /// 1-200 caracteres, uma linha.
-    pub title: String,
-}
-
 #[derive(Deserialize, Default, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct PageQuery {
@@ -2059,10 +2028,40 @@ pub struct PageQuery {
     pub page_token: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct ChapterCursor {
-    at: i64,
-    id: Uuid,
+impl From<PageQuery> for PageRequest {
+    fn from(q: PageQuery) -> Self {
+        Self {
+            page_size: q.page_size,
+            page_token: q.page_token,
+        }
+    }
+}
+
+/// A regra de acesso deste módulo, para os casos de uso que já saíram dele.
+struct Gate<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl RecordingAccess for Gate<'_> {
+    async fn seen(&self, recording_id: Uuid, viewer: Uuid) -> Result<Option<Seen>, DomainError> {
+        let row = load_item(self.0, recording_id, viewer).await;
+        let row = row.map_err(crate::sessions::to_domain)?;
+        Ok(row.filter(|r| r.facts().can_see()).map(|r| Seen {
+            duration_ms: r.duration_ms,
+            can_manage: r.facts().can_manage(),
+        }))
+    }
+}
+
+fn notes(
+    state: &AppState,
+) -> RecordingNotesService<Gate<'_>, PgChapters, PgComments, Dlp, AuditTrail> {
+    RecordingNotesService {
+        access: Gate(state),
+        chapters: PgChapters::new(state.db.clone()),
+        comments: PgComments::new(state.db.clone()),
+        redactor: Dlp,
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
 /// Capítulos, por marca temporal. Quem vê a gravação.
@@ -2083,34 +2082,9 @@ pub async fn list_chapters(
     Path(id): Path<Uuid>,
     Query(q): Query<PageQuery>,
 ) -> Result<Json<ChapterPage>, ApiError> {
-    seen_item(&state, id, auth.user_id).await?;
-    let page = PageRequest {
-        page_size: q.page_size,
-        page_token: q.page_token,
-    };
-    let size = page.size();
-    let cursor: Option<ChapterCursor> = page.cursor()?;
-    let rows: Vec<Chapter> = sqlx::query_as(&format!(
-        "SELECT {CHAPTER_COLUMNS} FROM recording_chapters
-          WHERE recording_id = $1
-            AND ($2::bigint IS NULL OR (t_ms, id) > ($2, $3))
-          ORDER BY t_ms, id
-          LIMIT $4"
+    Ok(Json(
+        notes(&state).chapters(auth.user_id, id, q.into()).await?,
     ))
-    .bind(id)
-    .bind(cursor.as_ref().map(|c| c.at))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let p = Page::from_overfetch(rows, size, |c| ChapterCursor {
-        at: c.t_ms,
-        id: c.id,
-    });
-    Ok(Json(ChapterPage {
-        items: p.items,
-        next_page_token: p.next_page_token,
-    }))
 }
 
 /// Cria um capítulo. Só o dono ou um admin activo da org do dono.
@@ -2134,40 +2108,7 @@ pub async fn create_chapter(
     Path(id): Path<Uuid>,
     Json(req): Json<CreateChapterReq>,
 ) -> Result<Response, ApiError> {
-    let rec = managed_item(&state, id, auth.user_id).await?;
-    let title = rules::validate_chapter_title(&req.title)?;
-    let t_ms = rules::validate_t_ms(req.t_ms, rec.duration_ms)?;
-    // O tecto e a inserção numa só instrução.
-    let chapter: Option<Chapter> = sqlx::query_as(&format!(
-        "INSERT INTO recording_chapters (recording_id, t_ms, title, source, created_by)
-         SELECT $1, $2, $3, 'manual', $4
-          WHERE (SELECT COUNT(*) FROM recording_chapters WHERE recording_id = $1) < $5
-         RETURNING {CHAPTER_COLUMNS}"
-    ))
-    .bind(id)
-    .bind(t_ms)
-    .bind(&title)
-    .bind(auth.user_id)
-    .bind(rules::MAX_CHAPTERS)
-    .fetch_optional(&state.db)
-    .await?;
-    let chapter = chapter.ok_or_else(|| {
-        DomainError::precondition(
-            "recording.too_many_chapters",
-            format!(
-                "uma gravação tem no máximo {} capítulos",
-                rules::MAX_CHAPTERS
-            ),
-        )
-    })?;
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "recording.chapter_created",
-        &id.to_string(),
-    )
-    .await;
+    let chapter = notes(&state).create_chapter(auth.user_id, id, req).await?;
     let location = format!("/api/recordings/{id}/chapters/{}", chapter.id);
     Ok((
         StatusCode::CREATED,
@@ -2193,15 +2134,9 @@ pub async fn get_chapter(
     auth: AuthUser,
     Path((id, chapter_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Chapter>, ApiError> {
-    seen_item(&state, id, auth.user_id).await?;
-    let chapter: Option<Chapter> = sqlx::query_as(&format!(
-        "SELECT {CHAPTER_COLUMNS} FROM recording_chapters WHERE id = $1 AND recording_id = $2"
+    Ok(Json(
+        notes(&state).chapter(auth.user_id, id, chapter_id).await?,
     ))
-    .bind(chapter_id)
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?;
-    Ok(Json(chapter.ok_or(ApiError::NotFound)?))
 }
 
 /// Apaga um capítulo. Só o dono ou um admin activo da org do dono.
@@ -2221,84 +2156,13 @@ pub async fn delete_chapter(
     auth: AuthUser,
     Path((id, chapter_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    managed_item(&state, id, auth.user_id).await?;
-    let r = sqlx::query("DELETE FROM recording_chapters WHERE id = $1 AND recording_id = $2")
-        .bind(chapter_id)
-        .bind(id)
-        .execute(&state.db)
+    notes(&state)
+        .delete_chapter(auth.user_id, id, chapter_id)
         .await?;
-    if r.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "recording.chapter_deleted",
-        &chapter_id.to_string(),
-    )
-    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------- Comentários (G5) ----------
-
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-#[schema(as = RecordingComment)]
-pub struct Comment {
-    pub id: Uuid,
-    pub recording_id: Uuid,
-    /// Milissegundos desde o início; `null` = sobre a gravação inteira.
-    pub t_ms: Option<i64>,
-    /// Já censurado pelo DLP.
-    pub body: String,
-    pub user_id: Uuid,
-    pub username: String,
-    pub created_at: DateTime<Utc>,
-    pub edited_at: Option<DateTime<Utc>>,
-}
-
-/// Comentários vivos (os apagados nunca saem), com o nome do autor.
-const COMMENT_SELECT: &str = "SELECT c.id, c.recording_id, c.t_ms, c.body, c.user_id,
-        u.username, c.created_at, c.edited_at
-   FROM recording_comments c JOIN users u ON u.id = c.user_id
-  WHERE c.deleted_at IS NULL";
-
-/// A chave de ordem das sem marca temporal: no fim.
-const NO_TIMESTAMP_KEY: i64 = i64::MAX;
-
-#[derive(Serialize, utoipa::ToSchema)]
-#[schema(as = RecordingCommentPage)]
-pub struct CommentPage {
-    pub items: Vec<Comment>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-#[schema(as = RecordingCommentReq)]
-pub struct CreateCommentReq {
-    /// 1-2000 caracteres. Passa pelo DLP antes de ser guardado.
-    pub body: String,
-    /// Milissegundos desde o início; omisso ou `null` = à gravação inteira.
-    #[serde(default)]
-    pub t_ms: Option<i64>,
-}
-
-#[derive(Deserialize, Default, utoipa::ToSchema)]
-#[schema(as = RecordingCommentUpdateReq)]
-pub struct UpdateCommentReq {
-    pub body: Option<String>,
-    /// Muda a marca temporal. Não se retira a marca por aqui.
-    pub t_ms: Option<i64>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct CommentCursor {
-    k: i64,
-    at: DateTime<Utc>,
-    id: Uuid,
-}
 
 /// Comentários, por marca temporal (os sem marca no fim) e depois por criação.
 /// Quem vê ou descarrega a gravação.
@@ -2319,62 +2183,9 @@ pub async fn list_comments(
     Path(id): Path<Uuid>,
     Query(q): Query<PageQuery>,
 ) -> Result<Json<CommentPage>, ApiError> {
-    seen_item(&state, id, auth.user_id).await?;
-    let page = PageRequest {
-        page_size: q.page_size,
-        page_token: q.page_token,
-    };
-    let size = page.size();
-    let cursor: Option<CommentCursor> = page.cursor()?;
-    let rows: Vec<Comment> = sqlx::query_as(&format!(
-        "{COMMENT_SELECT}
-            AND c.recording_id = $1
-            AND ($2::bigint IS NULL
-                 OR (COALESCE(c.t_ms, {NO_TIMESTAMP_KEY}), c.created_at, c.id) > ($2, $3, $4))
-          ORDER BY COALESCE(c.t_ms, {NO_TIMESTAMP_KEY}), c.created_at, c.id
-          LIMIT $5"
+    Ok(Json(
+        notes(&state).comments(auth.user_id, id, q.into()).await?,
     ))
-    .bind(id)
-    .bind(cursor.as_ref().map(|c| c.k))
-    .bind(cursor.as_ref().map(|c| c.at))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let p = Page::from_overfetch(rows, size, |c| CommentCursor {
-        k: c.t_ms.unwrap_or(NO_TIMESTAMP_KEY),
-        at: c.created_at,
-        id: c.id,
-    });
-    Ok(Json(CommentPage {
-        items: p.items,
-        next_page_token: p.next_page_token,
-    }))
-}
-
-async fn fetch_comment(
-    state: &AppState,
-    recording_id: Uuid,
-    comment_id: Uuid,
-) -> Result<Comment, ApiError> {
-    sqlx::query_as(&format!(
-        "{COMMENT_SELECT} AND c.id = $1 AND c.recording_id = $2"
-    ))
-    .bind(comment_id)
-    .bind(recording_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)
-}
-
-/// Um comentário escrito por outra pessoa não se altera nem se apaga.
-fn require_author(comment: &Comment, user_id: Uuid) -> Result<(), ApiError> {
-    if comment.user_id != user_id {
-        return Err(DomainError::forbidden("recording.not_comment_author")
-            .with_message("só quem escreveu o comentário o altera ou apaga")
-            .into());
-    }
-    Ok(())
 }
 
 /// Comenta a gravação, com ou sem marca temporal. O texto passa pelo DLP.
@@ -2396,27 +2207,8 @@ pub async fn create_comment(
     Path(id): Path<Uuid>,
     Json(req): Json<CreateCommentReq>,
 ) -> Result<Response, ApiError> {
-    let rec = seen_item(&state, id, auth.user_id).await?;
-    let body = rules::validate_comment_body(&req.body)?;
-    let t_ms = req
-        .t_ms
-        .map(|a| rules::validate_t_ms(a, rec.duration_ms))
-        .transpose()?;
-    // DLP antes de qualquer byte chegar à base: um comentário é lido por toda
-    // a gente que vê a gravação, e pode sair num export.
-    let body = crate::dlp::censor(&body);
-    let (comment_id,): (Uuid,) = sqlx::query_as(
-        "INSERT INTO recording_comments (recording_id, t_ms, body, user_id)
-         VALUES ($1, $2, $3, $4) RETURNING id",
-    )
-    .bind(id)
-    .bind(t_ms)
-    .bind(&body)
-    .bind(auth.user_id)
-    .fetch_one(&state.db)
-    .await?;
-    let comment = fetch_comment(&state, id, comment_id).await?;
-    let location = format!("/api/recordings/{id}/comments/{comment_id}");
+    let comment = notes(&state).create_comment(auth.user_id, id, req).await?;
+    let location = format!("/api/recordings/{id}/comments/{}", comment.id);
     Ok((
         StatusCode::CREATED,
         [(header::LOCATION, location)],
@@ -2441,8 +2233,9 @@ pub async fn get_comment(
     auth: AuthUser,
     Path((id, comment_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Comment>, ApiError> {
-    seen_item(&state, id, auth.user_id).await?;
-    Ok(Json(fetch_comment(&state, id, comment_id).await?))
+    Ok(Json(
+        notes(&state).comment(auth.user_id, id, comment_id).await?,
+    ))
 }
 
 /// Altera o texto ou a marca temporal. Só o autor.
@@ -2465,31 +2258,9 @@ pub async fn update_comment(
     Path((id, comment_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateCommentReq>,
 ) -> Result<Json<Comment>, ApiError> {
-    let rec = seen_item(&state, id, auth.user_id).await?;
-    let comment = fetch_comment(&state, id, comment_id).await?;
-    require_author(&comment, auth.user_id)?;
-    let body = req
-        .body
-        .as_deref()
-        .map(rules::validate_comment_body)
-        .transpose()?
-        .map(|b| crate::dlp::censor(&b));
-    let t_ms = req
-        .t_ms
-        .map(|a| rules::validate_t_ms(a, rec.duration_ms))
-        .transpose()?;
-    sqlx::query(
-        "UPDATE recording_comments
-            SET body = COALESCE($3, body), t_ms = COALESCE($4, t_ms), edited_at = now()
-          WHERE id = $1 AND recording_id = $2 AND deleted_at IS NULL",
-    )
-    .bind(comment_id)
-    .bind(id)
-    .bind(body)
-    .bind(t_ms)
-    .execute(&state.db)
-    .await?;
-    Ok(Json(fetch_comment(&state, id, comment_id).await?))
+    let notes = notes(&state);
+    let comment = notes.update_comment(auth.user_id, id, comment_id, req);
+    Ok(Json(comment.await?))
 }
 
 /// Apaga (logicamente) um comentário. Só o autor. Apagar outra vez dá `404`.
@@ -2509,20 +2280,9 @@ pub async fn delete_comment(
     auth: AuthUser,
     Path((id, comment_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    seen_item(&state, id, auth.user_id).await?;
-    let comment = fetch_comment(&state, id, comment_id).await?;
-    require_author(&comment, auth.user_id)?;
-    let r = sqlx::query(
-        "UPDATE recording_comments SET deleted_at = now()
-          WHERE id = $1 AND recording_id = $2 AND deleted_at IS NULL",
-    )
-    .bind(comment_id)
-    .bind(id)
-    .execute(&state.db)
-    .await?;
-    if r.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
+    notes(&state)
+        .delete_comment(auth.user_id, id, comment_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

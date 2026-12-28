@@ -25,7 +25,6 @@ pub(crate) use delonix_meet_domain::scheduling::calendar::Method as IcsMethod;
 use delonix_meet_domain::scheduling::invitation::{external_emails, InvitationNotices};
 use delonix_meet_domain::scheduling::meeting_change::MeetingChangeNotices;
 use delonix_meet_domain::scheduling::meeting_start::{MeetingRooms, StartSignal};
-use delonix_meet_domain::scheduling::minutes::Redactor;
 use delonix_meet_domain::scheduling::recurrence::Rule;
 use delonix_meet_domain::scheduling::session_options::Options;
 use delonix_meet_facade::agenda::Agenda;
@@ -61,7 +60,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, AppState};
+use crate::{auth::AuthUser, error::ApiError, seiva_ports::Dlp, AppState};
 
 #[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct Meeting {
@@ -1057,14 +1056,6 @@ pub async fn request_mom_summary(
 ) -> Result<(StatusCode, Json<MomSummaryState>), ApiError> {
     let queued = writing(&state).request_summary(auth.user_id, id).await?;
     Ok((StatusCode::ACCEPTED, Json(queued)))
-}
-
-struct Dlp;
-
-impl Redactor for Dlp {
-    fn redact(&self, text: &str) -> String {
-        crate::dlp::censor(text)
-    }
 }
 
 fn writing(state: &AppState) -> MinutesWritingService<PgMeetingReader, PgMinutes, Dlp> {
