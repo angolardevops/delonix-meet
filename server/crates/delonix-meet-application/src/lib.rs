@@ -16,6 +16,7 @@ pub mod department;
 pub mod directory;
 pub mod email_proof;
 pub mod entry_rules;
+pub mod import;
 pub mod invitation;
 pub mod live_page;
 pub mod mfa;

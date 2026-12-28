@@ -10,7 +10,10 @@ use delonix_meet_domain::organization::{
     invitation as invites,
 };
 use delonix_meet_facade::bulk::{BulkActionReq, BulkActionResult, BulkActions, BulkItemResult};
-use delonix_meet_facade::{invitation::Invitations, Caller};
+use delonix_meet_facade::{
+    invitation::{CreateInvitationReq, Invitations},
+    Caller,
+};
 use seiva_core::ports::{AuditEntry, AuditSink};
 use uuid::Uuid;
 
@@ -29,7 +32,12 @@ pub fn refused(kind: &'static str, id: Uuid, e: DomainError) -> BulkItemResult {
     BulkItemResult::failed(kind, id, e.code.to_string(), message)
 }
 
-async fn record(audit: &impl AuditSink, caller: &Caller, action: &str, summary: serde_json::Value) {
+pub(crate) async fn record(
+    audit: &impl AuditSink,
+    caller: &Caller,
+    action: &str,
+    summary: serde_json::Value,
+) {
     let entry = AuditEntry::new(caller.user_id().to_string(), action, "ok")
         .in_tenant(Some(caller.org_id().to_string()))
         .with_detail("summary", summary.to_string())
@@ -37,9 +45,20 @@ async fn record(audit: &impl AuditSink, caller: &Caller, action: &str, summary: 
     let _ = audit.record(&entry).await;
 }
 
-/// Uma acção sobre UM convite: se mudou, e o token novo se houver.
+/// O que as acções em massa e a importação fazem a UM convite. Nenhuma manda
+/// correio.
 #[async_trait::async_trait]
 pub trait InvitationActions: Send + Sync {
+    /// Cria o convite; devolve o id e o token.
+    async fn invite(
+        &self,
+        caller: &Caller,
+        within: Option<Uuid>,
+        cmd: CreateInvitationReq,
+    ) -> Result<(Uuid, String), DomainError>;
+    /// Quem pede pode dar este papel?
+    async fn ensure_can_assign(&self, caller: &Caller, role_id: Uuid) -> Result<(), DomainError>;
+    /// Se mudou, e o token novo se houver.
     async fn act(
         &self,
         caller: &Caller,
@@ -58,6 +77,21 @@ where
     M: invites::InvitationMailer,
     A: AuditSink,
 {
+    async fn invite(
+        &self,
+        caller: &Caller,
+        within: Option<Uuid>,
+        cmd: CreateInvitationReq,
+    ) -> Result<(Uuid, String), DomainError> {
+        self.issue(caller, within, cmd).await
+    }
+
+    async fn ensure_can_assign(&self, caller: &Caller, role_id: Uuid) -> Result<(), DomainError> {
+        self.authority
+            .ensure_can_assign(caller.org_id(), caller.user_id(), role_id)
+            .await
+    }
+
     async fn act(
         &self,
         caller: &Caller,
@@ -88,9 +122,7 @@ where
             BulkAction::ChangeRole(role_id) => {
                 editable()?;
                 let role_id = rules::required_role(role_id)?;
-                self.authority
-                    .ensure_can_assign(org_id, caller.user_id(), role_id)
-                    .await?;
+                self.ensure_can_assign(caller, role_id).await?;
                 (role_id, inv.department_id)
             }
             BulkAction::ChangeDepartment(department_id) => {
@@ -308,6 +340,17 @@ mod tests {
 
     #[async_trait::async_trait]
     impl InvitationActions for Tokens {
+        async fn invite(
+            &self,
+            _: &Caller,
+            _: Option<Uuid>,
+            _: CreateInvitationReq,
+        ) -> Result<(Uuid, String), DomainError> {
+            Err(DomainError::internal("as acções em massa não convidam"))
+        }
+        async fn ensure_can_assign(&self, _: &Caller, _: Uuid) -> Result<(), DomainError> {
+            Ok(())
+        }
         async fn act(
             &self,
             _: &Caller,
@@ -346,6 +389,18 @@ mod tests {
 
     fn codes(r: &BulkActionResult) -> Vec<Option<&str>> {
         r.results.iter().map(|i| i.code.as_deref()).collect()
+    }
+
+    #[test]
+    fn a_failure_never_shows_its_inner_message() {
+        let down = DomainError::internal("connection refused 10.0.0.1:5432");
+        let item = refused("member", Uuid::nil(), down);
+        assert_eq!(item.code.as_deref(), Some("internal"));
+        assert_eq!(item.message.as_deref(), Some("erro interno"));
+        let full = DomainError::precondition("seats.limit_reached", "sem lugares");
+        let item = refused("member", Uuid::nil(), full);
+        assert_eq!(item.code.as_deref(), Some("seats.limit_reached"));
+        assert_eq!(item.message.as_deref(), Some("sem lugares"));
     }
 
     #[tokio::test]
