@@ -6,6 +6,7 @@ pub mod data_export;
 pub mod email_proof;
 pub mod factors;
 pub mod join_preferences;
+pub mod mfa;
 pub mod oauth;
 pub mod password_recovery;
 pub mod profile;
