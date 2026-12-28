@@ -78,17 +78,17 @@ impl<R: rules::MeetingReader> MeetingReading for MeetingReadingService<R> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
     use rules::Standing;
 
-    const HOST: Uuid = Uuid::from_u128(1);
-    const INVITEE: Uuid = Uuid::from_u128(2);
-    const STRANGER: Uuid = Uuid::from_u128(3);
-    const MEETING: Uuid = Uuid::from_u128(9);
+    pub(crate) const HOST: Uuid = Uuid::from_u128(1);
+    pub(crate) const INVITEE: Uuid = Uuid::from_u128(2);
+    pub(crate) const STRANGER: Uuid = Uuid::from_u128(3);
+    pub(crate) const MEETING: Uuid = Uuid::from_u128(9);
 
-    struct World;
+    pub(crate) struct World;
 
     #[async_trait::async_trait]
     impl rules::MeetingReader for World {
@@ -116,7 +116,13 @@ mod tests {
             _: Uuid,
             _: Option<Uuid>,
         ) -> Result<Vec<rules::Invitee>, DomainError> {
-            Ok(vec![])
+            Ok(vec![rules::Invitee {
+                user_id: INVITEE,
+                username: "rui".into(),
+                status: "pending".into(),
+                decline_reason: String::new(),
+                responded_at: None,
+            }])
         }
         async fn external_invitees(
             &self,

@@ -9,20 +9,27 @@ use axum::{
 };
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use delonix_meet_application::agenda::AgendaService;
-use delonix_meet_application::meeting_reading::{invitee as invitee_dto, MeetingReadingService};
 use delonix_meet_application::quarantine::QuarantineService;
+use delonix_meet_application::{
+    meeting_invitation::MeetingInvitationService, meeting_reading::MeetingReadingService,
+};
+use delonix_meet_core::DomainError;
 use delonix_meet_domain::scheduling::calendar;
 pub(crate) use delonix_meet_domain::scheduling::calendar::Method as IcsMethod;
-use delonix_meet_domain::scheduling::meeting_reading::MeetingReader;
+use delonix_meet_domain::scheduling::invitation::{external_emails, InvitationNotices};
 use delonix_meet_facade::agenda::Agenda;
 pub use delonix_meet_facade::agenda::MeetingItem;
+use delonix_meet_facade::meeting_invitation::{
+    ExternalInviteeReq, ExternalInviteeResp, MeetingInvitations, RespondReq,
+};
 use delonix_meet_facade::meeting_reading::{
     ExternalInvitee, InviteeResponse, MeetingMinutes, MeetingReading, RoomNotes,
 };
 use delonix_meet_facade::quarantine::{Quarantine, QuarantineRow};
 use delonix_meet_facade::Caller;
 use delonix_meet_store::scheduling::{
-    agenda::PgAgenda, meeting_reading::PgMeetingReader, quarantine::PgQuarantine,
+    agenda::PgAgenda, invitation::PgInvitations, meeting_reading::PgMeetingReader,
+    quarantine::PgQuarantine,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -535,7 +542,7 @@ pub async fn create(
     }
     // Os endereços externos validam-se ANTES de escrever: um endereço mal
     // formado no meio da lista não pode deixar meia reunião criada.
-    let externos = normalize_external_emails(&req.external_emails)?;
+    let externos = external_emails(&req.external_emails)?;
     // `sessions.create` (ADR-0008 §1): o poder de criar, avaliado sobre o dono.
     crate::org::require_session_create(&state, auth.user_id, None).await?;
     req.options.validate()?;
@@ -2212,81 +2219,67 @@ pub async fn check_conflicts(
 
 // ---------- respostas dos convidados ----------
 
-/// Quantos endereços externos uma reunião aceita. Não é um número redondo por
-/// gosto: cada um é um email a sair e um `.ics` a construir, e uma lista sem
-/// tecto era um caminho para mandar correio em nome desta instalação.
-pub(crate) const MAX_EXTERNAL_INVITEES: usize = 50;
+/// O que sai da plataforma por causa de um convite: o aviso em tempo real ao
+/// anfitrião e o correio para quem é de fora.
+struct Notices<'a>(&'a AppState);
 
-/// Normaliza e valida a lista de endereços externos, **sem repetidos**.
-///
-/// A regra do que é um email válido NÃO se escreve aqui: vem de
-/// `identity::validation`, que é quem a tem para os convites de organização e
-/// para o registo. Copiá-la era a cópia que a catraca persegue.
-pub(crate) fn normalize_external_emails(brutos: &[String]) -> Result<Vec<String>, ApiError> {
-    use delonix_meet_domain::identity::validation::{normalize_email, validate_email};
-    if brutos.len() > MAX_EXTERNAL_INVITEES {
-        return Err(delonix_meet_core::DomainError::invalid(
-            "meeting.too_many_external_invitees",
-            format!("no máximo {MAX_EXTERNAL_INVITEES} endereços externos por reunião"),
-        )
-        .into());
-    }
-    let mut out: Vec<String> = Vec::with_capacity(brutos.len());
-    for bruto in brutos {
-        let email = normalize_email(bruto);
-        validate_email(&email).map_err(|m| {
-            ApiError::from(delonix_meet_core::DomainError::invalid(
-                "meeting.invalid_external_email",
-                m,
-            ))
-        })?;
-        if !out.contains(&email) {
-            out.push(email);
-        }
-    }
-    Ok(out)
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct ExternalInviteeReq {
-    /// O endereço a convidar. Normalizado e validado como em qualquer outro
-    /// sítio da casa (`identity::validation`).
-    pub email: String,
-}
-
-#[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct ExternalInviteeResp {
-    pub email: String,
-    /// `email` se o convite entrou na fila do correio, `manual` se não há por
-    /// onde sair (sem relay ou sem `PUBLIC_URL`) — e aí o anfitrião entrega o
-    /// link à mão, como no convite de organização.
-    pub delivery_channel: String,
-}
-
-/// Só o anfitrião mexe nos convidados externos; um convidado com conta recebe
-/// 403 e quem não tem nada a ver com a reunião recebe 404 — a mesma escada do
-/// `invitees`, para não revelar que a reunião existe.
-async fn require_host(state: &AppState, id: Uuid, user_id: Uuid) -> Result<Meeting, ApiError> {
-    let meeting: Option<Meeting> = sqlx::query_as(&format!(
-        "SELECT {MEETING_COLUMNS} FROM meetings WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some(meeting) = meeting else {
-        return Err(ApiError::NotFound);
-    };
-    if meeting.owner_id == user_id {
-        return Ok(meeting);
-    }
-    if is_owner_or_invitee(state, id, meeting.owner_id, user_id).await? {
-        return Err(
-            delonix_meet_core::DomainError::forbidden("meeting.not_host")
-                .with_message("só o anfitrião convida de fora")
-                .into(),
+#[async_trait::async_trait]
+impl InvitationNotices for Notices<'_> {
+    async fn refused(
+        &self,
+        meeting_id: Uuid,
+        user_id: Uuid,
+        reason: &str,
+    ) -> Result<(), DomainError> {
+        let found: Option<(Uuid, String)> =
+            sqlx::query_as("SELECT owner_id, title FROM meetings WHERE id = $1")
+                .bind(meeting_id)
+                .fetch_optional(&self.0.db)
+                .await
+                .map_err(DomainError::internal)?;
+        let Some((owner, meeting_title)) = found else {
+            return Ok(());
+        };
+        let me = crate::users::fetch_public(&self.0.db, user_id)
+            .await
+            .map_err(crate::sessions::to_domain)?;
+        self.0.presence.notify(
+            owner,
+            crate::presence::CallServerMsg::MeetingDeclined {
+                meeting_id,
+                meeting_title,
+                by_id: user_id,
+                by_name: me.username,
+                reason: reason.to_string(),
+            },
         );
+        Ok(())
     }
-    Err(ApiError::NotFound)
+
+    async fn invite_external(
+        &self,
+        meeting_id: Uuid,
+        email: &str,
+    ) -> Result<&'static str, DomainError> {
+        let meeting: Meeting = sqlx::query_as(&format!(
+            "SELECT {MEETING_COLUMNS} FROM meetings WHERE id = $1"
+        ))
+        .bind(meeting_id)
+        .fetch_one(&self.0.db)
+        .await
+        .map_err(DomainError::internal)?;
+        Ok(crate::meeting_invite_mail::send_best_effort(self.0, &meeting, email).await)
+    }
+}
+
+fn invitations(
+    state: &AppState,
+) -> MeetingInvitationService<PgMeetingReader, PgInvitations, Notices<'_>> {
+    MeetingInvitationService {
+        reader: PgMeetingReader::new(state.db.clone()),
+        repository: PgInvitations::new(state.db.clone()),
+        notices: Notices(state),
+    }
 }
 
 /// Os convidados externos de uma reunião (só o anfitrião vê).
@@ -2332,38 +2325,11 @@ pub async fn add_external_invitee(
     Path(id): Path<Uuid>,
     Json(req): Json<ExternalInviteeReq>,
 ) -> Result<Json<ExternalInviteeResp>, ApiError> {
-    let meeting = require_host(&state, id, auth.user_id).await?;
-    let email = normalize_external_emails(std::slice::from_ref(&req.email))?
-        .pop()
-        .ok_or_else(|| ApiError::BadRequest("email em falta".into()))?;
-    // O tecto conta a lista INTEIRA, não só o que chega agora: senão
-    // acrescentava-se um a um até não haver tecto nenhum.
-    let quantos: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM meeting_external_invitees WHERE meeting_id = $1")
-            .bind(id)
-            .fetch_one(&state.db)
-            .await?;
-    if quantos as usize >= MAX_EXTERNAL_INVITEES {
-        return Err(delonix_meet_core::DomainError::invalid(
-            "meeting.too_many_external_invitees",
-            format!("no máximo {MAX_EXTERNAL_INVITEES} endereços externos por reunião"),
-        )
-        .into());
-    }
-    sqlx::query(
-        "INSERT INTO meeting_external_invitees (meeting_id, email, invited_by)
-         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-    )
-    .bind(id)
-    .bind(&email)
-    .bind(auth.user_id)
-    .execute(&state.db)
-    .await?;
-    let channel = crate::meeting_invite_mail::send_best_effort(&state, &meeting, &email).await;
-    Ok(Json(ExternalInviteeResp {
-        email,
-        delivery_channel: channel.to_string(),
-    }))
+    let service = invitations(&state);
+    let sent = service
+        .invite_external(auth.user_id, id, &req.email)
+        .await?;
+    Ok(Json(sent))
 }
 
 /// Tira um endereço externo da reunião. **Não desconvida quem já recebeu o
@@ -2388,12 +2354,8 @@ pub async fn remove_external_invitee(
     auth: AuthUser,
     Path((id, email)): Path<(Uuid, String)>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    require_host(&state, id, auth.user_id).await?;
-    let email = delonix_meet_domain::identity::validation::normalize_email(&email);
-    sqlx::query("DELETE FROM meeting_external_invitees WHERE meeting_id = $1 AND email = $2")
-        .bind(id)
-        .bind(&email)
-        .execute(&state.db)
+    invitations(&state)
+        .remove_external(auth.user_id, id, &email)
         .await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
@@ -2418,15 +2380,6 @@ pub async fn invitees(
     Ok(Json(reading(&state).invitees(auth.user_id, id).await?))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct RespondReq {
-    /// `accepted` | `declined` | `tentative`.
-    pub status: String,
-    /// Obrigatório quando `status` é `declined`.
-    #[serde(default)]
-    pub reason: String,
-}
-
 /// O convidado aceita ou recusa (recusar exige motivo). Ao recusar, o
 /// anfitrião é notificado em tempo real (se online) com o motivo.
 #[utoipa::path(
@@ -2447,67 +2400,8 @@ pub async fn respond(
     Path(id): Path<Uuid>,
     Json(req): Json<RespondReq>,
 ) -> Result<Json<InviteeResponse>, ApiError> {
-    if !matches!(req.status.as_str(), "accepted" | "declined" | "tentative") {
-        return Err(ApiError::BadRequest("status inválido".into()));
-    }
-    let reason = req.reason.trim();
-    if req.status == "declined" && reason.is_empty() {
-        return Err(ApiError::BadRequest(
-            "é obrigatório indicar o motivo da recusa".into(),
-        ));
-    }
-
-    let res = sqlx::query(
-        "UPDATE meeting_invitees SET status = $1, decline_reason = $2, responded_at = now()
-         WHERE meeting_id = $3 AND user_id = $4",
-    )
-    .bind(&req.status)
-    .bind(reason)
-    .bind(id)
-    .bind(auth.user_id)
-    .execute(&state.db)
-    .await?;
-    if res.rows_affected() == 0 {
-        return Err(ApiError::NotFound); // não é convidado desta reunião
-    }
-
-    // Sair da quarentena desta reunião — respondeu.
-    sqlx::query("DELETE FROM meet_quarantine WHERE meeting_id = $1 AND user_id = $2")
-        .bind(id)
-        .bind(auth.user_id)
-        .execute(&state.db)
-        .await?;
-
-    // Notificar o anfitrião da recusa (tempo real, se online).
-    if req.status == "declined" {
-        if let Some((owner, title)) = sqlx::query_as::<_, (Uuid, String)>(
-            "SELECT owner_id, title FROM meetings WHERE id = $1",
-        )
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?
-        {
-            let me = crate::users::fetch_public(&state.db, auth.user_id).await?;
-            state.presence.notify(
-                owner,
-                crate::presence::CallServerMsg::MeetingDeclined {
-                    meeting_id: id,
-                    meeting_title: title,
-                    by_id: auth.user_id,
-                    by_name: me.username,
-                    reason: reason.to_string(),
-                },
-            );
-        }
-    }
-
-    let me = PgMeetingReader::new(state.db.clone())
-        .invitees(id, Some(auth.user_id))
-        .await?
-        .pop()
-        .map(invitee_dto)
-        .ok_or(ApiError::NotFound)?;
-    Ok(Json(me))
+    let mine = invitations(&state).respond(auth.user_id, id, req).await?;
+    Ok(Json(mine))
 }
 
 // ---------- analytics de quarentena ----------
