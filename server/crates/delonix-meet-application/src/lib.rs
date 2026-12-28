@@ -29,6 +29,7 @@ pub mod live_page;
 pub mod mail;
 pub mod meeting_booking;
 pub mod meeting_change;
+pub mod meeting_end;
 pub mod meeting_invitation;
 pub mod meeting_minutes;
 pub mod meeting_options;

@@ -7,11 +7,12 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use delonix_meet_application::agenda::AgendaService;
 use delonix_meet_application::availability::AvailabilityService;
 use delonix_meet_application::meeting_booking::MeetingBookingService;
 use delonix_meet_application::meeting_change::MeetingChangeService;
+use delonix_meet_application::meeting_end::MeetingEndService;
 use delonix_meet_application::meeting_minutes::MinutesWritingService;
 use delonix_meet_application::meeting_options::MeetingOptionsService;
 use delonix_meet_application::meeting_start::MeetingStartService;
@@ -31,6 +32,10 @@ use delonix_meet_domain::scheduling::meeting_change::MeetingChangeNotices;
 use delonix_meet_domain::scheduling::meeting_reading::{ensure_participant, MeetingReader};
 use delonix_meet_domain::scheduling::meeting_start::{MeetingRooms, StartSignal};
 use delonix_meet_domain::scheduling::session_options::Options;
+use delonix_meet_domain::scheduling::{
+    meeting_end::MeetingAnnouncer,
+    meeting_event::{Audience, Moment, Subject},
+};
 use delonix_meet_facade::agenda::Agenda;
 pub use delonix_meet_facade::agenda::MeetingItem;
 use delonix_meet_facade::availability::{
@@ -50,6 +55,7 @@ use delonix_meet_facade::meeting_reading::{
 use delonix_meet_facade::meeting_start::{MeetingStart, StartResp};
 use delonix_meet_facade::quarantine::{Quarantine, QuarantineRow};
 use delonix_meet_facade::Caller;
+use delonix_meet_store::scheduling::meeting_end::{announce, PgEndedMeetings};
 use delonix_meet_store::scheduling::{
     agenda::PgAgenda,
     availability::{Membership, PgAvailability},
@@ -284,186 +290,64 @@ pub async fn create(
     }))
 }
 
-/// Dispara um evento de reunião para os webhooks das organizações do dono.
-/// O link usa o domínio de produção da org, se configurado (settings).
-/// **Registra** as entregas de um evento de reunião na transacção de quem
-/// chama (trabalho nº3). Devolve o que há a enviar depois do commit.
-///
-/// Era um `fire` disparado numa tarefa à parte: entre o `COMMIT` que criava ou
-/// arrancava a reunião e o `INSERT` da entrega havia uma janela em que um
-/// SIGTERM apagava o aviso sem deixar rasto — e o `meeting.created` é o que um
-/// ERP integrado usa para saber que há reunião.
-///
-/// **O contexto LÊ-SE ANTES de abrir a transacção** — ver
-/// [`contexto_meeting_webhook`]. Segurar uma transacção enquanto se pede outra
-/// ligação à pool é a armadilha que a `delonix-meet-backend` avisa pelo nome: o
-/// `acquire` espera, e sob a pool pequena dos testes o handler estoura. Foi
-/// exactamente o que esta função fazia na primeira versão.
-/// O que o registo de um evento de reunião precisa, calculado **fora** da
-/// transacção: as organizações do dono, o texto e o payload. As duas consultas
-/// que isto faz (`orgs_of_user`, `primary_domain`) usam a pool, e por isso não
-/// podem correr com uma transacção aberta na mão.
-pub(crate) struct ContextoWebhook {
-    orgs: Vec<Uuid>,
-    text: String,
-    payload: serde_json::Value,
+fn subject(m: &Meeting) -> Subject {
+    Subject {
+        id: m.id,
+        owner_id: m.owner_id,
+        title: m.title.clone(),
+        kind: m.kind.clone(),
+        starts_at: m.starts_at,
+        duration_min: m.duration_min,
+        room_code: m.room_code.clone(),
+    }
 }
 
-/// Prepara o contexto. `None` quando não há nada a enviar (dono sem organização).
-/// O que se sabe do DONO antes de a reunião existir: as organizações e a base
-/// do link. **Lê-se ANTES de abrir a transacção** — as duas consultas usam a
-/// pool, e pedir uma segunda ligação com uma transacção na mão é a armadilha que
-/// a `delonix-meet-backend` avisa pelo nome («um handler que segura duas
-/// ligações espera 30 s pelo acquire e responde 500»). Foi o que a primeira
-/// versão deste trabalho fez, e foi um teste pré-existente que o apanhou.
-pub(crate) struct DonoDoEvento {
-    orgs: Vec<Uuid>,
-    base: String,
-}
-
-/// `None` quando não há nada a enviar (dono sem organização).
-pub(crate) async fn dono_do_evento(state: &Arc<AppState>, owner: Uuid) -> Option<DonoDoEvento> {
+/// A quem se avisa dos eventos de uma reunião deste dono. **Lê-se ANTES de abrir a
+/// transacção que os regista**: as duas consultas usam a pool, e um pedido que
+/// segura duas ligações espera pela segunda até responder 500.
+pub(crate) async fn event_audience(state: &AppState, owner: Uuid) -> Audience {
     let orgs = crate::org::orgs_of_user(state, owner).await;
     if orgs.is_empty() {
-        return None;
+        return Audience::default();
     }
     let domain = crate::org::primary_domain(state, owner).await;
-    let base = if domain.is_empty() {
-        String::new()
-    } else {
-        format!("https://{domain}")
-    };
-    Some(DonoDoEvento { orgs, base })
+    Audience { orgs, domain }
 }
 
-/// Monta o texto e o payload. **Puro** — nada de IO, por isso corre sem
-/// problema com a transacção aberta, que é onde a reunião já existe.
-pub(crate) fn monta_meeting_webhook(
-    dono: DonoDoEvento,
-    meeting: &Meeting,
-    event: &'static str,
-) -> ContextoWebhook {
-    let DonoDoEvento { orgs, base } = dono;
-    let link = meeting
-        .room_code
-        .as_ref()
-        .map(|c| format!("{base}/#/r/{c}"))
-        .unwrap_or_default();
-    let when = meeting.starts_at.format("%Y-%m-%d %H:%M UTC");
-    let sufixo = if link.is_empty() {
-        String::new()
-    } else {
-        format!(" · {link}")
-    };
-    // `meeting.ended` não fala do `starts_at` (não é «termina PARA»,
-    // é um facto já consumado) — os outros dois continuam com a frase
-    // original.
-    let text = if event == "meeting.ended" {
-        format!("Reunião «{}» terminou{sufixo}", meeting.title)
-    } else {
-        let verb = if event == "meeting.started" {
-            "começou"
-        } else {
-            "agendada"
-        };
-        format!("Reunião «{}» {verb} para {when}{sufixo}", meeting.title)
-    };
-    let payload = serde_json::json!({
-        "meeting_id": meeting.id,
-        "title": meeting.title,
-        "kind": meeting.kind,
-        "starts_at": meeting.starts_at,
-        "duration_min": meeting.duration_min,
-        "room_code": meeting.room_code,
-        "link": link,
-    });
-    ContextoWebhook {
-        orgs,
-        text,
-        payload,
-    }
-}
-
-pub(crate) async fn enqueue_meeting_webhook(
+/// **Regista** as entregas de um evento na transacção de quem chama: entre o
+/// `COMMIT` da reunião e um registo à parte, um SIGTERM apagava o aviso sem
+/// deixar rasto. Devolve o que há a enviar depois do commit.
+pub(crate) async fn register_event(
     conn: &mut sqlx::PgConnection,
-    ctx: ContextoWebhook,
-    event: &'static str,
+    audience: &Audience,
+    meeting: &Meeting,
+    moment: Moment,
 ) -> Result<Vec<crate::webhooks::Attempt>, sqlx::Error> {
-    let ContextoWebhook {
-        orgs,
-        text,
-        payload,
-    } = ctx;
-    let mut fila = Vec::new();
-    for org_id in orgs {
-        fila.extend(
-            crate::webhooks::enqueue(
-                &mut *conn,
-                org_id,
-                &crate::webhooks::Event {
-                    name: event,
-                    title: "Delonix Meet".into(),
-                    text: text.clone(),
-                    payload: payload.clone(),
-                },
-            )
-            .await?,
-        );
-    }
-    Ok(fila)
+    announce(conn, moment, &subject(meeting), audience).await
 }
 
-/// Tempo de graça entre a sala ficar vazia e considerarmos a acta por IA
-/// encalhada. Dá tempo ao fluxo normal — o `PUT .../minutes` do cliente
-/// (que já chama `store::scheduling::minutes::enqueue_mom_summary`) mais a fila `mom_summary_due`
-/// (`ai.rs`, até três tentativas com 2 e 10 minutos de intervalo) — de
-/// terminar sozinho antes de reenfileirarmos por cima.
-const GRACA_REENFILEIRAMENTO_MOM_MIN: i64 = 15;
+struct Announcer<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl MeetingAnnouncer for Announcer<'_> {
+    async fn audience(&self, owner_id: Uuid) -> Audience {
+        event_audience(self.0, owner_id).await
+    }
+
+    async fn send(&self, queued: Vec<crate::webhooks::Attempt>) {
+        crate::webhooks::envia(self.0, queued).await;
+    }
+}
 
 /// Chamado quando uma sala fica genuinamente vazia (peers E sala de espera)
 /// — por `signaling::expire_disconnected` (via [`sweep_expired_seats`], a
 /// fonte normal) ou, raramente, por um `leave()` imediato que já a esvaziou.
-/// Dispara `meeting.ended` e reenfileira defensivamente o resumo da acta —
-/// SÓ quando a sala tem mesmo uma reunião associada: uma sala ad-hoc ou
-/// pessoal não tem `room_code` em nenhuma linha de `meetings`, e não produz
-/// nada aqui. As duas metades são independentes — uma falhar não impede a
-/// outra — e ambas best-effort, como o resto dos webhooks.
 pub(crate) async fn on_room_emptied(state: Arc<AppState>, room_id: Uuid) {
-    let code: Option<(String,)> = sqlx::query_as("SELECT code FROM rooms WHERE id = $1")
-        .bind(room_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
-    let Some((code,)) = code else { return };
-
-    // `started_at IS NOT NULL` é o que impede o falso `meeting.ended`: desde a
-    // migração 0114 a sala existe assim que a reunião é agendada, por isso
-    // alguém que abra o link na véspera, espreite e saia esvazia uma sala cuja
-    // reunião ainda nem começou. E `ORDER BY started_at DESC` desempata as
-    // ocorrências de uma série, que PARTILHAM o código da sala: a que acabou é
-    // a última que começou.
-    let meeting: Option<Meeting> = sqlx::query_as(&format!(
-        "SELECT {MEETING_COLUMNS} FROM meetings
-          WHERE room_code = $1 AND started_at IS NOT NULL
-          ORDER BY started_at DESC LIMIT 1"
-    ))
-    .bind(&code)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-    let Some(meeting) = meeting else { return };
-
-    if let Err(e) = sqlx::query("UPDATE meetings SET ended_at = now() WHERE id = $1")
-        .bind(meeting.id)
-        .execute(&state.db)
-        .await
-    {
-        tracing::warn!(meeting_id = %meeting.id, error = %e, "a hora do fim da reunião não ficou gravada");
-    }
-    fire_meeting_ended(&state, &meeting).await;
-    reenfileira_mom_se_encalhada(&state, meeting.id).await;
+    let service = MeetingEndService {
+        meetings: PgEndedMeetings::new(state.db.clone()),
+        announcer: Announcer(&state),
+    };
+    service.room_emptied(room_id).await;
 }
 
 /// Varre os lugares reservados expirados (`signaling::expire_disconnected`) e
@@ -478,91 +362,6 @@ pub async fn sweep_expired_seats(state: &Arc<AppState>, janela: std::time::Durat
         on_room_emptied(state.clone(), room_id).await;
     }
     n
-}
-
-/// Regista e envia o `meeting.ended`. Sem escrita de negócio para emparelhar
-/// (ao contrário de `start`, que grava o `room_code` na mesma transacção), por
-/// isso regista directamente numa ligação adquirida — o mesmo padrão de
-/// `broadcast::fire_stream_event` para um evento disparado fora do pedido
-/// HTTP que o originou.
-async fn fire_meeting_ended(state: &Arc<AppState>, meeting: &Meeting) {
-    let Some(dono) = dono_do_evento(state, meeting.owner_id).await else {
-        return;
-    };
-    let ctx = monta_meeting_webhook(dono, meeting, "meeting.ended");
-    let mut conn = match state.db.acquire().await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(meeting_id = %meeting.id, error = %e, "meeting.ended: sem ligação à base");
-            return;
-        }
-    };
-    let fila = match enqueue_meeting_webhook(&mut conn, ctx, "meeting.ended").await {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::warn!(meeting_id = %meeting.id, error = %e, "meeting.ended: registo da entrega falhou");
-            return;
-        }
-    };
-    drop(conn);
-    crate::webhooks::envia(state, fila).await;
-}
-
-/// Estado mínimo de `meetings` para decidir se a acta por IA encalhou.
-#[derive(sqlx::FromRow)]
-struct EstadoMom {
-    transcript: String,
-    minutes: String,
-    minutes_ai_at: Option<DateTime<Utc>>,
-    mom_queued_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-}
-
-/// Reenfileira o resumo da acta quando os dados chegaram (transcrição ou ata
-/// não vazias) mas `minutes_ai_at` continua por preencher passado o tempo de
-/// graça — o caso mais comum de falha silenciosa (o processamento nunca
-/// correu, ou correu e esgotou as tentativas). NÃO cobre o caso em que
-/// ninguém gravou nada: essa falha fica para uma fase futura.
-async fn reenfileira_mom_se_encalhada(state: &Arc<AppState>, meeting_id: Uuid) {
-    let estado: Option<EstadoMom> = sqlx::query_as(
-        "SELECT transcript, minutes, minutes_ai_at, mom_queued_at, created_at
-           FROM meetings WHERE id = $1",
-    )
-    .bind(meeting_id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-    let Some(estado) = estado else { return };
-
-    if estado.minutes_ai_at.is_some() {
-        return; // já tem ata final — nada a fazer
-    }
-    let ha_dados = !estado.transcript.trim().is_empty() || !estado.minutes.trim().is_empty();
-    if !ha_dados {
-        return; // ninguém gravou nada — fora do âmbito (ver doc acima)
-    }
-    // Referência: o último pedido explícito (`mom_queued_at`), ou o
-    // nascimento da reunião se nunca chegou a ser pedido.
-    let referencia = estado.mom_queued_at.unwrap_or(estado.created_at);
-    if Utc::now() - referencia < ChronoDuration::minutes(GRACA_REENFILEIRAMENTO_MOM_MIN) {
-        return; // ainda dentro da janela normal (fila + retries)
-    }
-
-    let mut conn = match state.db.acquire().await {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(%meeting_id, error = %e, "reenfileiramento defensivo da acta: sem ligação");
-            return;
-        }
-    };
-    match delonix_meet_store::scheduling::minutes::enqueue_mom_summary(&mut conn, meeting_id).await
-    {
-        Ok(()) => tracing::info!(%meeting_id, "acta encalhada — reenfileirada defensivamente"),
-        Err(e) => {
-            tracing::warn!(%meeting_id, error = %e, "reenfileiramento defensivo da acta falhou")
-        }
-    }
 }
 
 /// `None` = não existe. **Não autoriza nada.**
@@ -1034,18 +833,12 @@ async fn book_meeting(
     new: &NewMeeting,
 ) -> Result<(Meeting, Vec<crate::webhooks::Attempt>), ApiError> {
     // ANTES da transacção: as consultas do dono usam a pool.
-    let dono = dono_do_evento(state, new.host).await;
+    let audience = event_audience(state, new.host).await;
     let mut tx = state.db.begin().await?;
     let id = delonix_meet_store::scheduling::meeting_booking::insert(&mut tx, new).await?;
     let meeting = load_meeting(&mut *tx, id).await?;
     let meeting = meeting.ok_or(ApiError::NotFound)?;
-    let fila = match dono {
-        Some(d) => {
-            let ctx = monta_meeting_webhook(d, &meeting, "meeting.created");
-            enqueue_meeting_webhook(&mut tx, ctx, "meeting.created").await?
-        }
-        None => Vec::new(),
-    };
+    let fila = register_event(&mut tx, &audience, &meeting, Moment::Created).await?;
     tx.commit().await?;
     Ok((meeting, fila))
 }
@@ -1070,7 +863,7 @@ async fn begin_meeting(
     code: &str,
 ) -> Result<(), ApiError> {
     // ANTES da transacção: as consultas do dono usam a pool.
-    let dono = dono_do_evento(state, host).await;
+    let audience = event_audience(state, host).await;
     let mut tx = state.db.begin().await?;
     let started: Option<Meeting> = sqlx::query_as(&format!(
         "UPDATE meetings SET started_at = now() WHERE id = $1 AND started_at IS NULL
@@ -1082,13 +875,7 @@ async fn begin_meeting(
     let Some(meeting) = started else {
         return Ok(tx.rollback().await?);
     };
-    let fila = match dono {
-        Some(d) => {
-            let ctx = monta_meeting_webhook(d, &meeting, "meeting.started");
-            enqueue_meeting_webhook(&mut tx, ctx, "meeting.started").await?
-        }
-        None => Vec::new(),
-    };
+    let fila = register_event(&mut tx, &audience, &meeting, Moment::Started).await?;
     tx.commit().await?;
     crate::webhooks::envia(state, fila).await;
 
