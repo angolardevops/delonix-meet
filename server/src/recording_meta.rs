@@ -14,23 +14,27 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use base64::Engine;
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use delonix_meet_application::recording_reader::RecordingReaderService;
+use delonix_meet_domain::content::recording_reader::{ReaderRepository, Thumbnails};
+pub(crate) use delonix_meet_domain::content::recording_reader::{
+    Segment as StoredSegment, Transcript as StoredTranscript,
+};
+use delonix_meet_facade::recording_reader::{PageWanted, RecordingReader};
+pub use delonix_meet_facade::recording_reader::{
+    Participant, ParticipantPage, PublishReq, Segment, Transcript,
+};
+use delonix_meet_store::content::{recording_library::PgShelf, recording_reader::PgReader};
+use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    recordings::{access, item_for, RecordingItem},
+    recordings::{shelf, Gate, RecordingItem},
+    seiva_ports::AuditTrail,
     AppState,
 };
-
-// ---------- paginação por cursor ----------
-
-pub(crate) const DEFAULT_PAGE_SIZE: i64 = 50;
-pub(crate) const MAX_PAGE_SIZE: i64 = 100;
 
 #[derive(Deserialize, Default)]
 pub struct PageQuery {
@@ -40,71 +44,12 @@ pub struct PageQuery {
     pub page_token: Option<String>,
 }
 
-impl PageQuery {
-    pub(crate) fn size(&self) -> Result<i64, ApiError> {
-        match self.page_size {
-            None => Ok(DEFAULT_PAGE_SIZE),
-            Some(n) if (1..=MAX_PAGE_SIZE).contains(&n) => Ok(n),
-            Some(_) => Err(ApiError::BadRequest(format!(
-                "page_size must be 1-{MAX_PAGE_SIZE}"
-            ))),
+impl From<PageQuery> for PageWanted {
+    fn from(q: PageQuery) -> Self {
+        Self {
+            page_size: q.page_size,
+            page_token: q.page_token,
         }
-    }
-
-    pub(crate) fn cursor(&self) -> Result<Option<(DateTime<Utc>, Uuid)>, ApiError> {
-        match self.page_token.as_deref() {
-            None | Some("") => Ok(None),
-            Some(t) => decode_cursor(t)
-                .map(Some)
-                .ok_or_else(|| ApiError::BadRequest("page_token inválido".into())),
-        }
-    }
-}
-
-/// Cursor opaco `(instante, id)`. O cliente não o interpreta.
-pub(crate) fn encode_cursor(at: DateTime<Utc>, id: Uuid) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(
-        "{}.{}",
-        at.timestamp_micros(),
-        id
-    ))
-}
-
-pub(crate) fn decode_cursor(token: &str) -> Option<(DateTime<Utc>, Uuid)> {
-    let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(token)
-        .ok()?;
-    let s = String::from_utf8(raw).ok()?;
-    let (micros, id) = s.split_once('.')?;
-    let at = DateTime::<Utc>::from_timestamp_micros(micros.parse().ok()?)?;
-    Some((at, id.parse().ok()?))
-}
-
-#[derive(Debug, Serialize)]
-pub struct Page<T> {
-    pub items: Vec<T>,
-    pub next_page_token: Option<String>,
-}
-
-/// Corta a página pedida (a consulta traz `size + 1`) e calcula o cursor.
-pub(crate) fn paginate<T>(
-    mut rows: Vec<T>,
-    size: i64,
-    key: impl Fn(&T) -> (DateTime<Utc>, Uuid),
-) -> Page<T> {
-    let more = rows.len() as i64 > size;
-    rows.truncate(size as usize);
-    let next_page_token = if more {
-        rows.last().map(|r| {
-            let (at, id) = key(r);
-            encode_cursor(at, id)
-        })
-    } else {
-        None
-    };
-    Page {
-        items: rows,
-        next_page_token,
     }
 }
 
@@ -146,17 +91,6 @@ pub(crate) fn normalize_tags(raw: &[String]) -> Result<Vec<String>, ApiError> {
 
 // ---------- publicação ----------
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct PublishReq {
-    /// Só `org` por agora: publicar para a organização do autor.
-    #[serde(default = "default_visibility")]
-    pub visibility: String,
-}
-
-fn default_visibility() -> String {
-    "org".into()
-}
-
 /// `POST /api/recordings/{id}/publish` — publica para a organização do autor.
 #[utoipa::path(
     post, path = "/api/recordings/{recording_id}/publish", tag = "recordings",
@@ -177,33 +111,8 @@ pub async fn publish(
     Path(id): Path<Uuid>,
     Json(req): Json<PublishReq>,
 ) -> Result<Json<RecordingItem>, ApiError> {
-    // Publicar é MOSTRAR A OUTREM, como partilhar e como o link público: pede
-    // o dono activo ou `recordings.publish` (`owned_item`), não «gerir
-    // metadados». Ver a R306 — com o `require_manage` de antes, um papel a quem
-    // a organização negava `recordings.publish` publicava a gravação de um
-    // colega por esta porta.
-    let rec = crate::recordings::owned_item(&state, id, auth.user_id).await?;
-    if req.visibility != "org" {
-        return Err(ApiError::BadRequest("visibility must be 'org'".into()));
-    }
-    rec.require_file()?;
-    sqlx::query(
-        "UPDATE recordings SET visibility = $2, published_at = COALESCE(published_at, now())
-         WHERE id = $1",
-    )
-    .bind(id)
-    .bind(&req.visibility)
-    .execute(&state.db)
-    .await?;
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "recording.published",
-        &id.to_string(),
-    )
-    .await;
-    item_for(&state, id, auth.user_id).await.map(Json)
+    let service = service(&state);
+    Ok(Json(service.publish(auth.user_id, id, req).await?))
 }
 
 /// `POST /api/recordings/{id}/unpublish` — volta a privada.
@@ -223,25 +132,7 @@ pub async fn unpublish(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<RecordingItem>, ApiError> {
-    // DESPUBLICAR fica em `require_manage`, de propósito, e não sobe para o
-    // `owned_item` como o `publish` subiu: retirar exposição não pode ser mais
-    // difícil do que criá-la. É a mesma razão por que desfazer uma partilha ou
-    // revogar um link não depende do estado da gravação (R304).
-    let a = access(&state, id, auth.user_id).await?;
-    a.require_manage()?;
-    sqlx::query("UPDATE recordings SET visibility = 'private', published_at = NULL WHERE id = $1")
-        .bind(id)
-        .execute(&state.db)
-        .await?;
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "recording.unpublished",
-        &id.to_string(),
-    )
-    .await;
-    item_for(&state, id, auth.user_id).await.map(Json)
+    Ok(Json(service(&state).unpublish(auth.user_id, id).await?))
 }
 
 // ---------- miniatura e visualizações ----------
@@ -263,19 +154,13 @@ pub async fn thumbnail(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse, ApiError> {
-    access(&state, id, auth.user_id).await?;
-    let data = tokio::fs::read(crate::media_probe::thumbnail_path(
-        &state.config.recordings_dir,
-        id,
-    ))
-    .await
-    .map_err(|_| ApiError::NotFound)?;
+    let image = service(&state).thumbnail(auth.user_id, id).await?;
     Ok((
         [
             (header::CONTENT_TYPE, "image/jpeg"),
             (header::CACHE_CONTROL, "private, max-age=300"),
         ],
-        data,
+        image,
     ))
 }
 
@@ -298,68 +183,11 @@ pub async fn record_view(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    let a = access(&state, id, auth.user_id).await?;
-    a.require_file()?;
-    sqlx::query(
-        "INSERT INTO recording_views (recording_id, user_id) VALUES ($1, $2)
-         ON CONFLICT (recording_id, user_id, viewed_on) DO UPDATE SET last_at = now()",
-    )
-    .bind(id)
-    .bind(auth.user_id)
-    .execute(&state.db)
-    .await?;
+    service(&state).count_view(auth.user_id, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------- participantes ----------
-
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct Participant {
-    pub user_id: Uuid,
-    pub username: String,
-    pub joined_at: DateTime<Utc>,
-}
-
-/// Página de participantes — o `Page<Participant>` com nome, para o contrato
-/// poder referir a forma em vez de a descrever em prosa.
-///
-/// `next_page_token` NÃO leva `skip_serializing_if`, ao contrário do
-/// `TrunkPage`: o `Page<T>` serializa-o sempre, e na última página sai `null`.
-/// Tirá-lo mudava o fio para quem já lê estas duas rotas.
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-pub struct ParticipantPage {
-    pub items: Vec<Participant>,
-    /// Cursor da página seguinte; `null` na última.
-    pub next_page_token: Option<String>,
-}
-
-async fn participants_of_room(
-    state: &AppState,
-    room_id: Uuid,
-    q: &PageQuery,
-) -> Result<ParticipantPage, ApiError> {
-    let size = q.size()?;
-    let cursor = q.cursor()?;
-    let rows: Vec<Participant> = sqlx::query_as(
-        "SELECT p.user_id, u.username, p.joined_at
-         FROM room_participants p JOIN users u ON u.id = p.user_id
-         WHERE p.room_id = $1
-           AND ($2::timestamptz IS NULL OR (p.joined_at, p.user_id) > ($2, $3))
-         ORDER BY p.joined_at, p.user_id
-         LIMIT $4",
-    )
-    .bind(room_id)
-    .bind(cursor.map(|c| c.0))
-    .bind(cursor.map(|c| c.1))
-    .bind(size + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let pagina = paginate(rows, size, |p| (p.joined_at, p.user_id));
-    Ok(ParticipantPage {
-        items: pagina.items,
-        next_page_token: pagina.next_page_token,
-    })
-}
 
 /// `GET /api/recordings/{id}/participants` — quem esteve na sala da gravação.
 #[utoipa::path(
@@ -379,9 +207,9 @@ pub async fn recording_participants(
     Path(id): Path<Uuid>,
     Query(q): Query<PageQuery>,
 ) -> Result<Json<ParticipantPage>, ApiError> {
-    let a = access(&state, id, auth.user_id).await?;
-    a.require_direct_relation("recording.participants_forbidden")?;
-    participants_of_room(&state, a.room_id, &q).await.map(Json)
+    let service = service(&state);
+    let page = service.participants(auth.user_id, id, q.into()).await?;
+    Ok(Json(page))
 }
 
 /// `GET /api/rooms/{code}/participants` — só para quem esteve na sala.
@@ -402,105 +230,46 @@ pub async fn room_participants(
     Path(code): Path<String>,
     Query(q): Query<PageQuery>,
 ) -> Result<Json<ParticipantPage>, ApiError> {
-    let room = crate::recordings::participated_room(&state, &code, auth.user_id).await?;
-    participants_of_room(&state, room.id, &q).await.map(Json)
+    let service = service(&state);
+    let page = service
+        .room_participants(auth.user_id, &code, q.into())
+        .await?;
+    Ok(Json(page))
 }
 
 // ---------- transcrição ----------
 
-/// Um segmento da transcrição (forma guardada pelo ai-worker, migração 0054).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
-pub struct Segment {
-    pub start_ms: i64,
-    pub end_ms: i64,
-    pub text: String,
-    #[serde(default)]
-    pub confidence: Option<f32>,
-}
-
-/// Lê os segmentos guardados, deitando fora os que não fazem sentido
-/// (texto vazio, fim antes do início) em vez de falhar o leitor inteiro.
-pub(crate) fn parse_segments(v: serde_json::Value) -> Vec<Segment> {
-    let raw: Vec<serde_json::Value> = serde_json::from_value(v).unwrap_or_default();
-    let mut out: Vec<Segment> = raw
-        .into_iter()
-        .filter_map(|x| serde_json::from_value::<Segment>(x).ok())
-        .filter(|s| s.start_ms >= 0 && s.end_ms >= s.start_ms && !s.text.trim().is_empty())
-        .map(|mut s| {
-            s.text = s.text.trim().to_string();
-            s
-        })
-        .collect();
-    out.sort_by_key(|s| s.start_ms);
-    out
-}
-
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-pub struct Transcript {
-    pub recording_id: Uuid,
-    /// `none` | `transcribing` | `ready` | `failed`.
-    pub status: String,
-    pub progress_pct: Option<i16>,
-    pub language: Option<String>,
-    pub confidence: Option<f32>,
-    pub transcribed_at: Option<DateTime<Utc>>,
-    pub error: Option<String>,
-    pub text: String,
-    pub segments: Vec<Segment>,
-}
-
-pub(crate) struct StoredTranscript {
-    pub status: String,
-    pub progress_pct: Option<i16>,
-    pub language: Option<String>,
-    pub confidence: Option<f32>,
-    pub transcribed_at: Option<DateTime<Utc>>,
-    pub error: Option<String>,
-    pub text: String,
-    pub segments: Vec<Segment>,
-}
-
+/// A transcrição guardada. **Não autoriza nada**: é de quem chama.
 pub(crate) async fn load_transcript(
     state: &AppState,
     id: Uuid,
 ) -> Result<StoredTranscript, ApiError> {
-    type Row = (
-        String,
-        Option<i16>,
-        Option<String>,
-        Option<f32>,
-        Option<DateTime<Utc>>,
-        Option<String>,
-        String,
-        serde_json::Value,
-    );
-    let (status, progress, language, confidence, at, error, text, segs): Row = sqlx::query_as(
-        "SELECT status, progress_pct, transcript_language, transcript_confidence,
-                transcribed_at, transcript_error, transcript, transcript_segments
-         FROM recordings WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(&state.db)
-    .await?;
-    let t_status = if status == "transcribing" {
-        "transcribing"
-    } else if at.is_none() {
-        "none"
-    } else if error.is_some() {
-        "failed"
-    } else {
-        "ready"
-    };
-    Ok(StoredTranscript {
-        status: t_status.into(),
-        progress_pct: (status == "transcribing").then_some(progress).flatten(),
-        language,
-        confidence,
-        transcribed_at: at,
-        error,
-        text,
-        segments: parse_segments(segs),
-    })
+    let found = PgReader(state.db.clone()).transcript(id).await?;
+    found.ok_or(ApiError::NotFound)
+}
+
+/// As miniaturas vivem ao lado dos ficheiros das gravações.
+struct ThumbnailFiles<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl Thumbnails for ThumbnailFiles<'_> {
+    async fn read(&self, recording_id: Uuid) -> Option<Vec<u8>> {
+        let dir = &self.0.config.recordings_dir;
+        let path = crate::media_probe::thumbnail_path(dir, recording_id);
+        tokio::fs::read(path).await.ok()
+    }
+}
+
+fn service(
+    state: &AppState,
+) -> RecordingReaderService<PgShelf, Gate<'_>, PgReader, ThumbnailFiles<'_>, AuditTrail> {
+    RecordingReaderService {
+        shelf: shelf(state),
+        gate: Gate(state),
+        repository: PgReader(state.db.clone()),
+        thumbnails: ThumbnailFiles(state),
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
 /// `GET /api/recordings/{id}/transcript` — texto e segmentos com tempos.
@@ -520,20 +289,7 @@ pub async fn transcript(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Transcript>, ApiError> {
-    let a = access(&state, id, auth.user_id).await?;
-    a.require_direct_relation("recording.transcript_forbidden")?;
-    let t = load_transcript(&state, id).await?;
-    Ok(Json(Transcript {
-        recording_id: id,
-        status: t.status,
-        progress_pct: t.progress_pct,
-        language: t.language,
-        confidence: t.confidence,
-        transcribed_at: t.transcribed_at,
-        error: t.error,
-        text: t.text,
-        segments: t.segments,
-    }))
+    Ok(Json(service(&state).transcript(auth.user_id, id).await?))
 }
 
 /// Valida o instante de um comentário/capítulo contra a duração medida.
@@ -555,75 +311,6 @@ pub(crate) fn check_t_ms(t_ms: i64, duration_ms: Option<i64>) -> Result<(), ApiE
 mod tests {
     use super::*;
 
-    /// O `ParticipantPage` só vale a pena se serializar EXACTAMENTE como o
-    /// `Page<Participant>` que as duas rotas devolviam antes de ter nome. Um
-    /// `skip_serializing_if` acrescentado a qualquer um dos dois tira o
-    /// `next_page_token` da última página e quebra quem já lê a rota — este
-    /// teste é o que impede isso de passar.
-    #[test]
-    fn participant_page_serializa_como_o_page_generico() {
-        let p = Participant {
-            user_id: Uuid::nil(),
-            username: "ana".into(),
-            joined_at: DateTime::<Utc>::from_timestamp_micros(1_789_000_000_123_456).unwrap(),
-        };
-        let generico = Page {
-            items: vec![p],
-            next_page_token: None,
-        };
-        let json_generico = serde_json::to_value(&generico).unwrap();
-        let nomeado = ParticipantPage {
-            items: generico.items,
-            next_page_token: generico.next_page_token,
-        };
-        assert_eq!(json_generico, serde_json::to_value(&nomeado).unwrap());
-        // E o cursor da última página sai como `null`, não desaparece.
-        assert!(serde_json::to_value(&nomeado).unwrap()["next_page_token"].is_null());
-
-        let com_cursor = ParticipantPage {
-            items: nomeado.items,
-            next_page_token: Some("abc".into()),
-        };
-        assert_eq!(
-            serde_json::to_value(&com_cursor).unwrap()["next_page_token"],
-            "abc"
-        );
-    }
-
-    #[test]
-    fn cursor_ida_e_volta() {
-        let at = DateTime::<Utc>::from_timestamp_micros(1_789_000_000_123_456).unwrap();
-        let id = Uuid::new_v4();
-        assert_eq!(decode_cursor(&encode_cursor(at, id)), Some((at, id)));
-        assert_eq!(decode_cursor("lixo"), None);
-        assert_eq!(decode_cursor(""), None);
-    }
-
-    #[test]
-    fn page_size_fora_do_intervalo_e_recusado_e_nao_cortado() {
-        let q = PageQuery {
-            page_size: Some(500),
-            page_token: None,
-        };
-        assert!(q.size().is_err());
-        assert_eq!(PageQuery::default().size().unwrap(), DEFAULT_PAGE_SIZE);
-    }
-
-    #[test]
-    fn paginate_so_da_cursor_quando_ha_mais() {
-        // Microssegundos: é a resolução do `timestamptz` de onde o cursor vem.
-        let at = DateTime::<Utc>::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
-        let rows: Vec<(DateTime<Utc>, Uuid)> = (0..3).map(|_| (at, Uuid::new_v4())).collect();
-        let p = paginate(rows.clone(), 2, |r| *r);
-        assert_eq!(p.items.len(), 2);
-        assert_eq!(
-            p.next_page_token.as_deref().and_then(decode_cursor),
-            Some(rows[1])
-        );
-        let p = paginate(rows, 3, |r| *r);
-        assert!(p.next_page_token.is_none());
-    }
-
     #[test]
     fn etiquetas_normalizadas_e_limites_recusados() {
         let t =
@@ -633,22 +320,6 @@ mod tests {
         let muitas: Vec<String> = (0..21).map(|i| format!("t{i}")).collect();
         assert!(normalize_tags(&muitas).is_err());
         assert!(normalize_tags(&["a,b".into()]).is_err());
-    }
-
-    #[test]
-    fn segmentos_invalidos_saem_sem_partir_o_resto() {
-        let v = serde_json::json!([
-            {"start_ms": 5000, "end_ms": 6000, "text": " segundo ", "confidence": 0.8},
-            {"start_ms": 0, "end_ms": 4000, "text": "primeiro"},
-            {"start_ms": 7000, "end_ms": 6500, "text": "fim antes do início"},
-            {"start_ms": 8000, "end_ms": 9000, "text": "   "},
-            {"start_ms": "não é número", "text": "forma errada"}
-        ]);
-        let s = parse_segments(v);
-        assert_eq!(s.len(), 2);
-        assert_eq!(s[0].text, "primeiro");
-        assert_eq!(s[1].text, "segundo");
-        assert!(parse_segments(serde_json::json!({"não": "é lista"})).is_empty());
     }
 
     #[test]

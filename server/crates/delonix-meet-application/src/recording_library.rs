@@ -189,25 +189,25 @@ impl<S: Shelf, A: AuditSink> RecordingLibrary for RecordingLibraryService<S, A> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::Utc;
     use delonix_meet_domain::content::recording_library::RoomVisit;
     use seiva_core::testing::RecordingAuditSink;
     use std::sync::Mutex;
 
-    const OWNER: Uuid = Uuid::from_u128(1);
-    const GUEST: Uuid = Uuid::from_u128(2);
-    const DEPARTED: Uuid = Uuid::from_u128(3);
-    const STRANGER: Uuid = Uuid::from_u128(4);
-    const TAPE: Uuid = Uuid::from_u128(9);
+    pub(crate) const OWNER: Uuid = Uuid::from_u128(1);
+    pub(crate) const GUEST: Uuid = Uuid::from_u128(2);
+    pub(crate) const DEPARTED: Uuid = Uuid::from_u128(3);
+    pub(crate) const STRANGER: Uuid = Uuid::from_u128(4);
+    pub(crate) const TAPE: Uuid = Uuid::from_u128(9);
 
     /// Uma gravação, de `OWNER`. `DEPARTED` esteve na sala e saiu da
     /// organização.
     #[derive(Default)]
-    struct OneTape(Mutex<Vec<Change>>);
+    pub(crate) struct OneTape(Mutex<Vec<Change>>);
 
-    fn tape(viewer: Uuid) -> Entry {
+    pub(crate) fn tape(viewer: Uuid) -> Entry {
         Entry {
             id: TAPE,
             room_id: Uuid::nil(),

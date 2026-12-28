@@ -33,7 +33,7 @@ use crate::{
     auth::AuthUser,
     error::ApiError,
     recording_chapters::{parse_llm_chapters, transcript_digest},
-    recording_meta::{normalize_tags, Segment},
+    recording_meta::{normalize_tags, StoredSegment as Segment},
     AppState,
 };
 

@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    recording_meta::{check_t_ms, load_transcript, Segment},
+    recording_meta::{check_t_ms, load_transcript, StoredSegment as Segment},
     recordings::access,
     AppState,
 };
