@@ -478,7 +478,7 @@ fn item_refusal(e: ApiError) -> DomainError {
 }
 
 /// As mesmas funções de `org.rs` e `roles.rs` que as rotas de um só membro usam.
-struct Administration<'a>(&'a AppState);
+struct Administration<'a>(&'a Arc<AppState>);
 
 #[async_trait::async_trait]
 impl MemberAdministration for Administration<'_> {
@@ -503,7 +503,7 @@ impl MemberAdministration for Administration<'_> {
         role_id: Uuid,
     ) -> Result<bool, DomainError> {
         let done = crate::roles::assign_role_as(self.0, org_id, actor, user_id, role_id).await;
-        Ok(done.map_err(item_refusal)?.0)
+        Ok(done.map_err(item_refusal)?.changed)
     }
 
     async fn set_department(

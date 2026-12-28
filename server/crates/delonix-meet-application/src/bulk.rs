@@ -38,9 +38,18 @@ pub(crate) async fn record(
     action: &str,
     summary: serde_json::Value,
 ) {
+    record_text(audit, caller, action, &summary.to_string()).await;
+}
+
+pub(crate) async fn record_text(
+    audit: &impl AuditSink,
+    caller: &Caller,
+    action: &str,
+    summary: &str,
+) {
     let entry = AuditEntry::new(caller.user_id().to_string(), action, "ok")
         .in_tenant(Some(caller.org_id().to_string()))
-        .with_detail("summary", summary.to_string())
+        .with_detail("summary", summary)
         .redacted();
     let _ = audit.record(&entry).await;
 }

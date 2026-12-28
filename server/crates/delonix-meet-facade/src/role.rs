@@ -399,3 +399,16 @@ pub trait RolesAdmin {
         cmd: PutCapabilitiesReq,
     ) -> Result<RoleCapabilities, DomainError>;
 }
+
+/// Atribuir papéis a pessoas. Quem chama já confirmou que quem pede gere as
+/// contas do departamento da pessoa.
+#[facade(version = "v1")]
+pub trait RoleAssignments {
+    #[requires("admin.manage_accounts")]
+    async fn assign(
+        &self,
+        caller: &Caller,
+        user_id: Uuid,
+        cmd: AssignRoleReq,
+    ) -> Result<RoleAssignment, DomainError>;
+}

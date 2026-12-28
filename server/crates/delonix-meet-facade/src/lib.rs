@@ -23,6 +23,7 @@ pub mod entry_rules;
 pub mod import;
 pub mod invitation;
 pub mod live_page;
+pub mod member;
 pub mod mfa;
 pub mod own_account;
 pub mod passkeys;

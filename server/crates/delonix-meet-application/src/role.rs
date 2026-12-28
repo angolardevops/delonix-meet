@@ -18,12 +18,12 @@ use delonix_meet_facade::role::{
     RoleCapabilityRow, RoleLimitsDto, RolePage, RoleRef, RoleScopeDto, Roles, SodWarning,
 };
 use delonix_meet_facade::Caller;
-use seiva_core::ports::{AuditEntry, AuditSink};
+use seiva_core::ports::AuditSink;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::bulk::record;
+use crate::bulk::{record, record_text};
 
 pub struct RoleService<R, H, S, A> {
     pub repository: R,
@@ -308,12 +308,7 @@ where
 
     async fn matrix_csv(&self, caller: &Caller) -> Result<String, DomainError> {
         let out = csv(&self.repository.load(caller.org_id()).await?);
-        let actor = caller.user_id().to_string();
-        let entry = AuditEntry::new(actor, "role.matrix_exported", "ok")
-            .in_tenant(Some(caller.org_id().to_string()))
-            .with_detail("summary", "csv")
-            .redacted();
-        let _ = self.audit.record(&entry).await;
+        record_text(&self.audit, caller, "role.matrix_exported", "csv").await;
         Ok(out)
     }
 

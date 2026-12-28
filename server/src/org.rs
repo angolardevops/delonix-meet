@@ -12,6 +12,16 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use delonix_meet_application::{
+    member::{dto as member_dto, MemberService},
+    role_assignment::AssignmentGuard,
+};
+use delonix_meet_domain::organization::member::{Member, MemberRepository, NewMember};
+pub use delonix_meet_facade::member::Employee;
+use delonix_meet_facade::member::{AddEmployeeReq, AddEmployeeResp, Members, UpdateEmployeeReq};
+use delonix_meet_facade::Caller;
+use delonix_meet_store::identity::role::PgRoles;
+
 use crate::{auth::AuthUser, error::ApiError, AppState};
 
 #[derive(Debug, Serialize, utoipa::ToSchema, sqlx::FromRow)]
@@ -329,37 +339,6 @@ pub struct Branch {
 /// Ver ADR-0004 (mesmo padrão de `meetings::MEETING_COLUMNS`): estava copiada
 /// à mão em `create_branch` e `list_branches`.
 const BRANCH_COLUMNS: &str = "id, org_id, name, location, created_at";
-
-#[derive(Debug, Serialize, utoipa::ToSchema, sqlx::FromRow)]
-pub struct Employee {
-    pub user_id: Uuid,
-    pub username: String,
-    pub email: String,
-    pub role: String,
-    pub title: String,
-    pub branch_id: Option<Uuid>,
-    pub branch_name: Option<String>,
-    /// Último evento de auditoria do membro (login, etc.). Só preenchido na listagem.
-    #[sqlx(default)]
-    pub last_active: Option<DateTime<Utc>>,
-    /// Telefone E.164 do membro NESTA org. Só o vê um admin ou o próprio; para
-    /// os colegas vai `null` e basta-lhes `can_sms`.
-    #[sqlx(default)]
-    pub phone: Option<String>,
-    /// `odoo` | `manual` | `null` — quem escreveu o número (ver migração 0060).
-    #[sqlx(default)]
-    pub phone_source: Option<String>,
-    /// Tem número e não desligou os SMS de contactos. Não diz se QUEM PERGUNTA
-    /// pode enviar: isso é a política da org.
-    #[sqlx(default)]
-    pub can_sms: bool,
-}
-
-/// Sem `last_active` (só a listagem o traz, via subquery à parte). Estava
-/// copiada à mão em `add_employee` e `update_employee`; `list_employees`
-/// agora compõe a partir daqui em vez de repetir a lista (ADR-0004).
-const EMPLOYEE_COLUMNS: &str =
-    "m.user_id, u.username, u.email, m.role, m.title, m.branch_id, b.name AS branch_name";
 
 #[derive(Debug, Serialize, utoipa::ToSchema, sqlx::FromRow)]
 pub struct Group {
@@ -892,42 +871,35 @@ pub async fn list_branches(
 
 // ---------- employees ----------
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct AddEmployeeReq {
-    /// Adicionar por email: se o utilizador existir liga-o; senão cria a conta.
-    pub email: String,
-    #[serde(default)]
-    pub username: Option<String>,
-    #[serde(default)]
-    pub password: Option<String>,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub role: Option<String>,
-    #[serde(default)]
-    pub branch_id: Option<Uuid>,
+/// Quem gere as contas desta organização.
+async fn accounts_manager(
+    state: &AppState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Caller, ApiError> {
+    let (cap, scope) = (Capability::AdminManageAccounts, ResourceScope::Organization);
+    require_capability(state, org_id, user_id, cap, scope).await?;
+    Ok(Caller::verified(user_id, org_id))
 }
 
-/// Org-first: o email de quem entra (colaborador OU convidado) tem de ser do
-/// domínio da organização. Orgs legadas sem domínio definido (`email_domain`
-/// vazio) não são restringidas. Partilhado por `add_employee` e as duas
-/// entradas de convite (`create_invite`, `bulk_create_invites`) — a mesma
-/// regra em três sítios já ficou esquecida uma vez (ver comentário sobre a
-/// R25/`ForeignOrg` abaixo); não duplicar de novo.
-async fn require_org_domain(state: &AppState, org_id: Uuid, email: &str) -> Result<(), ApiError> {
-    let org_domain: Option<(String,)> =
-        sqlx::query_as("SELECT email_domain FROM organizations WHERE id = $1")
-            .bind(org_id)
-            .fetch_optional(&state.db)
-            .await?;
-    if let Some((dom,)) = org_domain {
-        if !dom.is_empty() && email.split('@').nth(1) != Some(dom.as_str()) {
-            return Err(ApiError::BadRequest(format!(
-                "o email tem de ser do domínio da organização (@{dom})"
-            )));
-        }
+type MembersOfOrg = MemberService<
+    PgMembers,
+    PgRoles,
+    PgRoleHolders,
+    NewcomerExtension,
+    crate::seiva_ports::AuditTrail,
+>;
+
+fn members(state: &Arc<AppState>) -> MembersOfOrg {
+    MemberService {
+        repository: PgMembers(state.clone()),
+        guard: AssignmentGuard {
+            roles: PgRoles::new(state.db.clone()),
+            holders: PgRoleHolders(state.clone()),
+        },
+        welcome: NewcomerExtension(state.clone()),
+        audit: crate::seiva_ports::AuditTrail::new(state.db.clone()),
     }
-    Ok(())
 }
 
 /// Adiciona um colaborador por email (só admin). Se a conta não existir, é
@@ -954,170 +926,8 @@ pub async fn add_employee(
     Path(org_id): Path<Uuid>,
     Json(req): Json<AddEmployeeReq>,
 ) -> Result<Json<AddEmployeeResp>, ApiError> {
-    require_capability(
-        &state,
-        org_id,
-        auth.user_id,
-        Capability::AdminManageAccounts,
-        ResourceScope::Organization,
-    )
-    .await?;
-    let email = delonix_meet_domain::identity::validation::normalize_email(&req.email);
-    // Antes faltava aqui o limite de 254 caracteres que auth::register já
-    // impunha — mesma política de email, agora num só sítio (ADR-0004, Fase 2).
-    delonix_meet_domain::identity::validation::validate_email(&email)
-        .map_err(ApiError::BadRequest)?;
-    require_org_domain(&state, org_id, &email).await?;
-    let role = req.role.as_deref().unwrap_or("member");
-    if !matches!(role, "admin" | "member") {
-        return Err(ApiError::BadRequest("role inválido".into()));
-    }
-
-    // Utilizador existente ou criar novo.
-    let existing: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM users WHERE email = $1")
-        .bind(&email)
-        .fetch_optional(&state.db)
-        .await?;
-    // Uma conta que já pertença a OUTRA organização não é reclamada por email —
-    // a mesma regra `ForeignOrg` de `meetings_v1::resolve_org_user` e da R25.
-    // O domínio da org é a primeira barreira, mas não a única que interessa:
-    // uma org LEGADA com `email_domain` vazio salta a verificação acima, e sem
-    // isto o seu admin puxava qualquer conta existente (de qualquer domínio)
-    // para dentro da org, como admin, tornando-se colega dela em `room_access`
-    // — provado ao vivo a 2026-09-16. Re-adicionar alguém que já é membro DESTA
-    // org continua a funcionar (mudar papel/filial): a guarda é só o outro org.
-    if let Some((id,)) = existing {
-        let noutra_org: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM org_members
-                           WHERE user_id = $1 AND org_id <> $2 AND archived_at IS NULL)",
-        )
-        .bind(id)
-        .bind(org_id)
-        .fetch_one(&state.db)
-        .await?;
-        if noutra_org {
-            return Err(ApiError::Conflict(format!(
-                "a conta {email} já pertence a outra organização; \
-                 a entrada numa segunda organização tem de ser feita pelo dono da conta"
-            )));
-        }
-    }
-    // Password temporária gerada quando o admin não indica nenhuma. Sai UMA vez,
-    // nesta resposta, para o admin a entregar ao colaborador.
-    let mut temporary_password: Option<String> = None;
-    let user_id = match existing {
-        Some((id,)) => id,
-        None => {
-            let username = req
-                .username
-                .as_deref()
-                .map(|s| s.trim().to_string())
-                .filter(|s| s.len() >= 2)
-                .unwrap_or_else(|| email.split('@').next().unwrap_or("employee").to_string());
-            // Nunca uma password FIXA: `changeme123` abria a conta de qualquer
-            // colaborador recém-adicionado a quem soubesse o email (R150).
-            let password = match req.password.as_deref() {
-                Some(p) => {
-                    delonix_meet_domain::identity::validation::validate_password(p)
-                        .map_err(ApiError::BadRequest)?;
-                    p.to_string()
-                }
-                None => {
-                    let p = delonix_meet_core::crypto::random_hex(12);
-                    temporary_password = Some(p.clone());
-                    p
-                }
-            };
-            let hash = crate::auth::hash_password(&password)?;
-            let row: Result<(Uuid,), sqlx::Error> = sqlx::query_as(
-                "INSERT INTO users (email, username, password_hash) VALUES ($1, $2, $3) RETURNING id",
-            )
-            .bind(&email)
-            .bind(&username)
-            .bind(&hash)
-            .fetch_one(&state.db)
-            .await;
-            match row {
-                Ok((id,)) => id,
-                Err(sqlx::Error::Database(db)) if db.is_unique_violation() => {
-                    return Err(ApiError::Conflict("email ou username já existe".into()))
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-    };
-
-    // Papel pedido → papel de sistema, com a regra da escalada (ADR-0008 §5).
-    let wanted = if role == "admin" {
-        SystemRole::Admin
-    } else {
-        SystemRole::Member
-    };
-    crate::roles::ensure_can_assign_system(&state, org_id, auth.user_id, wanted).await?;
-    // Pertença nova ocupa lugar: o tecto verifica-se com a org bloqueada.
-    let mut tx = state.db.begin().await?;
-    let existing_member = member_state(&mut *tx, org_id, user_id).await?;
-    if existing_member.is_none() {
-        let (used, limit) = seat_usage_tx(&mut tx, org_id, true).await?;
-        delonix_meet_domain::organization::seats::check_activation(used, 1, limit)?;
-    }
-    // O papel NÃO se escreve aqui: `role` é derivado de `role_id` (0053). Uma
-    // pertença nova recebe o papel de sistema pelo gatilho; uma existente muda
-    // por `set_system_role` a seguir.
-    sqlx::query(
-        "INSERT INTO org_members (org_id, user_id, branch_id, role, title) VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (org_id, user_id) DO UPDATE SET branch_id = $3, title = $5",
-    )
-    .bind(org_id)
-    .bind(user_id)
-    .bind(req.branch_id)
-    .bind(role)
-    .bind(req.title.trim())
-    .execute(&mut *tx)
-    .await
-    .map_err(map_member_write_error)?;
-    tx.commit().await.map_err(map_member_write_error)?;
-    // Reenviar a mesma pessoa mudava o papel (`DO UPDATE SET role`): mantém-se,
-    // mas só quando o pedido diz qual — um reenvio sem `role` já não despromove.
-    if existing_member.is_some() && req.role.is_some() {
-        set_system_role(&state, org_id, user_id, wanted).await?;
-    }
-    if existing_member.is_none() {
-        crate::ramais::assign_on_join(&state, org_id, user_id).await;
-    }
-
-    let emp: Employee = sqlx::query_as(&format!(
-        "SELECT {EMPLOYEE_COLUMNS}
-           FROM org_members m JOIN users u ON u.id = m.user_id
-           LEFT JOIN branches b ON b.id = m.branch_id
-           WHERE m.org_id = $1 AND m.user_id = $2"
-    ))
-    .bind(org_id)
-    .bind(user_id)
-    .fetch_one(&state.db)
-    .await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "member.added",
-        &emp.email,
-    )
-    .await;
-    Ok(Json(AddEmployeeResp {
-        employee: emp,
-        temporary_password,
-    }))
-}
-
-/// O colaborador adicionado e, SÓ quando a conta nasceu sem password
-/// indicada, a password temporária gerada — mostrada uma vez.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct AddEmployeeResp {
-    #[serde(flatten)]
-    pub employee: Employee,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub temporary_password: Option<String>,
+    let caller = accounts_manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(members(&state).add(&caller, req).await?))
 }
 
 /// Colaboradores activos da organização (membros), com a última actividade.
@@ -1148,29 +958,9 @@ pub async fn list_employees(
         return Ok(Json(page).into_response());
     }
     // O número é dado pessoal: colegas sabem que existe (`can_sms`), não qual é.
-    let emps: Vec<Employee> = sqlx::query_as(
-        r#"SELECT m.user_id, u.username, u.email, m.role, m.title, m.branch_id, b.name AS branch_name,
-                  (SELECT MAX(a.created_at) FROM audit_logs a WHERE a.actor_id = m.user_id) AS last_active,
-                  CASE WHEN $2 OR m.user_id = $3 THEN m.phone_e164 END AS phone,
-                  CASE WHEN $2 OR m.user_id = $3 THEN m.phone_source END AS phone_source,
-                  (m.phone_e164 IS NOT NULL AND NOT u.sms_contact_opt_out) AS can_sms
-           FROM org_members m JOIN users u ON u.id = m.user_id
-           LEFT JOIN branches b ON b.id = m.branch_id
-           WHERE m.org_id = $1 AND m.archived_at IS NULL ORDER BY u.username"#,
-    )
-    .bind(org_id)
-    .bind(is_admin)
-    .bind(auth.user_id)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(emps).into_response())
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct UpdateEmployeeReq {
-    pub role: Option<String>,
-    pub title: Option<String>,
-    pub branch_id: Option<Uuid>,
+    let caller = Caller::verified(auth.user_id, org_id);
+    let found = members(&state).list(&caller, is_admin).await?;
+    Ok(Json(found).into_response())
 }
 
 /// Altera papel, cargo e/ou filial de um membro (só admin).
@@ -1193,61 +983,8 @@ pub async fn update_employee(
     Path((org_id, user_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateEmployeeReq>,
 ) -> Result<Json<Employee>, ApiError> {
-    require_capability(
-        &state,
-        org_id,
-        auth.user_id,
-        Capability::AdminManageAccounts,
-        ResourceScope::Organization,
-    )
-    .await?;
-    if let Some(role) = &req.role {
-        if !matches!(role.as_str(), "admin" | "member") {
-            return Err(ApiError::BadRequest("role inválido".into()));
-        }
-    }
-    if let Some(role) = &req.role {
-        let wanted = if role == "admin" {
-            SystemRole::Admin
-        } else {
-            SystemRole::Member
-        };
-        // Só quem é membro desta org; o 404 do fim continua a ser a resposta a um estranho.
-        if role_in_org(&state, org_id, user_id).await?.is_some() {
-            crate::roles::ensure_can_assign_system(&state, org_id, auth.user_id, wanted).await?;
-            set_system_role(&state, org_id, user_id, wanted).await?;
-        }
-    }
-    if let Some(title) = &req.title {
-        let title = title.trim();
-        sqlx::query("UPDATE org_members SET title = $1 WHERE org_id = $2 AND user_id = $3")
-            .bind(title)
-            .bind(org_id)
-            .bind(user_id)
-            .execute(&state.db)
-            .await?;
-    }
-    if req.branch_id.is_some() || req.role.is_some() {
-        if let Some(branch_id) = req.branch_id {
-            sqlx::query("UPDATE org_members SET branch_id = $1 WHERE org_id = $2 AND user_id = $3")
-                .bind(branch_id)
-                .bind(org_id)
-                .bind(user_id)
-                .execute(&state.db)
-                .await?;
-        }
-    }
-    let emp: Employee = sqlx::query_as(&format!(
-        "SELECT {EMPLOYEE_COLUMNS}
-           FROM org_members m JOIN users u ON u.id = m.user_id
-           LEFT JOIN branches b ON b.id = m.branch_id
-           WHERE m.org_id = $1 AND m.user_id = $2"
-    ))
-    .bind(org_id)
-    .bind(user_id)
-    .fetch_one(&state.db)
-    .await?;
-    Ok(Json(emp))
+    let caller = accounts_manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(members(&state).update(&caller, user_id, req).await?))
 }
 
 /// Arquiva o acesso de um membro (soft delete, só admin). Um utilizador que
@@ -1269,35 +1006,8 @@ pub async fn remove_employee(
     auth: AuthUser,
     Path((org_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    require_capability(
-        &state,
-        org_id,
-        auth.user_id,
-        Capability::AdminManageAccounts,
-        ResourceScope::Organization,
-    )
-    .await?;
-    if user_id == auth.user_id {
-        return Err(ApiError::BadRequest(
-            "não podes arquivar o teu próprio acesso".into(),
-        ));
-    }
-    // Soft delete com razão `removed` (volta por convite, não por reactivar) e
-    // as regras do último dono e das aprovações (ADR-0008 §5–§7). Contrato do
-    // #90: quem não é membro activo → 404.
-    let mut tx = state.db.begin().await?;
-    if !archive_member_tx(&mut tx, org_id, user_id, "removed", Some(auth.user_id)).await? {
-        return Err(ApiError::NotFound);
-    }
-    tx.commit().await.map_err(map_member_write_error)?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "member.removed",
-        &user_id.to_string(),
-    )
-    .await;
+    let caller = accounts_manager(&state, org_id, auth.user_id).await?;
+    members(&state).remove(&caller, user_id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -3644,6 +3354,286 @@ pub(crate) async fn expire_guests(state: &AppState) -> Result<u64, ApiError> {
     Ok(n)
 }
 
+#[derive(sqlx::FromRow)]
+struct MemberRow {
+    user_id: Uuid,
+    username: String,
+    email: String,
+    role: String,
+    title: String,
+    branch_id: Option<Uuid>,
+    branch_name: Option<String>,
+    last_active: Option<DateTime<Utc>>,
+    phone: Option<String>,
+    phone_source: Option<String>,
+    can_sms: bool,
+}
+
+impl From<MemberRow> for Member {
+    fn from(r: MemberRow) -> Self {
+        Self {
+            user_id: r.user_id,
+            username: r.username,
+            email: r.email,
+            role: r.role,
+            title: r.title,
+            branch_id: r.branch_id,
+            branch_name: r.branch_name,
+            last_active: r.last_active,
+            phone: r.phone,
+            phone_source: r.phone_source,
+            can_sms: r.can_sms,
+        }
+    }
+}
+
+const MEMBER_COLUMNS: &str =
+    "m.user_id, u.username, u.email, m.role, m.title, m.branch_id, b.name AS branch_name";
+
+/// Os activos, ou só os de `ids`. O telefone é de quem o tem e dos
+/// administradores.
+async fn listed_members(
+    db: &sqlx::PgPool,
+    org_id: Uuid,
+    viewer: Uuid,
+    sees_phones: bool,
+    ids: Option<&[Uuid]>,
+) -> sqlx::Result<Vec<Member>> {
+    let rows: Vec<MemberRow> = sqlx::query_as(&format!(
+        "SELECT {MEMBER_COLUMNS},
+                (SELECT MAX(a.created_at) FROM audit_logs a WHERE a.actor_id = m.user_id) AS last_active,
+                CASE WHEN $2 OR m.user_id = $3 THEN m.phone_e164 END AS phone,
+                CASE WHEN $2 OR m.user_id = $3 THEN m.phone_source END AS phone_source,
+                (m.phone_e164 IS NOT NULL AND NOT u.sms_contact_opt_out) AS can_sms
+           FROM org_members m JOIN users u ON u.id = m.user_id
+           LEFT JOIN branches b ON b.id = m.branch_id
+          WHERE m.org_id = $1 AND m.archived_at IS NULL
+            AND ($4::uuid[] IS NULL OR m.user_id = ANY($4))
+          ORDER BY u.username"
+    ))
+    .bind(org_id)
+    .bind(sees_phones)
+    .bind(viewer)
+    .bind(ids)
+    .fetch_all(db)
+    .await?;
+    Ok(rows.into_iter().map(Member::from).collect())
+}
+
+/// A pertença gerida pelo administrador.
+pub(crate) struct PgMembers(Arc<AppState>);
+
+impl PgMembers {
+    /// `sql` recebe a organização, a pessoa e o valor.
+    async fn write<'q, V>(
+        &'q self,
+        sql: &'static str,
+        org_id: Uuid,
+        user_id: Uuid,
+        value: V,
+    ) -> Result<(), DomainError>
+    where
+        V: 'q + Send + sqlx::Encode<'q, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+    {
+        let done = sqlx::query(sql).bind(org_id).bind(user_id).bind(value);
+        done.execute(&self.0.db)
+            .await
+            .map_err(DomainError::internal)?;
+        Ok(())
+    }
+
+    async fn enrol_tx(&self, org_id: Uuid, member: &NewMember) -> Result<bool, ApiError> {
+        let mut tx = self.0.db.begin().await?;
+        let is_new = member_state(&mut *tx, org_id, member.user_id)
+            .await?
+            .is_none();
+        if is_new {
+            let (used, limit) = seat_usage_tx(&mut tx, org_id, true).await?;
+            delonix_meet_domain::organization::seats::check_activation(used, 1, limit)?;
+        }
+        // O papel NÃO se actualiza aqui: `role` é derivado de `role_id` (0053). Uma
+        // pertença nova recebe o papel de sistema pelo gatilho; uma existente muda
+        // por `set_system_role`.
+        sqlx::query(
+            "INSERT INTO org_members (org_id, user_id, branch_id, role, title) VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (org_id, user_id) DO UPDATE SET branch_id = $3, title = $5",
+        )
+        .bind(org_id)
+        .bind(member.user_id)
+        .bind(member.branch_id)
+        .bind(member.role.key())
+        .bind(&member.title)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_member_write_error)?;
+        tx.commit().await.map_err(map_member_write_error)?;
+        Ok(is_new)
+    }
+
+    async fn archive_tx(&self, org_id: Uuid, user_id: Uuid, by: Uuid) -> Result<bool, ApiError> {
+        // Razão `removed`: volta por convite, não por reactivar (ADR-0008 §7).
+        let mut tx = self.0.db.begin().await?;
+        let archived = archive_member_tx(&mut tx, org_id, user_id, "removed", Some(by)).await?;
+        tx.commit().await.map_err(map_member_write_error)?;
+        Ok(archived)
+    }
+}
+
+#[async_trait::async_trait]
+impl MemberRepository for PgMembers {
+    async fn list(
+        &self,
+        org_id: Uuid,
+        viewer: Uuid,
+        sees_phones: bool,
+    ) -> Result<Vec<Member>, DomainError> {
+        listed_members(&self.0.db, org_id, viewer, sees_phones, None)
+            .await
+            .map_err(DomainError::internal)
+    }
+
+    async fn find(&self, org_id: Uuid, user_id: Uuid) -> Result<Option<Member>, DomainError> {
+        let row: Option<MemberRow> = sqlx::query_as(&format!(
+            "SELECT {MEMBER_COLUMNS}, NULL::timestamptz AS last_active, NULL::text AS phone,
+                    NULL::text AS phone_source, false AS can_sms
+               FROM org_members m JOIN users u ON u.id = m.user_id
+               LEFT JOIN branches b ON b.id = m.branch_id
+              WHERE m.org_id = $1 AND m.user_id = $2"
+        ))
+        .bind(org_id)
+        .bind(user_id)
+        .fetch_optional(&self.0.db)
+        .await
+        .map_err(DomainError::internal)?;
+        Ok(row.map(Member::from))
+    }
+
+    async fn is_active(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, DomainError> {
+        let role = role_in_org(&self.0, org_id, user_id).await;
+        Ok(role.map_err(crate::sessions::to_domain)?.is_some())
+    }
+
+    async fn email_domain(&self, org_id: Uuid) -> Result<Option<String>, DomainError> {
+        sqlx::query_scalar("SELECT email_domain FROM organizations WHERE id = $1")
+            .bind(org_id)
+            .fetch_optional(&self.0.db)
+            .await
+            .map_err(DomainError::internal)
+    }
+
+    async fn account_by_email(&self, email: &str) -> Result<Option<Uuid>, DomainError> {
+        sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(email)
+            .fetch_optional(&self.0.db)
+            .await
+            .map_err(DomainError::internal)
+    }
+
+    async fn is_elsewhere(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, DomainError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM org_members
+                           WHERE user_id = $1 AND org_id <> $2 AND archived_at IS NULL)",
+        )
+        .bind(user_id)
+        .bind(org_id)
+        .fetch_one(&self.0.db)
+        .await
+        .map_err(DomainError::internal)
+    }
+
+    async fn create_account(
+        &self,
+        email: &str,
+        username: &str,
+        password_hash: &str,
+    ) -> Result<Uuid, DomainError> {
+        sqlx::query_scalar(
+            "INSERT INTO users (email, username, password_hash) VALUES ($1, $2, $3) RETURNING id",
+        )
+        .bind(email)
+        .bind(username)
+        .bind(password_hash)
+        .fetch_one(&self.0.db)
+        .await
+        .map_err(|e| match &e {
+            sqlx::Error::Database(db) if db.is_unique_violation() => {
+                DomainError::conflict("conflict", "email ou username já existe")
+            }
+            _ => DomainError::internal(e),
+        })
+    }
+
+    async fn enrol(&self, org_id: Uuid, member: &NewMember) -> Result<bool, DomainError> {
+        let done = self.enrol_tx(org_id, member).await;
+        done.map_err(crate::sessions::to_domain)
+    }
+
+    async fn set_role(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        role: SystemRole,
+    ) -> Result<(), DomainError> {
+        let done = set_system_role(&self.0, org_id, user_id, role).await;
+        done.map(|_| ()).map_err(crate::sessions::to_domain)
+    }
+
+    async fn set_title(&self, org_id: Uuid, user_id: Uuid, title: &str) -> Result<(), DomainError> {
+        let sql = "UPDATE org_members SET title = $3 WHERE org_id = $1 AND user_id = $2";
+        self.write(sql, org_id, user_id, title.to_string()).await
+    }
+
+    async fn set_branch(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        branch_id: Uuid,
+    ) -> Result<(), DomainError> {
+        let sql = "UPDATE org_members SET branch_id = $3 WHERE org_id = $1 AND user_id = $2";
+        self.write(sql, org_id, user_id, branch_id).await
+    }
+
+    async fn archive(&self, org_id: Uuid, user_id: Uuid, by: Uuid) -> Result<bool, DomainError> {
+        let done = self.archive_tx(org_id, user_id, by).await;
+        done.map_err(crate::sessions::to_domain)
+    }
+}
+
+/// O ramal automático de quem entra.
+pub(crate) struct NewcomerExtension(Arc<AppState>);
+
+#[async_trait::async_trait]
+impl delonix_meet_domain::organization::member::Welcome for NewcomerExtension {
+    async fn joined(&self, org_id: Uuid, user_id: Uuid) {
+        crate::ramais::assign_on_join(&self.0, org_id, user_id).await;
+    }
+}
+
+/// Atribuir um papel à mão.
+pub(crate) struct ManualAssignment(pub sqlx::PgPool);
+
+impl ManualAssignment {
+    async fn assign_tx(&self, org_id: Uuid, user_id: Uuid, role: Uuid) -> Result<bool, ApiError> {
+        let mut tx = self.0.begin().await?;
+        let changed = set_member_role_tx(&mut tx, org_id, user_id, role, "manual").await?;
+        tx.commit().await.map_err(map_member_write_error)?;
+        Ok(changed)
+    }
+}
+
+#[async_trait::async_trait]
+impl delonix_meet_domain::identity::role_write::RoleAssigner for ManualAssignment {
+    async fn assign(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+        role_id: Uuid,
+    ) -> Result<bool, DomainError> {
+        let done = self.assign_tx(org_id, user_id, role_id).await;
+        done.map_err(crate::sessions::to_domain)
+    }
+}
+
 /// A pertença vista por quem apaga um papel.
 pub(crate) struct PgRoleMembers;
 
@@ -4397,22 +4387,8 @@ pub(crate) async fn employees_by_ids(
     ids: &[Uuid],
 ) -> Result<Vec<Employee>, ApiError> {
     let is_admin = role_in_org(state, org_id, viewer).await?.as_deref() == Some("admin");
-    Ok(sqlx::query_as(&format!(
-        "SELECT {EMPLOYEE_COLUMNS},
-                (SELECT MAX(a.created_at) FROM audit_logs a WHERE a.actor_id = m.user_id) AS last_active,
-                CASE WHEN $3 OR m.user_id = $4 THEN m.phone_e164 END AS phone,
-                CASE WHEN $3 OR m.user_id = $4 THEN m.phone_source END AS phone_source,
-                (m.phone_e164 IS NOT NULL AND NOT u.sms_contact_opt_out) AS can_sms
-           FROM org_members m JOIN users u ON u.id = m.user_id
-           LEFT JOIN branches b ON b.id = m.branch_id
-          WHERE m.org_id = $1 AND m.archived_at IS NULL AND m.user_id = ANY($2)"
-    ))
-    .bind(org_id)
-    .bind(ids)
-    .bind(is_admin)
-    .bind(viewer)
-    .fetch_all(&state.db)
-    .await?)
+    let found = listed_members(&state.db, org_id, viewer, is_admin, Some(ids)).await?;
+    Ok(found.into_iter().map(member_dto).collect())
 }
 
 /// A organização «principal» de quem pede: a pertença activa mais antiga.

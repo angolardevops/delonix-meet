@@ -218,6 +218,14 @@ pub fn duplicate_group() -> DomainError {
     )
 }
 
+/// Atribui o papel a uma pessoa, com a regra do último Proprietário. `false` =
+/// já o tinha.
+#[async_trait]
+pub trait RoleAssigner: Send + Sync {
+    async fn assign(&self, org_id: Uuid, user_id: Uuid, role_id: Uuid)
+        -> Result<bool, DomainError>;
+}
+
 /// Cada escrita recalcula as permissões efectivas na mesma transacção.
 #[async_trait]
 pub trait RoleWriter: Send + Sync {
