@@ -3194,6 +3194,34 @@ pub(crate) async fn reactivate_from_directory_tx(
     Ok(true)
 }
 
+/// A pertença que nasce de um convite aceite.
+pub(crate) struct InvitedMembership;
+
+#[async_trait::async_trait]
+impl delonix_meet_store::organization::invitation::MembershipActivator for InvitedMembership {
+    async fn activate(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        member: &delonix_meet_store::organization::invitation::Activation,
+    ) -> Result<(), DomainError> {
+        activate_membership_tx(
+            tx,
+            member.org_id,
+            member.user_id,
+            member.role_id,
+            member.department_id,
+            member.origin,
+            member.access_expires_at,
+        )
+        .await
+        .map_err(crate::sessions::to_domain)
+    }
+
+    fn refusal(&self, e: sqlx::Error) -> DomainError {
+        crate::sessions::to_domain(map_member_write_error(e))
+    }
+}
+
 pub(crate) async fn activate_membership_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: Uuid,

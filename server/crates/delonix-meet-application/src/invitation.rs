@@ -3,20 +3,24 @@
 use chrono::{DateTime, Utc};
 use delonix_meet_core::{
     page::{Page, PageRequest},
-    DomainError,
+    DomainError, ErrorKind,
 };
-use delonix_meet_domain::organization::invitation as rules;
+use delonix_meet_domain::organization::{
+    directory::outside_department, entry_rules::EntryRulesRepository, invitation as rules,
+};
 use delonix_meet_facade::invitation::{
-    Invitation, InvitationPage, InvitationQuery, InvitationWithToken, Invitations,
+    AcceptInvitationReq, AcceptedInvitation, CreateInvitationReq, Invitation, InvitationEntry,
+    InvitationPage, InvitationQuery, InvitationWithToken, Invitations,
 };
 use delonix_meet_facade::Caller;
 use seiva_core::ports::{AuditEntry, AuditSink};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub struct InvitationService<R, P, M, A> {
+pub struct InvitationService<R, E, P, M, A> {
     pub repository: R,
-    pub policy: P,
+    pub rules: E,
+    pub authority: P,
     pub mailer: M,
     pub audit: A,
 }
@@ -52,10 +56,11 @@ fn dto(i: rules::Invitation) -> Invitation {
     }
 }
 
-impl<R, P, M, A> InvitationService<R, P, M, A>
+impl<R, E, P, M, A> InvitationService<R, E, P, M, A>
 where
     R: rules::InvitationRepository,
-    P: rules::GuestPolicy,
+    E: EntryRulesRepository,
+    P: rules::InvitingAuthority,
     M: rules::InvitationMailer,
     A: AuditSink,
 {
@@ -67,9 +72,87 @@ where
         id: Uuid,
     ) -> Result<rules::Invitation, DomainError> {
         let found = self.repository.find(org_id, id).await.map_err(boom)?;
-        let found = found.ok_or_else(|| DomainError::not_found("invitation.not_found"))?;
+        let found = found.ok_or_else(rules::not_found)?;
         found.ensure_within(within)?;
         Ok(found)
+    }
+
+    /// Cria o convite com as regras todas, sem mandar correio. Devolve o id e o
+    /// token, que só existe aqui.
+    pub async fn issue(
+        &self,
+        caller: &Caller,
+        within: Option<Uuid>,
+        cmd: CreateInvitationReq,
+    ) -> Result<(Uuid, String), DomainError> {
+        let (org_id, actor) = (caller.org_id(), caller.user_id());
+        let email = rules::validate_email(&cmd.email)?;
+        let delivery = cmd.delivery.unwrap_or_else(|| "link".into());
+        rules::validate_delivery(&delivery)?;
+        if within.is_some() && cmd.department_id != within {
+            return Err(outside_department());
+        }
+        let role = self.repository.role(org_id, cmd.role_id).await;
+        let role = role
+            .map_err(boom)?
+            .ok_or_else(|| DomainError::not_found("role.not_found"))?;
+        role.ensure_invitable()?;
+        self.authority
+            .ensure_can_assign(org_id, actor, cmd.role_id)
+            .await?;
+        if let Some(d) = cmd.department_id {
+            let exists = self.repository.has_department(org_id, d).await;
+            if !exists.map_err(boom)? {
+                return Err(DomainError::not_found("department.not_found"));
+            }
+        }
+        let external = role.is_external_guest();
+        let entry = self.rules.load(org_id).await.map_err(boom)?;
+        if !external {
+            let org_domain = self.repository.org_domain(org_id).await.map_err(boom)?;
+            rules::ensure_domain(&email, &entry, &org_domain)?;
+        }
+        if self.authority.is_active_member(org_id, &email).await? {
+            return Err(DomainError::conflict(
+                "invitation.already_member",
+                "a pessoa já é membro activo",
+            ));
+        }
+        if external {
+            self.check_guest_quota(org_id, actor).await?;
+        }
+        let hours = rules::validity_hours(cmd.expires_in_hours, external, &entry)?;
+        let token = rules::new_token(&delivery);
+        let new = rules::NewInvitation {
+            org_id,
+            email,
+            role_id: cmd.role_id,
+            department_id: cmd.department_id,
+            external,
+            delivery,
+            token: rules::StoredToken::of(&token),
+            hours,
+            invited_by: actor,
+        };
+        let id = self.repository.insert(&new).await?;
+        let summary = serde_json::json!({
+            "invitation_id": id, "email": new.email, "role_id": new.role_id,
+            "department_id": new.department_id, "external": external,
+            "delivery": new.delivery, "expires_in_hours": hours,
+        });
+        self.record(caller, "invitation.created", summary).await;
+        Ok((id, token))
+    }
+
+    async fn check_guest_quota(&self, org_id: Uuid, actor: Uuid) -> Result<(), DomainError> {
+        let role = self.authority.role_of(org_id, actor).await?;
+        let role =
+            role.ok_or_else(|| DomainError::new(ErrorKind::NotFound, "not_found", "not found"))?;
+        let Some(limit) = self.repository.guest_limit(role).await.map_err(boom)? else {
+            return Ok(());
+        };
+        let used = self.repository.guests_invited_this_month(org_id, actor);
+        rules::ensure_guest_quota(used.await.map_err(boom)?, limit)
     }
 
     /// Troca o token e renova a validade, sem mandar correio. Devolve o token
@@ -82,7 +165,8 @@ where
         invitation.ensure_resendable()?;
         let org_id = caller.org_id();
         let hours = if invitation.external {
-            self.policy.external_guest_hours(org_id).await?
+            let rules = self.rules.load(org_id).await.map_err(boom)?;
+            i64::from(rules.external_guest_ttl_hours)
         } else {
             rules::DEFAULT_INVITE_HOURS
         };
@@ -111,13 +195,32 @@ where
     }
 }
 
-impl<R, P, M, A> Invitations for InvitationService<R, P, M, A>
+impl<R, E, P, M, A> Invitations for InvitationService<R, E, P, M, A>
 where
     R: rules::InvitationRepository,
-    P: rules::GuestPolicy,
+    E: EntryRulesRepository,
+    P: rules::InvitingAuthority,
     M: rules::InvitationMailer,
     A: AuditSink,
 {
+    async fn create(
+        &self,
+        caller: &Caller,
+        within: Option<Uuid>,
+        cmd: CreateInvitationReq,
+    ) -> Result<InvitationWithToken, DomainError> {
+        let (id, token) = self.issue(caller, within, cmd).await?;
+        let created = self.find(caller.org_id(), None, id).await?;
+        // As horas que o email anuncia saem do convite JÁ gravado, não do
+        // pedido: a validade real pode vir do tecto dos convidados externos.
+        let hours = (created.expires_at - Utc::now()).num_hours().max(1);
+        Ok(InvitationWithToken {
+            delivery_channel: self.mailer.send(&created, &token, hours).await,
+            invitation: dto(created),
+            token,
+        })
+    }
+
     async fn list(
         &self,
         caller: &Caller,
@@ -189,10 +292,49 @@ where
     }
 }
 
+/// Aceitar um convite: quem o faz ainda não é da organização.
+pub struct InvitationEntryService<R, O, A> {
+    pub acceptance: R,
+    pub onboarding: O,
+    pub audit: A,
+}
+
+impl<R, O, A> InvitationEntry for InvitationEntryService<R, O, A>
+where
+    R: rules::InvitationAcceptance,
+    O: rules::MemberOnboarding,
+    A: AuditSink,
+{
+    async fn accept(
+        &self,
+        user_id: Uuid,
+        cmd: AcceptInvitationReq,
+    ) -> Result<AcceptedInvitation, DomainError> {
+        let hash = rules::token_hash(&cmd.token);
+        let joined = self.acceptance.accept(&hash, user_id).await?;
+        self.onboarding.on_join(joined.org_id, user_id).await;
+        let summary = serde_json::json!({
+            "invitation_id": joined.id, "role_id": joined.role_id,
+            "department_id": joined.department_id, "access_expires_at": joined.access_expires_at,
+        });
+        let entry = AuditEntry::new(user_id.to_string(), "invitation.accepted", "ok")
+            .in_tenant(Some(joined.org_id.to_string()))
+            .with_detail("summary", summary.to_string())
+            .redacted();
+        let _ = self.audit.record(&entry).await;
+        Ok(AcceptedInvitation {
+            org_id: joined.org_id,
+            role_id: joined.role_id,
+            access_expires_at: joined.access_expires_at,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rules::{InvitationSearch, RepositoryError, StoredToken};
+    use delonix_meet_domain::organization::entry_rules::EntryRules;
+    use rules::{InvitationSearch, InvitedRole, NewInvitation, RepositoryError, StoredToken};
     use seiva_core::testing::RecordingAuditSink;
     use std::sync::Mutex;
 
@@ -200,6 +342,10 @@ mod tests {
     struct FakeRepo {
         row: Mutex<rules::Invitation>,
         stored: Mutex<Option<(String, i64)>>,
+        /// O papel pedido, e quantos convidados externos já saíram este mês.
+        role_key: Option<&'static str>,
+        guests: i64,
+        created: Mutex<Vec<(String, bool, i64)>>,
     }
 
     #[async_trait::async_trait]
@@ -225,6 +371,31 @@ mod tests {
             let row = self.row.lock().unwrap().clone();
             Ok((row.org_id == org_id && row.id == id).then_some(row))
         }
+        async fn role(&self, _: Uuid, _: Uuid) -> Result<Option<InvitedRole>, RepositoryError> {
+            let system_key = self.role_key.map(String::from);
+            Ok(Some(InvitedRole { system_key }))
+        }
+        async fn has_department(&self, _: Uuid, _: Uuid) -> Result<bool, RepositoryError> {
+            Ok(true)
+        }
+        async fn org_domain(&self, _: Uuid) -> Result<String, RepositoryError> {
+            Ok("kaeso.ao".into())
+        }
+        async fn guest_limit(&self, _: Uuid) -> Result<Option<i32>, RepositoryError> {
+            Ok(Some(2))
+        }
+        async fn guests_invited_this_month(
+            &self,
+            _: Uuid,
+            _: Uuid,
+        ) -> Result<i64, RepositoryError> {
+            Ok(self.guests)
+        }
+        async fn insert(&self, new: &NewInvitation) -> Result<Uuid, DomainError> {
+            let row = (new.email.clone(), new.external, new.hours);
+            self.created.lock().unwrap().push(row);
+            Ok(self.row.lock().unwrap().id)
+        }
         async fn revoke(&self, _: Uuid, _: Uuid) -> Result<bool, RepositoryError> {
             let mut row = self.row.lock().unwrap();
             let pending = row.status == "pending";
@@ -246,12 +417,38 @@ mod tests {
         }
     }
 
-    struct Policy;
+    #[derive(Default)]
+    struct Rules(EntryRules);
 
     #[async_trait::async_trait]
-    impl rules::GuestPolicy for Policy {
-        async fn external_guest_hours(&self, _: Uuid) -> Result<i64, DomainError> {
-            Ok(24)
+    impl EntryRulesRepository for Rules {
+        async fn load(&self, _: Uuid) -> Result<EntryRules, RepositoryError> {
+            Ok(self.0.clone())
+        }
+        async fn save(&self, _: Uuid, _: Uuid, _: &EntryRules) -> Result<(), RepositoryError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Authority {
+        member: bool,
+        escalates: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl rules::InvitingAuthority for Authority {
+        async fn ensure_can_assign(&self, _: Uuid, _: Uuid, _: Uuid) -> Result<(), DomainError> {
+            if self.escalates {
+                return Err(DomainError::forbidden("authz.escalation"));
+            }
+            Ok(())
+        }
+        async fn is_active_member(&self, _: Uuid, _: &str) -> Result<bool, DomainError> {
+            Ok(self.member)
+        }
+        async fn role_of(&self, _: Uuid, _: Uuid) -> Result<Option<Uuid>, DomainError> {
+            Ok(Some(Uuid::new_v4()))
         }
     }
 
@@ -264,7 +461,7 @@ mod tests {
         }
     }
 
-    type Service = InvitationService<FakeRepo, Policy, Mailer, RecordingAuditSink>;
+    type Service = InvitationService<FakeRepo, Rules, Authority, Mailer, RecordingAuditSink>;
 
     /// Quem gere a organização, e um convite pendente nela.
     fn fixture() -> (Service, Caller, rules::Invitation) {
@@ -291,8 +488,12 @@ mod tests {
             repository: FakeRepo {
                 row: Mutex::new(row.clone()),
                 stored: Mutex::default(),
+                role_key: None,
+                guests: 0,
+                created: Mutex::default(),
             },
-            policy: Policy,
+            rules: Rules::default(),
+            authority: Authority::default(),
             mailer: Mailer,
             audit: RecordingAuditSink::default(),
         };
@@ -357,5 +558,63 @@ mod tests {
         assert_eq!(own.ok().unwrap().items.len(), 1);
         let none = s.list(&who, other, InvitationQuery::default()).await;
         assert!(none.ok().unwrap().items.is_empty());
+    }
+    fn ask(email: &str) -> CreateInvitationReq {
+        CreateInvitationReq {
+            email: email.into(),
+            role_id: Uuid::new_v4(),
+            department_id: None,
+            delivery: None,
+            expires_in_hours: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_colleague_gets_a_week_and_a_guest_what_the_rules_say() {
+        let (mut s, who, _) = fixture();
+        let sent = s.create(&who, None, ask(" Rui@Kaeso.ao ")).await;
+        assert!(sent.ok().unwrap().token.starts_with("dlxi_"));
+        s.repository.role_key = Some("external_guest");
+        assert!(s.create(&who, None, ask("eva@fora.pt")).await.is_ok());
+        let created = s.repository.created.lock().unwrap().clone();
+        let expected = [
+            ("rui@kaeso.ao".to_string(), false, 168),
+            ("eva@fora.pt".to_string(), true, 24),
+        ];
+        assert_eq!(created, expected);
+    }
+
+    #[tokio::test]
+    async fn every_refusal_leaves_no_invitation() {
+        async fn refused(s: &Service, who: &Caller, email: &str) -> &'static str {
+            let code = s.create(who, None, ask(email)).await.err().unwrap().code;
+            assert!(s.repository.created.lock().unwrap().is_empty());
+            code
+        }
+        let mine = "rui@kaeso.ao";
+        let (mut s, who, _) = fixture();
+        assert_eq!(refused(&s, &who, "rui").await, "invitation.invalid_email");
+        let foreign = refused(&s, &who, "rui@fora.pt").await;
+        assert_eq!(foreign, "invitation.domain_not_approved");
+        s.authority.escalates = true;
+        assert_eq!(refused(&s, &who, mine).await, "authz.escalation");
+        s.authority = Authority {
+            member: true,
+            escalates: false,
+        };
+        assert_eq!(refused(&s, &who, mine).await, "invitation.already_member");
+        s.authority.member = false;
+        s.repository.role_key = Some("owner");
+        assert_eq!(refused(&s, &who, mine).await, "invitation.owner_forbidden");
+        s.repository.role_key = Some("external_guest");
+        s.repository.guests = 2;
+        let over = refused(&s, &who, mine).await;
+        assert_eq!(over, "role.external_guest_limit_reached");
+
+        // Quem só gere um departamento convida só para ele.
+        let own = Some(Uuid::new_v4());
+        let outside = s.create(&who, own, ask(mine)).await.err().unwrap();
+        assert_eq!(outside.code, "authz.missing_capability");
+        assert!(s.repository.created.lock().unwrap().is_empty());
     }
 }

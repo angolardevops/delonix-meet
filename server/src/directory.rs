@@ -22,18 +22,19 @@ use axum::{
 };
 use chrono::{DateTime, Duration, Utc};
 use delonix_meet_application::{
-    department::DepartmentService, directory::DirectoryService, entry_rules::EntryRulesService,
-    invitation::InvitationService, tenant::TenantService,
+    department::DepartmentService,
+    directory::DirectoryService,
+    entry_rules::EntryRulesService,
+    invitation::{InvitationEntryService, InvitationService},
+    tenant::TenantService,
 };
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::identity::authorization::{
     Capability, Decision, ResourceScope, SystemRole,
 };
 use delonix_meet_domain::organization::directory::NAMED_FILTERS;
-use delonix_meet_domain::organization::entry_rules::domain_allowed;
 use delonix_meet_domain::organization::invitation::{
-    new_token, token_hash, GuestPolicy, InvitationMailer, InvitationRepository,
-    DEFAULT_INVITE_HOURS,
+    InvitationMailer, InvitationRepository, InvitingAuthority, MemberOnboarding,
 };
 use delonix_meet_facade::department::{Department, DepartmentPage, DepartmentReq, Departments};
 use delonix_meet_facade::directory::{
@@ -42,7 +43,8 @@ use delonix_meet_facade::directory::{
 };
 use delonix_meet_facade::entry_rules::{AttendanceLog, EntryRules, EntryRulesAdmin, EntryRulesReq};
 use delonix_meet_facade::invitation::{
-    Invitation, InvitationPage, InvitationQuery, InvitationWithToken, Invitations,
+    AcceptInvitationReq, AcceptedInvitation, CreateInvitationReq, Invitation, InvitationEntry,
+    InvitationPage, InvitationQuery, InvitationWithToken, Invitations,
 };
 use delonix_meet_facade::tenant::{
     ConcurrencyLimit, ConcurrencyLimitReq, OperatorOrgPage, OperatorOrgSummary, OperatorQuotasReq,
@@ -50,7 +52,9 @@ use delonix_meet_facade::tenant::{
 };
 use delonix_meet_facade::Caller;
 use delonix_meet_store::organization::{
-    department::PgDepartments, entry_rules::PgEntryRules, invitation::PgInvitations,
+    department::PgDepartments,
+    entry_rules::PgEntryRules,
+    invitation::{PgInvitationAcceptance, PgInvitations},
     tenant::PgTenants,
 };
 use serde::{Deserialize, Serialize};
@@ -58,7 +62,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, seiva_ports::AuditTrail, AppState};
+use crate::{
+    auth::AuthUser, error::ApiError, seiva_ports::AuditTrail, sessions::to_domain, AppState,
+};
 
 // ---------------------------------------------------------------------------
 //  Âmbito de quem gere contas
@@ -202,32 +208,6 @@ pub async fn users_schema(_auth: AuthUser) -> Json<serde_json::Value> {
 //  Convites
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateInvitationReq {
-    pub email: String,
-    pub role_id: Uuid,
-    #[serde(default)]
-    pub department_id: Option<Uuid>,
-    /// `link` (omissão) | `code`.
-    #[serde(default)]
-    pub delivery: Option<String>,
-    /// Omissão: 168 h; convidado externo: `external_guest_ttl_hours` das regras.
-    #[serde(default)]
-    pub expires_in_hours: Option<i64>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct AcceptInvitationReq {
-    pub token: String,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct AcceptedInvitation {
-    pub org_id: Uuid,
-    pub role_id: Uuid,
-    pub access_expires_at: Option<DateTime<Utc>>,
-}
-
 fn entry_rules(db: &sqlx::PgPool) -> EntryRulesService<PgEntryRules, AuditTrail> {
     EntryRulesService {
         repository: PgEntryRules::new(db.clone()),
@@ -240,18 +220,6 @@ pub(crate) async fn entry_rules_of(
     org_id: Uuid,
 ) -> Result<EntryRules, ApiError> {
     Ok(entry_rules(db).of(org_id).await?)
-}
-
-struct EntryPolicy<'a>(&'a AppState);
-
-#[async_trait::async_trait]
-impl GuestPolicy for EntryPolicy<'_> {
-    async fn external_guest_hours(&self, org_id: Uuid) -> Result<i64, DomainError> {
-        let rules = entry_rules_of(&self.0.db, org_id)
-            .await
-            .map_err(crate::sessions::to_domain)?;
-        Ok(i64::from(rules.external_guest_ttl_hours))
-    }
 }
 
 struct Mailer<'a>(&'a AppState);
@@ -276,202 +244,57 @@ impl InvitationMailer for Mailer<'_> {
     }
 }
 
+struct Inviting<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl InvitingAuthority for Inviting<'_> {
+    async fn ensure_can_assign(
+        &self,
+        org_id: Uuid,
+        actor: Uuid,
+        role_id: Uuid,
+    ) -> Result<(), DomainError> {
+        crate::roles::ensure_can_assign(self.0, org_id, actor, role_id)
+            .await
+            .map_err(to_domain)
+    }
+
+    async fn is_active_member(&self, org_id: Uuid, email: &str) -> Result<bool, DomainError> {
+        let member = crate::org::member_by_email(&self.0.db, org_id, email)
+            .await
+            .map_err(to_domain)?;
+        Ok(member.is_some_and(|(_, active, _, _, _)| active))
+    }
+
+    async fn role_of(&self, org_id: Uuid, user_id: Uuid) -> Result<Option<Uuid>, DomainError> {
+        let subject = crate::org::member_subject(&self.0.db, org_id, user_id)
+            .await
+            .map_err(to_domain)?;
+        Ok(subject.map(|s| s.0))
+    }
+}
+
+/// Um convidado externo não ocupa lugar e não recebe ramal: decide-o o próprio
+/// `assign_on_join`.
+struct Onboarding<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl MemberOnboarding for Onboarding<'_> {
+    async fn on_join(&self, org_id: Uuid, user_id: Uuid) {
+        crate::ramais::assign_on_join(self.0, org_id, user_id).await;
+    }
+}
+
 fn invitations(
     state: &AppState,
-) -> InvitationService<PgInvitations, EntryPolicy<'_>, Mailer<'_>, AuditTrail> {
+) -> InvitationService<PgInvitations, PgEntryRules, Inviting<'_>, Mailer<'_>, AuditTrail> {
     InvitationService {
         repository: PgInvitations::new(state.db.clone()),
-        policy: EntryPolicy(state),
+        rules: PgEntryRules::new(state.db.clone()),
+        authority: Inviting(state),
         mailer: Mailer(state),
         audit: AuditTrail::new(state.db.clone()),
     }
-}
-
-struct NewInvitation<'a> {
-    email: &'a str,
-    role_id: Uuid,
-    department_id: Option<Uuid>,
-    delivery: &'a str,
-    expires_in_hours: Option<i64>,
-}
-
-/// Cria um convite com as regras todas; devolve (id, token). Usado pelo POST e
-/// pela importação.
-async fn create_invitation_inner(
-    state: &AppState,
-    org_id: Uuid,
-    actor: Uuid,
-    restricted: Option<Uuid>,
-    req: NewInvitation<'_>,
-) -> Result<(Uuid, String), ApiError> {
-    let email = delonix_meet_domain::identity::validation::normalize_email(req.email);
-    delonix_meet_domain::identity::validation::validate_email(&email).map_err(|m| {
-        ApiError::from(
-            DomainError::invalid("invitation.invalid_email", m)
-                .with_field("email", "correio válido"),
-        )
-    })?;
-    if !matches!(req.delivery, "link" | "code") {
-        return Err(
-            DomainError::invalid("invitation.invalid_delivery", "delivery é link ou code")
-                .with_field("delivery", "link | code")
-                .into(),
-        );
-    }
-    if let Some(d) = restricted {
-        if req.department_id != Some(d) {
-            return Err(outside_scope());
-        }
-    }
-    let role_key: Option<Option<String>> =
-        sqlx::query_scalar("SELECT system_key FROM org_roles WHERE org_id = $1 AND id = $2")
-            .bind(org_id)
-            .bind(req.role_id)
-            .fetch_optional(&state.db)
-            .await?;
-    let Some(role_key) = role_key else {
-        return Err(DomainError::not_found("role.not_found").into());
-    };
-    if role_key.as_deref() == Some(SystemRole::Owner.key()) {
-        return Err(DomainError::precondition(
-            "invitation.owner_forbidden",
-            "não se convida alguém como Proprietário — atribui-se depois de entrar",
-        )
-        .into());
-    }
-    crate::roles::ensure_can_assign(state, org_id, actor, req.role_id).await?;
-    if let Some(d) = req.department_id {
-        let ok: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM departments WHERE org_id = $1 AND id = $2)",
-        )
-        .bind(org_id)
-        .bind(d)
-        .fetch_one(&state.db)
-        .await?;
-        if !ok {
-            return Err(DomainError::not_found("department.not_found").into());
-        }
-    }
-    let external = role_key.as_deref() == Some(SystemRole::ExternalGuest.key());
-    let rules = entry_rules_of(&state.db, org_id).await?;
-    if !external {
-        let org_domain: String =
-            sqlx::query_scalar("SELECT email_domain FROM organizations WHERE id = $1")
-                .bind(org_id)
-                .fetch_one(&state.db)
-                .await?;
-        if !domain_allowed(&email, &rules.approved_domains, &org_domain) {
-            return Err(DomainError::precondition(
-                "invitation.domain_not_approved",
-                "o domínio do correio não está nos domínios aprovados — convide como convidado externo",
-            )
-            .with_field("email", "domínio aprovado")
-            .into());
-        }
-    }
-    if let Some((_, active, _, _, _)) =
-        crate::org::member_by_email(&state.db, org_id, &email).await?
-    {
-        if active {
-            return Err(DomainError::conflict(
-                "invitation.already_member",
-                "a pessoa já é membro activo",
-            )
-            .into());
-        }
-    }
-    if external {
-        // Limite mensal do papel de quem convida (ADR-0008 §8).
-        let actor_role = crate::org::member_subject(&state.db, org_id, actor)
-            .await?
-            .map(|s| s.0)
-            .ok_or(ApiError::NotFound)?;
-        let limit: Option<i32> = sqlx::query_scalar(
-            "SELECT eff_max_external_guests_per_month FROM org_roles WHERE id = $1",
-        )
-        .bind(actor_role)
-        .fetch_one(&state.db)
-        .await?;
-        if let Some(max) = limit {
-            let used: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM org_invitations
-                  WHERE org_id = $1 AND invited_by = $2 AND external
-                    AND created_at >= (date_trunc('month', now() AT TIME ZONE 'Africa/Luanda') AT TIME ZONE 'Africa/Luanda')",
-            )
-            .bind(org_id)
-            .bind(actor)
-            .fetch_one(&state.db)
-            .await?;
-            if used >= max as i64 {
-                return Err(DomainError::precondition(
-                    "role.external_guest_limit_reached",
-                    format!("o seu papel permite {max} convidados externos por mês"),
-                )
-                .into());
-            }
-        }
-    }
-    let hours = match req.expires_in_hours {
-        Some(h) if !(1..=24 * 30).contains(&h) => {
-            return Err(DomainError::invalid(
-                "invitation.invalid_expiry",
-                "expires_in_hours é 1–720",
-            )
-            .with_field("expires_in_hours", "1–720")
-            .into())
-        }
-        Some(h) => h,
-        None if external => rules.external_guest_ttl_hours as i64,
-        None => DEFAULT_INVITE_HOURS,
-    };
-    // Um convite pendente mas já expirado não bloqueia um novo (o sweeper é de hora a hora).
-    sqlx::query(
-        "UPDATE org_invitations SET status = 'expired'
-          WHERE org_id = $1 AND lower(email) = $2 AND status = 'pending' AND expires_at <= now()",
-    )
-    .bind(org_id)
-    .bind(&email)
-    .execute(&state.db)
-    .await?;
-    let token = new_token(req.delivery);
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO org_invitations (org_id, email, role_id, department_id, external, delivery,
-                                      token_hash, token_prefix, expires_at, invited_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now() + make_interval(hours => $9), $10)
-         RETURNING id",
-    )
-    .bind(org_id)
-    .bind(&email)
-    .bind(req.role_id)
-    .bind(req.department_id)
-    .bind(external)
-    .bind(req.delivery)
-    .bind(token_hash(&token))
-    .bind(token.chars().take(8).collect::<String>())
-    .bind(hours as i32)
-    .bind(actor)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| match &e {
-        sqlx::Error::Database(db) if db.is_unique_violation() => DomainError::conflict(
-            "invitation.already_pending",
-            "já há um convite pendente para este correio — reenvie-o",
-        )
-        .into(),
-        _ => ApiError::from(e),
-    })?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        actor,
-        "invitation.created",
-        &serde_json::json!({"invitation_id": id, "email": email, "role_id": req.role_id,
-                            "department_id": req.department_id, "external": external,
-                            "delivery": req.delivery, "expires_in_hours": hours})
-        .to_string(),
-    )
-    .await;
-    Ok((id, token))
 }
 
 /// Convida uma pessoa. Devolve o token UMA vez.
@@ -496,43 +319,16 @@ pub async fn create_invitation(
     Path(org_id): Path<Uuid>,
     Json(req): Json<CreateInvitationReq>,
 ) -> Result<Response, ApiError> {
-    let restricted = accounts_scope(&state, org_id, auth.user_id).await?;
-    let delivery = req.delivery.as_deref().unwrap_or("link");
-    let (id, token) = create_invitation_inner(
-        &state,
-        org_id,
-        auth.user_id,
-        restricted,
-        NewInvitation {
-            email: &req.email,
-            role_id: req.role_id,
-            department_id: req.department_id,
-            delivery,
-            expires_in_hours: req.expires_in_hours,
-        },
-    )
-    .await?;
+    let within = accounts_scope(&state, org_id, auth.user_id).await?;
     let caller = Caller::verified(auth.user_id, org_id);
-    let invitation = invitations(&state).get(&caller, None, id).await?;
-    // As horas que o texto do email anuncia saem do convite JÁ gravado, não do
-    // pedido: o `expires_in_hours` é opcional e a validade real pode vir do
-    // tecto dos convidados externos.
-    let hours = (invitation.expires_at - Utc::now()).num_hours().max(1);
-    let channel = crate::invitation_mail::send_best_effort(
-        &state, org_id, &req.email, &token, delivery, hours,
-    )
-    .await;
+    let created = invitations(&state).create(&caller, within, req).await?;
     Ok((
         StatusCode::CREATED,
         [(
             header::LOCATION,
-            format!("/api/orgs/{org_id}/invitations/{id}"),
+            format!("/api/orgs/{org_id}/invitations/{}", created.invitation.id),
         )],
-        Json(InvitationWithToken {
-            invitation,
-            token,
-            delivery_channel: channel,
-        }),
+        Json(created),
     )
         .into_response())
 }
@@ -618,19 +414,6 @@ pub async fn resend_invitation(
     Ok(Json(invitations(&state).resend(&caller, within, id).await?))
 }
 
-#[derive(sqlx::FromRow)]
-struct PendingInvitation {
-    id: Uuid,
-    org_id: Uuid,
-    email: String,
-    role_id: Uuid,
-    department_id: Option<Uuid>,
-    external: bool,
-    delivery: String,
-    expires_at: DateTime<Utc>,
-    token_hash: String,
-}
-
 /// Aceita um convite. O token é a credencial (uso único, com expiração); o
 /// correio da sessão tem de ser o do convite como defesa em profundidade.
 #[utoipa::path(
@@ -652,100 +435,12 @@ pub async fn accept_invitation(
     auth: AuthUser,
     Json(req): Json<AcceptInvitationReq>,
 ) -> Result<Json<AcceptedInvitation>, ApiError> {
-    let hash = token_hash(&req.token);
-    let not_found = || ApiError::from(DomainError::not_found("invitation.not_found"));
-    let mut tx = state.db.begin().await?;
-    // Uso único: a linha fica presa até ao fim da transacção.
-    let row: Option<PendingInvitation> = sqlx::query_as(
-        "SELECT id, org_id, email, role_id, department_id, external, delivery, expires_at, token_hash
-           FROM org_invitations WHERE token_hash = $1 AND status = 'pending' FOR UPDATE",
-    )
-    .bind(&hash)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some(PendingInvitation {
-        id,
-        org_id,
-        email,
-        role_id,
-        department_id,
-        external,
-        delivery,
-        expires_at,
-        token_hash: stored,
-    }) = row
-    else {
-        return Err(not_found());
+    let service = InvitationEntryService {
+        acceptance: PgInvitationAcceptance::new(state.db.clone(), crate::org::InvitedMembership),
+        onboarding: Onboarding(&state),
+        audit: AuditTrail::new(state.db.clone()),
     };
-    if !delonix_meet_core::crypto::ct_eq(stored.as_bytes(), hash.as_bytes()) {
-        return Err(not_found());
-    }
-    if expires_at <= Utc::now() {
-        sqlx::query("UPDATE org_invitations SET status = 'expired' WHERE id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        return Err(DomainError::precondition(
-            "invitation.expired",
-            "o convite expirou — peça que o reenviem",
-        )
-        .into());
-    }
-    let my_email: String = sqlx::query_scalar("SELECT email FROM users WHERE id = $1")
-        .bind(auth.user_id)
-        .fetch_one(&mut *tx)
-        .await?;
-    if !my_email.eq_ignore_ascii_case(&email) {
-        return Err(DomainError::forbidden("invitation.email_mismatch")
-            .with_message("o convite é para outro correio")
-            .into());
-    }
-    let access_expires_at = if external {
-        let ttl = entry_rules_of(&state.db, org_id)
-            .await?
-            .external_guest_ttl_hours as i64;
-        Some(Utc::now() + Duration::hours(ttl))
-    } else {
-        None
-    };
-    let origin = if delivery == "code" {
-        "code"
-    } else {
-        "invitation"
-    };
-    crate::org::activate_membership_tx(
-        &mut tx,
-        org_id,
-        auth.user_id,
-        role_id,
-        department_id,
-        origin,
-        access_expires_at,
-    )
-    .await?;
-    sqlx::query(
-        "UPDATE org_invitations SET status = 'accepted', accepted_by = $2, accepted_at = now()
-          WHERE id = $1 AND status = 'pending'",
-    )
-    .bind(id)
-    .bind(auth.user_id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit()
-        .await
-        .map_err(crate::org::map_member_write_error)?;
-    // Um convidado externo não ocupa lugar e não recebe ramal: decide-o o
-    // próprio `assign_on_join`.
-    crate::ramais::assign_on_join(&state, org_id, auth.user_id).await;
-    crate::audit::log(&state.db, Some(org_id), auth.user_id, "invitation.accepted",
-        &serde_json::json!({"invitation_id": id, "role_id": role_id, "department_id": department_id,
-                            "access_expires_at": access_expires_at}).to_string()).await;
-    Ok(Json(AcceptedInvitation {
-        org_id,
-        role_id,
-        access_expires_at,
-    }))
+    Ok(Json(service.accept(auth.user_id, req).await?))
 }
 
 /// Sweeper: convites pendentes fora de prazo passam a `expired`.
@@ -1350,20 +1045,21 @@ pub async fn import_users(
                 crate::roles::ensure_can_assign(&state, org_id, auth.user_id, role_id).await?;
                 return Ok(("would_invite".to_string(), None, None));
             }
-            let (id, token) = create_invitation_inner(
-                &state,
-                org_id,
-                auth.user_id,
-                restricted,
-                NewInvitation {
-                    email: &email,
-                    role_id,
-                    department_id,
-                    delivery,
-                    expires_in_hours: None,
-                },
-            )
-            .await?;
+            let caller = Caller::verified(auth.user_id, org_id);
+            // Como nas acções em massa, a importação não manda correio.
+            let (id, token) = invitations(&state)
+                .issue(
+                    &caller,
+                    restricted,
+                    CreateInvitationReq {
+                        email: email.clone(),
+                        role_id,
+                        department_id,
+                        delivery: Some(delivery.to_string()),
+                        expires_in_hours: None,
+                    },
+                )
+                .await?;
             Ok(("invited".to_string(), Some(id), Some(token)))
         }
         .await;
@@ -2003,7 +1699,7 @@ pub struct ApiDoc;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use delonix_meet_domain::organization::invitation::CODE_ALPHABET;
+    use delonix_meet_domain::organization::invitation::{new_token, token_hash, CODE_ALPHABET};
 
     #[test]
     fn csv_line_split_handles_quotes_and_separators() {
