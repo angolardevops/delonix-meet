@@ -2,6 +2,7 @@
 
 pub mod agenda;
 pub mod availability;
+pub mod integration_meetings;
 pub mod invitation;
 pub mod meeting_booking;
 pub mod meeting_change;

@@ -3931,6 +3931,25 @@ pub(crate) fn sql_active_colleague_of_viewer(other: &'static str) -> String {
     .concat()
 }
 
+/// «A reunião `m` é desta organização». Vale `meetings.org_id`, gravado na
+/// criação (migração 0104) — NUNCA inferência pela pertença do dono: bastava-lhe
+/// uma linha antiga, arquivada, para a chave de uma organização ler, alterar e
+/// apagar a reunião de outra (auditoria 2026-10-08, T1).
+///
+/// O ramo com `org_id IS NULL` é defesa em profundidade: a reunião legada a que
+/// a migração não conseguiu dar organização, e mesmo essa só com pertença
+/// ACTIVA do dono.
+pub(crate) fn sql_meeting_in_org(org: &'static str) -> String {
+    [
+        "(m.org_id = ",
+        org,
+        " OR (m.org_id IS NULL AND EXISTS (SELECT 1 FROM org_members om WHERE om.org_id = ",
+        org,
+        " AND om.user_id = m.owner_id AND om.archived_at IS NULL)))",
+    ]
+    .concat()
+}
+
 /// «Quem pede é membro ACTIVO de `org`».
 pub(crate) fn sql_viewer_active_in(org: &'static str) -> String {
     [

@@ -13,7 +13,7 @@ use delonix_meet_application::availability::AvailabilityService;
 use delonix_meet_application::meeting_booking::MeetingBookingService;
 use delonix_meet_application::meeting_change::MeetingChangeService;
 use delonix_meet_application::meeting_minutes::MinutesWritingService;
-use delonix_meet_application::meeting_options::{self, MeetingOptionsService};
+use delonix_meet_application::meeting_options::MeetingOptionsService;
 use delonix_meet_application::meeting_start::MeetingStartService;
 use delonix_meet_application::quarantine::QuarantineService;
 use delonix_meet_application::recurrence;
@@ -97,7 +97,7 @@ pub struct Meeting {
     pub recurrence_byday: Option<String>,
     pub recurrence_parent_id: Option<Uuid>,
     // Organização em cujo contexto a reunião nasceu (migração 0104). Fonte
-    // de verdade de `meetings_v1::meeting_in_org` e das equivalentes em
+    // de verdade de `org::sql_meeting_in_org` e das equivalentes em
     // `apikeys.rs` — nunca a pertença (actual OU arquivada) do dono. `NULL`
     // numa reunião órfã (dono sem organização nenhuma na altura da
     // criação/backfill): fica invisível a qualquer chave `dlx_`. Nota de
@@ -169,24 +169,6 @@ pub const MEETING_COLUMNS: &str =
      room_code, started_at, created_at, room_ref, minutes, transcript, recurrence_freq, \
      recurrence_interval, recurrence_until, recurrence_count, recurrence_byday, \
      recurrence_parent_id, org_id";
-
-/// As opções de sessão guardadas de uma reunião.
-pub(crate) async fn load_session_options(
-    db: &sqlx::PgPool,
-    meeting_id: Uuid,
-) -> Result<SessionOptions, ApiError> {
-    Ok(meeting_options::load(&PgSessionOptions::new(db.clone()), meeting_id).await?)
-}
-
-/// Para o `PATCH` da v1, que já verificou a organização da chave.
-pub(crate) async fn patch_session_options(
-    state: &AppState,
-    meeting_id: Uuid,
-    patch: &SessionOptionsPatch,
-) -> Result<SessionOptions, ApiError> {
-    let repository = PgSessionOptions::new(state.db.clone());
-    Ok(meeting_options::apply(&repository, meeting_id, patch).await?)
-}
 
 // ---------- deteção de colisão ----------
 

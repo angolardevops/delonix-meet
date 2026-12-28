@@ -1,0 +1,105 @@
+//! Contrato das reuniões geridas por um sistema externo (`/api/v1/meetings`).
+
+use chrono::{DateTime, Utc};
+use delonix_meet_core::DomainError;
+use seiva_core::facade;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::meeting_options::{SessionOptions, SessionOptionsPatch};
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct InviteeReq {
+    pub email: String,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct PatchMeetingReq {
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub starts_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub duration_min: Option<i32>,
+    /// Se presente, **substitui** o conjunto de convidados. O estado de
+    /// resposta (aceite/recusado) de quem se mantém é preservado.
+    #[serde(default)]
+    pub invitees: Option<Vec<InviteeReq>>,
+    /// Opções de sessão; a ausente fica como está. Passam também à sala.
+    #[serde(flatten)]
+    pub options: SessionOptionsPatch,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct MeetingResp {
+    pub id: Uuid,
+    pub external_ref: Option<String>,
+    pub title: String,
+    pub starts_at: DateTime<Utc>,
+    pub duration_min: i32,
+    pub kind: String,
+    #[serde(flatten)]
+    pub options: SessionOptions,
+    pub room_code: String,
+    /// Link de entrada da sala. Vazio só numa reunião agendada antes da
+    /// migração 0114, que nasceu sem sala — nunca um link incompleto.
+    pub join_url: String,
+    pub host_email: String,
+    /// Convidados efectivamente registados (email -> id do utilizador).
+    pub invitees: Vec<InviteeResp>,
+    /// Emails NÃO registados e porquê. Nunca falha o pedido por causa de um
+    /// convidado — o link tem de sair na mesma.
+    pub skipped: Vec<SkippedInvitee>,
+    /// `true` quando o pedido reencontrou uma reunião já existente pela
+    /// `external_ref` em vez de criar uma nova.
+    pub existing: bool,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct InviteeResp {
+    pub email: String,
+    pub user_id: Uuid,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct SkippedInvitee {
+    pub email: String,
+    pub reason: String,
+}
+
+/// Resposta de `DELETE /api/v1/meetings/{id}`.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct DeleteMeetingResp {
+    /// Sempre `true`.
+    pub ok: bool,
+    /// `false` quando a sala foi mantida por ter gravações (ou a reunião não
+    /// tinha sala).
+    pub room_deleted: bool,
+}
+
+/// `#[public]` quer dizer «sem permissão de organização»: quem chama já provou
+/// a chave e o escopo dela. `org_id` é a organização da CHAVE, e uma reunião de
+/// outra responde como uma que não existe.
+#[facade(version = "v1")]
+pub trait IntegrationMeetings {
+    #[public]
+    async fn one(&self, org_id: Uuid, id: Uuid) -> Result<MeetingResp, DomainError>;
+
+    /// Reagendar, renomear, substituir os convidados. Valida tudo antes de
+    /// escrever.
+    #[public]
+    async fn change(
+        &self,
+        org_id: Uuid,
+        id: Uuid,
+        change: PatchMeetingReq,
+    ) -> Result<MeetingResp, DomainError>;
+
+    /// A sala só se apaga se não tiver gravações.
+    #[public]
+    async fn cancel(&self, org_id: Uuid, id: Uuid) -> Result<DeleteMeetingResp, DomainError>;
+}

@@ -21,6 +21,7 @@ pub mod domain_proof;
 pub mod email_proof;
 pub mod entry_rules;
 pub mod import;
+pub mod integration_meetings;
 pub mod invitation;
 pub mod live_page;
 pub mod meeting_booking;
