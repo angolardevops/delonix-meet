@@ -483,12 +483,12 @@ function ConflictsCard({
   }
   if (check.s === 'ready') {
     for (const c of check.d.room) {
-      lines.push({ tone: 'danger', text: t('schedule.conflitos.salaOcupada', { titulo: c.meeting_title, hora: fmtTime(new Date(c.starts_at), locale) }) })
+      lines.push({ tone: 'danger', text: t(c.meeting_title ? 'schedule.conflitos.salaOcupada' : 'schedule.conflitos.salaOcupadaSemTitulo', { titulo: c.meeting_title, hora: fmtTime(new Date(c.starts_at), locale) }) })
     }
     for (const c of check.d.participants) {
       lines.push({
         tone: 'warning',
-        text: t('schedule.conflitos.pessoa', { nome: c.username, titulo: c.meeting_title, hora: fmtTime(new Date(c.starts_at), locale) }),
+        text: t(c.meeting_title ? 'schedule.conflitos.pessoa' : 'schedule.conflitos.pessoaSemTitulo', { nome: c.username, titulo: c.meeting_title, hora: fmtTime(new Date(c.starts_at), locale) }),
       })
     }
     if (check.d.room.length === 0 && check.d.participants.length === 0) {
