@@ -388,7 +388,7 @@ pub(crate) async fn enqueue_meeting_webhook(
     conn: &mut sqlx::PgConnection,
     ctx: ContextoWebhook,
     event: &'static str,
-) -> Result<Vec<crate::webhooks::Enfileirada>, sqlx::Error> {
+) -> Result<Vec<crate::webhooks::Attempt>, sqlx::Error> {
     let ContextoWebhook {
         orgs,
         text,
@@ -505,7 +505,7 @@ async fn fire_meeting_ended(state: &Arc<AppState>, meeting: &Meeting) {
         }
     };
     drop(conn);
-    crate::webhooks::envia(state, "meeting.ended", fila).await;
+    crate::webhooks::envia(state, fila).await;
 }
 
 /// Estado mínimo de `meetings` para decidir se a acta por IA encalhou.
@@ -982,7 +982,7 @@ impl HostRights for Conferencing {
 
 #[async_trait::async_trait]
 impl MeetingDesk for Conferencing {
-    type Pending = Vec<crate::webhooks::Enfileirada>;
+    type Pending = Vec<crate::webhooks::Attempt>;
     type Meeting = Meeting;
     type SmsDelivery = crate::sms_notify::Delivery;
 
@@ -999,7 +999,7 @@ impl MeetingDesk for Conferencing {
     }
 
     async fn announce(&self, meeting: &Meeting, new: &NewMeeting, pending: Self::Pending) {
-        crate::webhooks::envia(&self.0, "meeting.created", pending).await;
+        crate::webhooks::envia(&self.0, pending).await;
         crate::notifications::meeting_invited(&self.0, meeting, new.host, &new.invitees).await;
         // Os externos não têm conta nem preferências: é um email directo, com o
         // `.ics` deste endereço.
@@ -1031,7 +1031,7 @@ impl MeetingDesk for Conferencing {
 async fn book_meeting(
     state: &Arc<AppState>,
     new: &NewMeeting,
-) -> Result<(Meeting, Vec<crate::webhooks::Enfileirada>), ApiError> {
+) -> Result<(Meeting, Vec<crate::webhooks::Attempt>), ApiError> {
     // ANTES da transacção: as consultas do dono usam a pool.
     let dono = dono_do_evento(state, new.host).await;
     let mut tx = state.db.begin().await?;
@@ -1089,7 +1089,7 @@ async fn begin_meeting(
         None => Vec::new(),
     };
     tx.commit().await?;
-    crate::webhooks::envia(state, "meeting.started", fila).await;
+    crate::webhooks::envia(state, fila).await;
 
     // Estilo Teams: a reunião começou → "desperta" os convidados. Quem está
     // online recebe a chamada a tocar (aceitar entra na sala); quem não está

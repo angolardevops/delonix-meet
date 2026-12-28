@@ -747,7 +747,7 @@ async fn resume_uma(
                 tracing::info!(%meeting_id, "MoM AI: ata resumida via Ollama");
                 // O envio vem DEPOIS do commit. O que falhar aqui fica
                 // `pending` e o varredor dos webhooks reagenda-o.
-                crate::webhooks::envia(state, "meeting.mom_ready", fila).await;
+                crate::webhooks::envia(state, fila).await;
             }
             Err(e) => {
                 // A base falhou: pode passar sozinha. Adia pelo backoff em vez
@@ -774,7 +774,7 @@ async fn grava_ata_e_avisa(
     meeting_id: Uuid,
     summary: &str,
     running_at: chrono::DateTime<chrono::Utc>,
-) -> Result<Vec<crate::webhooks::Enfileirada>, sqlx::Error> {
+) -> Result<Vec<crate::webhooks::Attempt>, sqlx::Error> {
     let orgs_do_dono = {
         let owner: Option<(Uuid, String)> =
             sqlx::query_as("SELECT owner_id, title FROM meetings WHERE id = $1")

@@ -2629,7 +2629,7 @@ async fn finalize_inner(
     // Segurar a transacção durante um HTTP para fora seria trocar um defeito
     // por outro pior. O que falhar aqui fica `pending` e o varredor dos
     // webhooks reagenda-o.
-    crate::webhooks::envia(state, "recording.ready", fila).await;
+    crate::webhooks::envia(state, fila).await;
     Ok(())
 }
 

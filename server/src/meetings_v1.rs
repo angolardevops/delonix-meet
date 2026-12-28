@@ -617,7 +617,7 @@ pub async fn create(
             Vec::new()
         }
     };
-    crate::webhooks::envia(&state, "meeting.created", fila).await;
+    crate::webhooks::envia(&state, fila).await;
     crate::audit::log(
         &state.db,
         Some(key.org_id),
@@ -755,7 +755,7 @@ pub async fn ring(
             Vec::new()
         }
     };
-    crate::webhooks::envia(&state, "meeting.started", fila).await;
+    crate::webhooks::envia(&state, fila).await;
     tracing::info!(%id, ringing = ringing.len(), offline = offline.len(), "ring por API");
 
     Ok(Json(serde_json::json!({
