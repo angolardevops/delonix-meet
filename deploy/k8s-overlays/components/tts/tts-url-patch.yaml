@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: delonix-config
+  namespace: ngolacloud-meet
+data:
+  TTS_URL: "http://delonix-tts.ngolacloud-meet.svc.cluster.local:8000"

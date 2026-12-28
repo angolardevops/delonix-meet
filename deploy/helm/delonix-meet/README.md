@@ -134,7 +134,7 @@ Postgres não é apagado pelo `helm uninstall`.
 | Voz | Kamailio, FreeSWITCH, ConfigMaps, Services `kamailio`, `kamailio-border`, `freeswitch` | desligada por omissão |
 | NetworkPolicy | `delonix-server` | opcional; `:8181`, `:9180` e a ponte só para o FreeSWITCH |
 
-| IA | `delonix-ollama` (Deployment, PVC `ollama-models`, Service), `delonix-whisper` (Deployment, Service) | desligados por omissão; ver abaixo |
+| IA | `delonix-ollama` (Deployment, PVC `ollama-models`, Service), `delonix-whisper` (Deployment, Service), `delonix-tts` (Deployment, Service, NetworkPolicy) | desligados por omissão; ver abaixo |
 
 Não são instalados: open-webui, o worker de transcrição das GRAVAÇÕES
 (`ai-worker/`, que é outra coisa do ASR em tempo real), o gateway de SMS e o
@@ -142,12 +142,14 @@ Não são instalados: open-webui, o worker de transcrição das GRAVAÇÕES
 
 ### A IA in-cluster
 
-Duas peças independentes, as duas desligadas por omissão:
+Três peças, todas desligadas por omissão. As duas primeiras são independentes; a
+terceira precisa do Ollama:
 
 | Valor | O que instala | Para quê |
 |---|---|---|
 | `ollama.enabled` | LLM local (`ollama/ollama`) + PVC dos modelos | a ata da reunião (MoM) e a tradução das legendas |
 | `whisper.enabled` | ASR soberano (`whisper-server/`) + rota `/asr` | as legendas da sala sem passar pela Web Speech do Chrome |
+| `tts.enabled` | voz sintética (`tts-server/`, **GPL-3.0**) + `TTS_URL` | a dobragem ao vivo ([ADR-0030](../../../docs/adr/0030-dobragem-ao-vivo-uma-pista-por-lingua.md)); como ligar: [docs/deployment.md](../../../docs/deployment.md#dobragem-ao-vivo-adr-0030) |
 
 O que o chart garante, e são as três maneiras conhecidas de isto se partir:
 

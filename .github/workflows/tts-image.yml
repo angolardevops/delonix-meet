@@ -1,0 +1,37 @@
+# ============================================================
+#  Imagem da voz da dobragem ao vivo (tts-server/, ADR-0030).
+#
+#  Só corre quando a imagem ou a sua prova mudam. Constrói e prova; NÃO publica:
+#  a imagem é GPL-3.0-or-later, e publicá-la é distribuí-la — constrói-se com
+#  `BUILD_TTS=1 deploy/build-images.sh` para o registo de cada instalação.
+# ============================================================
+name: Imagem TTS
+
+on:
+  push:
+    branches: [main]
+    paths: [tts-server/**, scripts/tts-image-smoke.sh, .github/workflows/tts-image.yml]
+  pull_request:
+    paths: [tts-server/**, scripts/tts-image-smoke.sh, .github/workflows/tts-image.yml]
+  workflow_dispatch:
+
+concurrency:
+  group: tts-image-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  imagem:
+    name: Build e prova de fumo
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: docker build -t delonix-tts:prova tts-server
+
+      - name: Prova de fumo (arranca, fala e recusa, sem rede e com a raiz só de leitura)
+        run: bash scripts/tts-image-smoke.sh delonix-tts:prova

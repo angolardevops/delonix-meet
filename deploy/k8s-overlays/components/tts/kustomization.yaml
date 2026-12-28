@@ -1,0 +1,29 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+# ============================================================
+#  Dobragem ao vivo (ADR-0030): o `tts-server` e o `TTS_URL` que o liga.
+#
+#  DESLIGADO por omissão: nenhum overlay deste repo o inclui, e sem `TTS_URL` o
+#  servidor não oferece a dobragem. Para ligar, acrescenta-se à kustomization
+#  do ambiente:
+#
+#    components:
+#      - ../components/tts
+#    images:
+#      - name: delonix-tts
+#        newName: <registo>/delonix-tts
+#        newTag: <tag>
+#
+#  É um componente e não mais um ficheiro opt-in de deploy/k8s porque são DUAS
+#  peças que só servem juntas: o serviço e a chave no `delonix-config`. Um sem a
+#  outra não dá erro nenhum — dá uma dobragem que não aparece, ou que aparece e
+#  se cala.
+#
+#  A tradução é do Ollama (deploy/k8s/07-ollama.yaml, já na base).
+#
+#  EM PRODUÇÃO NÃO É ESTE O CAMINHO: é o chart Helm (ADR-0021), `tts.enabled`.
+# ============================================================
+resources:
+  - tts.yaml
+patches:
+  - path: tts-url-patch.yaml

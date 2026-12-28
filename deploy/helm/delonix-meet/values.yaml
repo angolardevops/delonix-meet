@@ -646,6 +646,33 @@ whisper:
   nodeSelector: {}
   tolerations: []
 
+# A voz da dobragem ao vivo (`tts-server/`, ADR-0030). Ligado, o chart escreve
+# o TTS_URL no ConfigMap e aponta-o a este Service. Precisa do LLM local para
+# traduzir: sem `ollama.enabled` (ou um OLLAMA_URL em `server.config`) o chart
+# recusa.
+#
+# A IMAGEM É GPL-3.0-or-later (tts-server/LICENCAS.md) e NÃO SAI DO
+# `make image`: constrói-se com `BUILD_TTS=1 deploy/build-images.sh` e tem
+# repositório e tag PRÓPRIOS, como a do ASR.
+tts:
+  enabled: false
+  replicas: 1
+  image:
+    repository: delonix-tts
+    tag: ""
+    pullPolicy: IfNotPresent
+  # O uid do `tts-server/Dockerfile`.
+  runAsUser: 65532
+  # Medido a 2026-12-28 com estes limites, em arm64 e numa máquina ocupada
+  # (scripts/tts-image-smoke.sh): 2,1 s de fala em 0,6 s, 224 MiB de pico. A
+  # primeira frase depois do arranque leva mais ~2 s, a carregar a voz.
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { cpu: "2", memory: 1Gi }
+  priorityClassName: ""
+  nodeSelector: {}
+  tolerations: []
+
 # Rastos por OTLP (ADR-0020, fase 5). Vazio = desligado, que é o que um
 # laboratório quer: sem colector, nada a exportar.
 otel:

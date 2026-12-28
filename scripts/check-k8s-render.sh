@@ -45,6 +45,9 @@
 #      que se aplicam com `kubectl apply -f`) têm recursos, largam as
 #      capacidades, não permitem escalada e correm non-root. Nenhum render os
 #      cobria, e foi por aí que entraram as lacunas que isto fecha.
+#  12. o componente da dobragem (components/tts, ADR-0030): sem ele nada do TTS
+#      sai; com ele, sobre a base e sobre a edição enterprise, saem o serviço, o
+#      TTS_URL e a NetworkPolicy que só deixa entrar o servidor e nada sair.
 #
 #  Opcional (DRYRUN=1): `kubectl apply --dry-run=client` sobre o renderizado.
 #  Precisa de um API server acessível (o client dry-run faz discovery dos
@@ -79,6 +82,82 @@ for name in base saas enterprise; do
   fi
 done
 [ "$fail" = 0 ] || exit 1
+
+# ---- 12. a dobragem é um componente que ninguém inclui: renderiza-se aqui --
+for name in base enterprise; do
+  mkdir -p "$OUT/tts-$name"
+  # O kustomize recusa caminhos absolutos; relativos ao directório REAL.
+  python3 - "$OUT/tts-$name" "${TARGETS[$name]}" deploy/k8s-overlays/components/tts <<'PYEOF'
+import os, sys
+d = os.path.realpath(sys.argv[1])
+base, comp = (os.path.relpath(os.path.realpath(p), d) for p in sys.argv[2:4])
+with open(f"{d}/kustomization.yaml", "w") as f:
+    f.write("apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\n"
+            f"resources: ['{base}']\ncomponents: ['{comp}']\n")
+PYEOF
+  if kubectl kustomize "$OUT/tts-$name" >"$OUT/tts-$name.yaml" 2>"$OUT/tts-$name.err"; then
+    echo "  ✓ render $name + components/tts ($(grep -c '^kind:' "$OUT/tts-$name.yaml") recursos)"
+  else
+    echo "✗ render falhou: $name + components/tts"; sed 's/^/    /' "$OUT/tts-$name.err"; exit 1
+  fi
+done
+OUT="$OUT" python3 - <<'PYEOF' || fail=1
+import os, sys, yaml
+sys.path.insert(0, "scripts")
+sys.dont_write_bytecode = True
+from importlib import import_module
+falta_de = import_module("k8s-optin-higiene").falta_de
+out, erros = os.environ["OUT"], []
+
+def ler(nome):
+    with open(f"{out}/{nome}.yaml") as f:
+        docs = [d for d in yaml.safe_load_all(f) if d]
+    return {(d["kind"], d["metadata"]["name"]): d for d in docs}
+
+TRES = [("Deployment", "delonix-tts"), ("Service", "delonix-tts"), ("NetworkPolicy", "delonix-tts")]
+for nome in ("base", "saas", "enterprise"):
+    r = ler(nome)
+    if any(k in r for k in TRES) or "TTS_URL" in r[("ConfigMap", "delonix-config")]["data"]:
+        erros.append(f"[{nome}] a dobragem está ligada por omissão — é o ambiente que a liga")
+
+for nome in ("tts-base", "tts-enterprise"):
+    r = ler(nome)
+    faltam = [f"{k}/{n}" for k, n in TRES if (k, n) not in r]
+    if faltam:
+        erros.append(f"[{nome}] faltam {', '.join(faltam)}")
+        continue
+    dep, svc, pol = (r[k] for k in TRES)
+    if r[("ConfigMap", "delonix-config")]["data"].get("TTS_URL") != \
+       f"http://delonix-tts.{svc['metadata']['namespace']}.svc.cluster.local:{svc['spec']['ports'][0]['port']}":
+        erros.append(f"[{nome}] o TTS_URL não aponta para o Service delonix-tts")
+    tpl = dep["spec"]["template"]
+    et, c = tpl["metadata"]["labels"], tpl["spec"]["containers"][0]
+    for inv in falta_de(tpl["spec"], c):
+        erros.append(f"[{nome}] o TTS sem «{inv}»")
+    for s in ("startupProbe", "readinessProbe", "livenessProbe"):
+        if c.get(s, {}).get("httpGet", {}).get("path") != "/health":
+            erros.append(f"[{nome}] {s} do TTS tem de ser /health")
+    chave = [e for e in c.get("env", []) if e["name"] == "JWT_SECRET"]
+    if c.get("envFrom") or not chave or not (chave[0].get("valueFrom") or {}).get("secretKeyRef"):
+        erros.append(f"[{nome}] o TTS tem de receber só o JWT_SECRET, por secretKeyRef")
+    sp = pol["spec"]
+    if not (svc["spec"]["selector"].items() <= et.items()
+            and sp["podSelector"].get("matchLabels", {}).items() <= et.items()):
+        erros.append(f"[{nome}] o Service ou a NetworkPolicy não seleccionam os pods do TTS")
+    if set(sp.get("policyTypes", [])) != {"Ingress", "Egress"} or sp.get("egress"):
+        erros.append(f"[{nome}] o TTS não pode ter saída: o texto da reunião não sai dali")
+    origens = [o for g in sp.get("ingress") or [] for o in (g.get("from") or [{}])]
+    servidor = r[("Deployment", "delonix-server")]["spec"]["template"]["metadata"]["labels"]
+    if origens != [{"podSelector": {"matchLabels": {"app": "delonix-server"}}}] \
+       or servidor.get("app") != "delonix-server":
+        erros.append(f"[{nome}] só os pods do servidor podem entrar no TTS")
+
+for e in erros:
+    print("✗ " + e)
+if erros:
+    sys.exit(1)
+print("  ✓ dobragem: desligada por omissão; ligada, TTS_URL + serviço + política só para o servidor e sem saída")
+PYEOF
 
 if [ "${DRYRUN:-0}" = "1" ]; then
   for name in base saas enterprise; do

@@ -1,0 +1,104 @@
+# Delonix TTS — a voz da dobragem ao vivo (tts-server/, ADR-0030).
+#
+# ESTA IMAGEM É GPL-3.0-or-later e vive sozinha por isso: leva a fonte do Piper
+# dentro (tts-server/LICENCAS.md, scripts/check-tts-licenca.sh). Fala-se com ela
+# por HTTP; nada dela entra na imagem do servidor.
+#
+# Build: `BUILD_TTS=1 deploy/build-images.sh`. A voz vem EMBUTIDA: sem PVC, e
+# sem precisar de rede para arrancar.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: delonix-tts
+  namespace: ngolacloud-meet
+  labels:
+    app: delonix-tts
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: delonix-tts
+  template:
+    metadata:
+      labels:
+        app: delonix-tts
+    spec:
+      automountServiceAccountToken: false
+      # O uid do tts-server/Dockerfile (`USER 65532:65532`).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: tts
+          image: delonix-tts:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - { name: http, containerPort: 8000 }
+          env:
+            # O servidor assina cada pedido com esta chave. Por chave do Secret,
+            # nunca por envFrom: o serviço só precisa desta, e sem ela recusa
+            # todos os pedidos (tts-server/app.py).
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef: { name: delonix-secrets, key: JWT_SECRET }
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            requests: { cpu: 250m, memory: 512Mi }
+            limits: { cpu: "2", memory: 1Gi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: tmp, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: delonix-tts
+  namespace: ngolacloud-meet
+  labels:
+    app: delonix-tts
+spec:
+  selector:
+    app: delonix-tts
+  ports:
+    - { name: http, port: 8000, targetPort: http }
+---
+# Só o servidor do Meet entra, e nada sai. O que aqui chega é o que se disse na
+# reunião: sem egress, nem uma imagem adulterada o levava para fora. As sondas
+# são do kubelet e as respostas seguem a ligação que as pediu, por isso nenhuma
+# das duas precisa de regra.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: delonix-tts
+  namespace: ngolacloud-meet
+spec:
+  podSelector:
+    matchLabels:
+      app: delonix-tts
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: delonix-server
+      ports:
+        - { protocol: TCP, port: 8000 }
+  egress: []
