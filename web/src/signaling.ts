@@ -68,10 +68,11 @@ export type ServerMsg =
   | { type: 'hand'; from: string; raised: boolean }
   | { type: 'media'; from: string; cam: boolean; mic: boolean }
   | { type: 'recording'; from: string; username: string; active: boolean }
-  | { type: 'transcript'; from: string; username: string; text: string }
+  /** `lang`: a língua em que foi dita (ausente num cliente antigo). */
+  | { type: 'transcript'; from: string; username: string; text: string; lang?: string }
   | { type: 'transcript-interim'; from: string; username: string; text: string }
-  /** Línguas de dobragem activas na sala, e o código de uma recusa (ADR-0030). */
-  | { type: 'dub-languages'; langs: string[]; error?: string }
+  /** A dobragem da sala: o que está ligado, o que se pode ligar, e o código de uma recusa (ADR-0030). */
+  | { type: 'dub-languages'; tracks: DubTrack[]; available: string[]; error?: string }
   | { type: 'transcription'; on: boolean; by: string }
   /**
    * A organização PERMITE o motor de voz do browser (a Web Speech, que envia o
@@ -122,6 +123,15 @@ export type ServerMsg =
   | { type: 'sfu-ice'; candidate: RTCIceCandidateInit }
   | { type: 'remote-control'; from: string; action: string; payload: any }
 
+/** Uma língua de dobragem ligada na sala (`server/src/dubbing.rs`, `DubTrack`). */
+export interface DubTrack {
+  lang: string
+  /** `waiting` = ainda nada dito; `stalled` = a última frase falhou: ouve-se o original. */
+  state: 'waiting' | 'live' | 'stalled'
+  /** Atraso medido da última frase, em ms. */
+  delay_ms?: number
+}
+
 export type ClientMsg =
   /** `meet`: continuar só aqui (o telefone desliga ou fica sem som); `both`: nos dois. Só actua nas pernas desta pessoa. */
   | { type: 'device-choice'; phone_id: string; keep: 'meet' | 'both' }
@@ -139,7 +149,7 @@ export type ClientMsg =
    * da Google. Um cliente hostil pode mentir — ver o comentário no
    * `signaling.rs`: isto fecha o caminho honesto, não substitui a política.
    */
-  | { type: 'transcript'; text: string; engine?: string }
+  | { type: 'transcript'; text: string; engine?: string; lang?: string }
   | { type: 'transcript-interim'; text: string; engine?: string }
   /** Que língua de dobragem ESTE dispositivo quer ouvir (`null` = original). */
   | { type: 'dub-listen'; lang: string | null }

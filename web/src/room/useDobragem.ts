@@ -1,4 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { useTranslation } from 'react-i18next'
+import type { DubTrack } from '../signaling'
+import type { DubAudio } from './AudioSink'
+import { deveBaixarOriginal, linguaOuvida } from './dobragem'
 import type { RoomCore } from './useRoomCore'
 
 /**
@@ -16,39 +20,79 @@ import type { RoomCore } from './useRoomCore'
  * chega do servidor.
  */
 export function useDobragem(core: RoomCore) {
-  const { signal } = core
-  const [activas, setActivas] = useState<string[]>([])
+  const { t } = useTranslation()
+  const { signal, setStatus, dubStream } = core
+  const [tracks, setTracks] = useState<DubTrack[]>([])
+  const [disponiveis, setDisponiveis] = useState<string[]>([])
   const [erro, setErro] = useState<string | null>(null)
-  const [ouvir, setOuvirEstado] = useState(() => localStorage.getItem('dx_dub_lang') ?? '')
-  const ouvirRef = useRef(ouvir)
-  ouvirRef.current = ouvir
+  const [escolhida, setEscolhida] = useState(() => localStorage.getItem('dx_dub_lang') ?? '')
+  /** peerId → a língua em que falou por último. */
+  const [faladas, setFaladas] = useState<Record<string, string>>({})
+  const escolhidaRef = useRef(escolhida)
+  escolhidaRef.current = escolhida
+  const haviaRef = useRef(false)
+  /** O servidor já sabe da escolha NESTA ligação? A escolha vive no lugar, que nasce de novo a cada entrada. */
+  const pedidaRef = useRef(false)
 
   useEffect(() => {
-    const off = signal.on('dub-languages', (m: { langs: string[]; error?: string }) => {
-      setActivas(m.langs)
-      setErro(m.error ?? null)
-      // A língua que este dispositivo ouvia deixou de estar ligada: volta ao
-      // original em vez de ficar calado à espera de pacotes que não vêm.
-      if (ouvirRef.current && !m.langs.includes(ouvirRef.current)) {
-        setOuvirEstado('')
-        localStorage.removeItem('dx_dub_lang')
-        signal.send({ type: 'dub-listen', lang: null })
-      }
-    })
-    return () => off()
+    const offs = [
+      signal.on('joined', () => {
+        pedidaRef.current = false
+        // Uma instalação sem dobragem não envia nada: o que se sabia de uma
+        // ligação anterior não pode sobreviver a esta.
+        setTracks([])
+        setDisponiveis([])
+        setErro(null)
+        haviaRef.current = false
+      }),
+      signal.on('dub-languages', (m) => {
+        setTracks(m.tracks)
+        setDisponiveis(m.available)
+        setErro(m.error ?? null)
+        // Quem está na sala tem de saber que a sua fala passa a ser transcrita
+        // e dita por uma voz sintética.
+        if (m.tracks.length > 0 && !haviaRef.current) setStatus(t('room.dobragem.ligadaNaSala'))
+        haviaRef.current = m.tracks.length > 0
+        if (!pedidaRef.current && linguaOuvida(escolhidaRef.current, m.tracks)) {
+          pedidaRef.current = true
+          signal.send({ type: 'dub-listen', lang: escolhidaRef.current })
+        }
+      }),
+      signal.on('transcript', (m) => {
+        const lang = m.lang
+        if (lang) setFaladas((f) => (f[m.from] === lang ? f : { ...f, [m.from]: lang }))
+      }),
+    ]
+    return () => offs.forEach((off) => off())
+    // Só `signal`: o `t` muda com a língua da interface, e reregistar podia
+    // perder uma mensagem no intervalo.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [signal])
 
   function setOuvir(lang: string) {
-    setOuvirEstado(lang)
+    setEscolhida(lang)
     if (lang) localStorage.setItem('dx_dub_lang', lang)
     else localStorage.removeItem('dx_dub_lang')
+    pedidaRef.current = true
     signal.send({ type: 'dub-listen', lang: lang || null })
   }
 
   /** Só o anfitrião: liga ou desliga uma língua NA SALA. */
   function setLingua(lang: string, on: boolean) {
+    setErro(null)
     signal.send({ type: 'dub-language', lang, on })
   }
 
-  return { activas, ouvir, setOuvir, setLingua, erro }
+  const ouvir = linguaOuvida(escolhida, tracks)
+  const track = tracks.find((x) => x.lang === ouvir)
+  const stream = ouvir && dubStream?.lang === ouvir ? dubStream.stream : null
+  const baixar = useCallback(
+    (peerId: string) => deveBaixarOriginal(track, stream !== null, faladas[peerId]),
+    [track, stream, faladas],
+  )
+  const audio: DubAudio | null = ouvir ? { stream, baixar } : null
+
+  return { tracks, disponiveis, ouvir, track, setOuvir, setLingua, erro, audio }
 }
+
+export type Dobragem = ReturnType<typeof useDobragem>

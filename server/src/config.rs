@@ -283,6 +283,10 @@ pub struct Config {
     /// de a oferecer e calar. A imagem é GPL-3.0 e vive à parte — é por isso
     /// que é um serviço e não uma biblioteca (`tts-server/LICENCAS.md`).
     pub tts_url: Option<String>,
+    /// Frases da dobragem em preparação ao mesmo tempo neste nó
+    /// (`DUBBING_MAX_CONCURRENT`, 3, 1..=64), repartidas por organização. A
+    /// omissão é o tecto de línguas de UMA sala: o modelo local é um só.
+    pub dubbing_max_concurrent: usize,
     /// Modelo para tradução das legendas (rápido; ex.: qwen2.5:1.5b).
     pub ollama_model_translate: String,
     /// Modelo para o resumo da ata (qualidade; ex.: qwen2.5:7b em prod).
@@ -915,6 +919,7 @@ impl Config {
                 .unwrap_or(true),
             ollama_url: src.var("OLLAMA_URL").ok().filter(|s| !s.is_empty()),
             tts_url: src.var("TTS_URL").ok().filter(|s| !s.is_empty()),
+            dubbing_max_concurrent: bounded_env(src, "DUBBING_MAX_CONCURRENT", 3, 1, 64),
             ollama_model_translate: src
                 .var("OLLAMA_MODEL_TRANSLATE")
                 .unwrap_or_else(|_| "qwen2.5:1.5b".into()),

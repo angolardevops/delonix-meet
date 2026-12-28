@@ -330,6 +330,14 @@ export function useCallSession(
               remote.onremovetrack = clear
               return
             }
+            // «dub-<língua>» é a voz sintética da dobragem: não é de ninguém,
+            // por isso não tem retrato nem entra em «quem está a falar».
+            if (peerId.startsWith('dub-')) {
+              const lang = peerId.slice(4)
+              core.setDubStream({ lang, stream: remote })
+              remote.onremovetrack = () => core.setDubStream((d) => (d?.stream === remote ? null : d))
+              return
+            }
             core.levelsRef.current?.watch(peerId, remote)
             setPeers((ps) => ps.map((p) => (p.peerId === peerId ? { ...p, stream: remote } : p)))
           },

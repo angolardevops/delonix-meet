@@ -1,6 +1,15 @@
 import { useEffect, useRef } from 'react'
 import type { RemotePeer } from './useRoomCore'
 
+/** Quanto fica do original por baixo da voz dobrada: ouve-se que alguém fala, sem tapar a tradução. */
+const VOLUME_ORIGINAL_DOBRADO = 0.15
+
+export interface DubAudio {
+  stream: MediaStream | null
+  /** Baixar o original desta pessoa? */
+  baixar: (peerId: string) => boolean
+}
+
 /**
  * O ÁUDIO de todos os participantes, num sítio só, SEMPRE montado.
  *
@@ -16,18 +25,28 @@ export function AudioSink({
   sinkId,
   mudo,
   volume = 100,
+  dub,
 }: {
   peers: RemotePeer[]
   sinkId: string
   mudo: boolean
   /** 0–100: volume escolhido neste dispositivo (pré-entrada ou definições). */
   volume?: number
+  /** A dobragem que este dispositivo ouve (ADR-0030); ausente = só o original. */
+  dub?: DubAudio | null
 }) {
   return (
     <div className="rm-audio-sink" aria-hidden="true" hidden>
       {peers.map((p) => (
-        <PeerAudio key={p.peerId} stream={p.stream} sinkId={sinkId} mudo={mudo} volume={volume} />
+        <PeerAudio
+          key={p.peerId}
+          stream={p.stream}
+          sinkId={sinkId}
+          mudo={mudo}
+          volume={dub?.baixar(p.peerId) ? volume * VOLUME_ORIGINAL_DOBRADO : volume}
+        />
       ))}
+      {dub?.stream && <PeerAudio key="dub" stream={dub.stream} sinkId={sinkId} mudo={mudo} volume={volume} />}
     </div>
   )
 }

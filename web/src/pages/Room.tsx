@@ -91,8 +91,8 @@ export default function Room({
   const pip = usePip(core, layout.pinnedId)
   const chat = useChat(core, chrome.panel === 'chat')
   const reactions = useReactions(core)
-  const transcription = useTranscription(core)
   const dobragem = useDobragem(core)
+  const transcription = useTranscription(core, dobragem.tracks.length > 0)
   const recording = useRecording(
     core,
     {
@@ -298,7 +298,7 @@ export default function Room({
           onViewVideo={() => setView('video')}
           onHangup={leave}
         />
-        <AudioSink peers={peers} sinkId={speakerId} mudo={companion} volume={media.outputVolume} />
+        <AudioSink peers={peers} sinkId={speakerId} mudo={companion} volume={media.outputVolume} dub={dobragem.audio} />
       </div>
     )
   } else {
@@ -407,6 +407,7 @@ export default function Room({
           inRoom={inRoom}
           callState={session.callState}
           recordingLabel={recordingLabel}
+          dobragem={dobragem.track ?? null}
           live={
             live.on
               ? { on: true, destinos: destinosNoAr(live), since: live.since }
@@ -612,6 +613,7 @@ export default function Room({
                   media={media}
                   transcription={transcription}
                   dobragem={dobragem}
+                  isHost={isHost}
                   localVideo={core.localVideoRef.current}
                 >
                   <EnhancementSettings enh={enhancements} viewMode={layout.effectiveViewMode} onSpeakerView={() => layout.setViewMode('stage')} />
@@ -624,7 +626,7 @@ export default function Room({
         </div>
 
         {/* O áudio de TODOS, fora do palco: o que se ouve não depende do layout. */}
-        <AudioSink peers={peers} sinkId={speakerId} mudo={companion} volume={media.outputVolume} />
+        <AudioSink peers={peers} sinkId={speakerId} mudo={companion} volume={media.outputVolume} dub={dobragem.audio} />
 
         {invite.open && <InviteDialog invite={invite} />}
         <DuplicateDeviceDialog dup={dispositivos} />

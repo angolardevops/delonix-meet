@@ -3,6 +3,8 @@ import { useTranslation } from 'react-i18next'
 import { Icon } from '../ui/icons'
 import { Alert, Button, Field, Select, Toggle, cx } from '../ui/kit'
 import { VolumeSlider } from './Prejoin'
+import { chaveDaRecusa } from './dobragem'
+import type { Dobragem } from './useDobragem'
 import type { LocalMedia } from './useLocalMedia'
 import type { Transcription } from './useTranscription'
 import { Bloco } from './Bloco'
@@ -14,19 +16,16 @@ export function SettingsPanel({
   media,
   transcription,
   dobragem,
+  isHost = false,
   localVideo,
   children,
 }: {
   media: LocalMedia
   transcription: Transcription
-  /** A dobragem ao vivo (ADR-0030). Ausente = a sala não tem nenhuma ligada. */
-  dobragem?: {
-    /** Línguas que o ANFITRIÃO ligou nesta sala. */
-    activas: string[]
-    /** A que este dispositivo está a ouvir (`''` = só o original). */
-    ouvir: string
-    setOuvir: (lang: string) => void
-  }
+  /** A dobragem ao vivo (ADR-0030). */
+  dobragem?: Dobragem
+  /** Só o anfitrião liga e desliga línguas na sala. */
+  isHost?: boolean
   localVideo: HTMLVideoElement | null
   /** Secções extra no fim (nitidez e palco imersivo — `room/enhance`). */
   children?: ReactNode
@@ -182,35 +181,37 @@ export function SettingsPanel({
         />
       </Bloco>
 
-      {/* A DOBRAGEM só aparece quando a sala tem alguma língua ligada: um
-          selector vazio prometeria uma coisa que não está lá. */}
-      {dobragem && dobragem.activas.length > 0 && (
+      {/* A DOBRAGEM só aparece quando há o que escolher: uma língua ligada
+          para quem ouve, ou uma voz instalada para o anfitrião ligar. */}
+      {dobragem && (dobragem.tracks.length > 0 || (isHost && dobragem.disponiveis.length > 0)) && (
         <Bloco icon="captions" titulo={t('room.dobragem.titulo')}>
-          <Field
-            label={t('room.dobragem.ouvir')}
-            htmlFor="rm-set-dub"
-            hint={t('room.dobragem.dica')}
-          >
-            <Select
-              id="rm-set-dub"
-              value={dobragem.ouvir}
-              onChange={(e) => dobragem.setOuvir(e.target.value)}
-            >
-              <option value="">{t('room.dobragem.original')}</option>
-              {dobragem.activas.map((l) => (
-                <option key={l} value={l}>
-                  {/* O ROTULO diz sempre o país — «Português (Portugal)»,
-                      nunca «Português» sozinho. Num produto angolano,
-                      «Português» sem qualificação lê-se como o daqui, e a voz
-                      não é daqui (ADR-0030). */}
-                  {t(`room.dobragem.lingua_${l}`, { defaultValue: l })}
-                </option>
-              ))}
-            </Select>
-          </Field>
-          {dobragem.ouvir !== '' && (
-            <p className="dx-muted dx-small">{t('room.dobragem.crachaSintetica')}</p>
+          {isHost &&
+            dobragem.disponiveis.map((l) => (
+              <Toggle
+                key={l}
+                // O RÓTULO diz sempre o país — «Português (Portugal)», nunca
+                // «Português» sozinho: num produto angolano lê-se como o daqui,
+                // e a voz não é daqui (ADR-0030).
+                label={t('room.dobragem.ligar', { lingua: t(`room.dobragem.lingua_${l}`, { defaultValue: l }) })}
+                hint={t('room.dobragem.ligarDica')}
+                checked={dobragem.tracks.some((x) => x.lang === l)}
+                onChange={(e) => dobragem.setLingua(l, e.target.checked)}
+              />
+            ))}
+          {dobragem.erro && <Alert tone="danger">{t(`room.dobragem.erro.${chaveDaRecusa(dobragem.erro)}`)}</Alert>}
+          {dobragem.tracks.length > 0 && (
+            <Field label={t('room.dobragem.ouvir')} htmlFor="rm-set-dub" hint={t('room.dobragem.dica')}>
+              <Select id="rm-set-dub" value={dobragem.ouvir} onChange={(e) => dobragem.setOuvir(e.target.value)}>
+                <option value="">{t('room.dobragem.original')}</option>
+                {dobragem.tracks.map((x) => (
+                  <option key={x.lang} value={x.lang}>
+                    {t(`room.dobragem.lingua_${x.lang}`, { defaultValue: x.lang })}
+                  </option>
+                ))}
+              </Select>
+            </Field>
           )}
+          {dobragem.ouvir !== '' && <p className="dx-muted dx-small">{t('room.dobragem.crachaSintetica')}</p>}
         </Bloco>
       )}
       {children}

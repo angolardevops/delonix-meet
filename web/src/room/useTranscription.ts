@@ -47,8 +47,12 @@ export function devoTentarGravarActaDeReserva(numLinhas: number, momSaved: boole
  * Legendas (CC) e notas IA. Um ÚNICO motor de voz corre sempre que as legendas
  * OU a transcrição partilhada estão ligadas — a Web Speech não permite várias
  * instâncias ao mesmo tempo.
+ *
+ * `dobragemLigada`: a dobragem parte das frases finais de cada um. Quem tem as
+ * legendas desligadas continua a transcrever o seu microfone enquanto a sala
+ * dobra, senão era a única pessoa que ninguém ouvia dobrada.
  */
-export function useTranscription(core: RoomCore) {
+export function useTranscription(core: RoomCore, dobragemLigada = false) {
   const { t, i18n } = useTranslation()
   const { signal, code, setStatus } = core
   const locale = intlLocale(i18n.language)
@@ -169,7 +173,7 @@ export function useTranscription(core: RoomCore) {
 
   // Ciclo de vida do motor.
   useEffect(() => {
-    const want = (ccOn || transcribing) && core.roomState === 'in'
+    const want = (ccOn || transcribing || dobragemLigada) && core.roomState === 'in'
     if (want && !transcriberRef.current) {
       const tr = new Transcriber()
       // A política ANTES do `start()`: um motor que arranque sem a conhecer
@@ -181,7 +185,7 @@ export function useTranscription(core: RoomCore) {
       tr.onFinal = (text) => {
         if (ccOnRef.current) showCaptionRef.current(me, text)
         setInterim('')
-        signal.send({ type: 'transcript', text, engine: tr.motorActivo() ?? undefined })
+        signal.send({ type: 'transcript', text, engine: tr.motorActivo() ?? undefined, lang: sttLang })
         // Só acumula nas notas com a transcrição ligada (CC é efémera).
         if (transcribingRef.current) setLines((l) => [...l, `[${stamp()}] ${me}: ${text}`])
       }
@@ -223,7 +227,7 @@ export function useTranscription(core: RoomCore) {
     // reiniciava o transcritor a meio de uma frase, e o que estava a ser
     // reconhecido perdia-se.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ccOn, transcribing, sttLang, core.roomState, serverAsr])
+  }, [ccOn, transcribing, dobragemLigada, sttLang, core.roomState, serverAsr])
 
   useEffect(
     () => () => {

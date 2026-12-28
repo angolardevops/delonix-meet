@@ -315,6 +315,9 @@ pub struct AppState {
     /// Vagas de composição de gravação (`FFMPEG_MAX_CONCURRENT`): o `ffmpeg`
     /// de uma gravação só arranca com uma vaga. Ver `recorder::wait_for_slot`.
     pub compose_slots: fair_slots::FairSlots,
+    /// Vagas de inferência da dobragem ao vivo (`DUBBING_MAX_CONCURRENT`):
+    /// frases a traduzir e a sintetizar ao mesmo tempo neste nó.
+    pub dub_slots: fair_slots::FairSlots,
 }
 
 /// Rotas de máquina e de observação. Com `INTERNAL_BIND_ADDR` vivem SÓ no
@@ -1912,12 +1915,42 @@ pub async fn build_state(config: Config, db: sqlx::PgPool) -> Arc<AppState> {
         telephony: telephony_service::Adapters::from_config(&config, &outbound),
         outbound,
         compose_slots: fair_slots::FairSlots::new(config.ffmpeg_max_concurrent),
+        dub_slots: fair_slots::FairSlots::new(config.dubbing_max_concurrent),
         config: config.clone(),
         redis_bus: redis_bus.clone(),
         metrics,
         session_kills: sessions::KillRegistry::default(),
         webauthn: passkeys::build(&config),
     });
+
+    // A dobragem ao vivo (ADR-0030): a frase final que a sala já difundiu
+    // chega à voz por aqui. Sem `TTS_URL` o registo fica sempre vazio e isto
+    // não faz nada — é a mesma forma fail-closed do resto da IA. Aqui e não no
+    // `run()`: lá, nenhum teste de integração a exercitava (R314).
+    {
+        // `Weak`: o `hub` vive dentro do estado, e uma referência forte aqui
+        // fechava um ciclo que nunca o deixava cair.
+        struct DobragemNoRegisto(std::sync::Weak<AppState>);
+        impl signaling::DubControl for DobragemNoRegisto {
+            fn say(&self, room_id: uuid::Uuid, text: &str, spoken: Option<&str>) {
+                // Não bloqueia: quem chama está a tratar uma mensagem do
+                // WebSocket, e a tradução e a síntese são pedidos de rede.
+                if let Some(s) = self.0.upgrade() {
+                    s.dub.say(room_id, text, spoken);
+                }
+            }
+            fn close(&self, room_id: uuid::Uuid) {
+                if let Some(s) = self.0.upgrade() {
+                    s.dub.close(room_id);
+                }
+            }
+        }
+        let _ = state
+            .hub
+            .dub
+            .set(Arc::new(DobragemNoRegisto(Arc::downgrade(&state)))
+                as Arc<dyn signaling::DubControl>);
+    }
 
     // Subscriber Redis: ouve mensagens de outros nós e entrega localmente.
     if let Some(bus) = redis_bus {
@@ -2214,24 +2247,6 @@ pub async fn run() {
             .hub
             .stage
             .set(Arc::new(PalcoNoSfu(state.sfu.clone())) as Arc<dyn signaling::StageControl>);
-    }
-
-    // A dobragem ao vivo (ADR-0030): a frase final que a sala já difundiu
-    // chega à voz por aqui. Sem `TTS_URL` o registo fica sempre vazio e isto
-    // não faz nada — é a mesma forma fail-closed do resto da IA.
-    {
-        struct DobragemNoRegisto(Arc<AppState>);
-        impl signaling::DubControl for DobragemNoRegisto {
-            fn say(&self, room_id: uuid::Uuid, text: &str) {
-                // Não bloqueia: quem chama está a tratar uma mensagem do
-                // WebSocket, e a tradução e a síntese são pedidos de rede.
-                self.0.dub.diz(self.0.clone(), room_id, text);
-            }
-        }
-        let _ = state
-            .hub
-            .dub
-            .set(Arc::new(DobragemNoRegisto(state.clone())) as Arc<dyn signaling::DubControl>);
     }
 
     // Ponte telefone↔sala (ADR-0010): o UA SIP que atende a segunda perna que

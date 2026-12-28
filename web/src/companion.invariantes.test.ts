@@ -36,7 +36,7 @@ describe('R114 · a segunda sessão da mesma conta entra sem áudio', () => {
     // O `companion` que silencia o áudio é o MESMO que a sessão liga.
     expect(room).toMatch(/const \{ companion \} = session/)
     // (o `volume` é o do deslizador deste dispositivo; o silêncio do companion ganha-lhe)
-    expect(room).toMatch(/<AudioSink peers=\{peers\} sinkId=\{speakerId\} mudo=\{companion\} volume=\{media\.outputVolume\} \/>/)
+    expect(room).toMatch(/<AudioSink peers=\{peers\} sinkId=\{speakerId\} mudo=\{companion\} volume=\{media\.outputVolume\} dub=\{dobragem\.audio\} \/>/)
   })
 
   it('o áudio é silenciado, não desmontado', () => {

@@ -4,6 +4,8 @@ import type { CallState } from '../callRecovery'
 import { DelonixSymbol, Icon } from '../ui/icons'
 import { AvatarStack, Button, Segmented, StatusBadge, cx } from '../ui/kit'
 import { MeetingElapsed, WallClock } from './Clocks'
+import type { DubTrack } from '../signaling'
+import { segundosDeAtraso } from './dobragem'
 import type { ViewMode } from './useLayout'
 
 /** Estado da ligação de media em palavras e com forma, nunca só cor. */
@@ -34,6 +36,7 @@ export function TopBar({
   inRoom,
   callState,
   recordingLabel,
+  dobragem,
   live,
   e2eeOn,
   secOpen,
@@ -58,6 +61,8 @@ export function TopBar({
   callState: CallState
   /** Texto do indicador de gravação, ou `null` se ninguém grava. */
   recordingLabel: string | null
+  /** A pista de dobragem que ESTE dispositivo ouve, ou `null` se ouve o original. */
+  dobragem: DubTrack | null
   /** Estado AO VIVO da sala (anunciado pelo servidor), ou emissão local deste anfitrião. */
   live: { on: boolean; destinos: { label: string; state: string }[]; since: number | null }
   e2eeOn: boolean
@@ -107,6 +112,18 @@ export function TopBar({
         <span title={recordingLabel} role="status">
           <StatusBadge tone="record">{t('room.topo.rec')}</StatusBadge>
           <span className="dx-sr-only">{recordingLabel}</span>
+        </span>
+      )}
+      {/* A voz não é de ninguém na sala, e diz-se SEMPRE que se ouve (ADR-0030 §4). */}
+      {dobragem && (
+        <span role="status" title={t('room.dobragem.crachaSintetica')}>
+          <StatusBadge tone={dobragem.state === 'stalled' ? 'warning' : 'neutral'} icon="captions">
+            {dobragem.state === 'stalled'
+              ? t('room.dobragem.parada')
+              : t('room.dobragem.cracha', { lingua: t(`room.dobragem.lingua_${dobragem.lang}`, { defaultValue: dobragem.lang }) })}
+            {dobragem.state === 'live' && dobragem.delay_ms !== undefined &&
+              ` · ${t('room.dobragem.atraso', { segundos: segundosDeAtraso(dobragem.delay_ms) })}`}
+          </StatusBadge>
         </span>
       )}
       {live.on && (
