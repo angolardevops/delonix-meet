@@ -123,15 +123,7 @@ pub struct CreateRoomReq {
 /// Formatos de sala aceites.
 pub const ROOM_FORMATS: &[&str] = &["normal", "training", "broadcast", "hybrid"];
 
-/// Formato de reunião agendada (`meetings.format`) → formato da sala.
-pub(crate) fn room_format_for_meeting(format: &str) -> &'static str {
-    match format {
-        "training" => "training",
-        "broadcast" => "broadcast",
-        "hybrid" => "hybrid",
-        _ => "normal",
-    }
-}
+pub(crate) use delonix_meet_domain::scheduling::session_options::room_format as room_format_for_meeting;
 
 /// O que o gravador do servidor tem de cumprir nesta sala (migração 0059).
 pub(crate) async fn set_recording_options(

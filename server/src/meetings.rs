@@ -11,6 +11,7 @@ use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use delonix_meet_application::agenda::AgendaService;
 use delonix_meet_application::meeting_change::MeetingChangeService;
 use delonix_meet_application::meeting_minutes::MinutesWritingService;
+use delonix_meet_application::meeting_options::{self, MeetingOptionsService};
 use delonix_meet_application::quarantine::QuarantineService;
 use delonix_meet_application::{
     meeting_invitation::MeetingInvitationService, meeting_reading::MeetingReadingService,
@@ -28,6 +29,8 @@ use delonix_meet_facade::meeting_invitation::{
     ExternalInviteeReq, ExternalInviteeResp, MeetingInvitations, RespondReq,
 };
 use delonix_meet_facade::meeting_minutes::{MinutesReq, MinutesWriting, MomSummaryState};
+use delonix_meet_facade::meeting_options::{MeetingOptions, PatchMeetingOptionsReq};
+pub use delonix_meet_facade::meeting_options::{SessionOptions, SessionOptionsPatch};
 use delonix_meet_facade::meeting_reading::{
     ExternalInvitee, InviteeResponse, MeetingMinutes, MeetingReading, RoomNotes,
 };
@@ -36,6 +39,7 @@ use delonix_meet_facade::Caller;
 use delonix_meet_store::scheduling::{
     agenda::PgAgenda, invitation::PgInvitations, meeting_change::PgMeetingChanges,
     meeting_reading::PgMeetingReader, minutes::PgMinutes, quarantine::PgQuarantine,
+    session_options::PgSessionOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -145,164 +149,22 @@ pub const MEETING_COLUMNS: &str =
      recurrence_interval, recurrence_until, recurrence_count, recurrence_byday, \
      recurrence_parent_id, org_id";
 
-/// Opções de sessão de uma reunião (migração 0059).
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct SessionOptions {
-    #[serde(default = "default_format")]
-    pub format: String,
-    #[serde(default)]
-    pub waiting_room: bool,
-    #[serde(default)]
-    pub auto_record: bool,
-    #[serde(default = "default_record_quality")]
-    pub record_quality: String,
-}
-
-pub const MEETING_FORMATS: &[&str] = &["meeting", "training", "broadcast", "hybrid"];
-pub const RECORD_QUALITIES: &[&str] = &["2160p", "1080p", "720p", "audio"];
-
-fn default_format() -> String {
-    "meeting".into()
-}
-fn default_record_quality() -> String {
-    "1080p".into()
-}
-
-fn validate_format(format: &str) -> Result<(), ApiError> {
-    if !MEETING_FORMATS.contains(&format) {
-        return Err(ApiError::BadRequest(
-            "format must be meeting, training, broadcast or hybrid".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_record_quality(quality: &str) -> Result<(), ApiError> {
-    if !RECORD_QUALITIES.contains(&quality) {
-        return Err(ApiError::BadRequest(
-            "record_quality must be 2160p, 1080p, 720p or audio".into(),
-        ));
-    }
-    Ok(())
-}
-
-impl SessionOptions {
-    pub(crate) fn validate(&self) -> Result<(), ApiError> {
-        validate_format(&self.format)?;
-        validate_record_quality(&self.record_quality)
-    }
-}
-
-/// Alteração parcial das opções de sessão: o campo ausente fica como está.
-#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
-pub struct SessionOptionsPatch {
-    #[serde(default)]
-    pub format: Option<String>,
-    #[serde(default)]
-    pub waiting_room: Option<bool>,
-    #[serde(default)]
-    pub auto_record: Option<bool>,
-    #[serde(default)]
-    pub record_quality: Option<String>,
-}
-
-impl SessionOptionsPatch {
-    pub(crate) fn validate(&self) -> Result<(), ApiError> {
-        if let Some(f) = &self.format {
-            validate_format(f)?;
-        }
-        if let Some(q) = &self.record_quality {
-            validate_record_quality(q)?;
-        }
-        Ok(())
-    }
-
-    fn is_empty(&self) -> bool {
-        self.format.is_none()
-            && self.waiting_room.is_none()
-            && self.auto_record.is_none()
-            && self.record_quality.is_none()
-    }
-}
-
-/// Gravação automática numa sala E2EE: o gravador do servidor não tem a chave,
-/// e gravaria ruído cifrado. Recusa-se em vez de aceitar e não gravar.
-pub(crate) fn refuse_auto_record_on_e2ee(auto_record: bool, e2ee: bool) -> Result<(), ApiError> {
-    if auto_record && e2ee {
-        return Err(delonix_meet_core::DomainError::precondition(
-            "meeting.auto_record_e2ee",
-            "a gravação automática do servidor não é possível numa sala com encriptação ponta-a-ponta",
-        )
-        .with_field("auto_record", "incompatível com e2ee")
-        .into());
-    }
-    Ok(())
-}
-
 /// As opções de sessão guardadas de uma reunião.
 pub(crate) async fn load_session_options(
     db: &sqlx::PgPool,
     meeting_id: Uuid,
 ) -> Result<SessionOptions, ApiError> {
-    sqlx::query_as(
-        "SELECT format, waiting_room, auto_record, record_quality FROM meetings WHERE id = $1",
-    )
-    .bind(meeting_id)
-    .fetch_optional(db)
-    .await?
-    .ok_or(ApiError::NotFound)
+    Ok(meeting_options::load(&PgSessionOptions::new(db.clone()), meeting_id).await?)
 }
 
-/// Aplica uma alteração das opções de sessão a uma reunião e, se a sala já
-/// existe, à sala — a mesma função para o `PATCH` da BFF e o da v1. Valida
-/// antes de escrever. Não verifica quem pede: é do chamador. Devolve as opções
-/// como ficaram.
+/// Para o `PATCH` da v1, que já verificou a organização da chave.
 pub(crate) async fn patch_session_options(
     state: &AppState,
     meeting_id: Uuid,
     patch: &SessionOptionsPatch,
 ) -> Result<SessionOptions, ApiError> {
-    patch.validate()?;
-    let current = load_session_options(&state.db, meeting_id).await?;
-    if patch.is_empty() {
-        return Ok(current);
-    }
-    let next = SessionOptions {
-        format: patch.format.clone().unwrap_or(current.format),
-        waiting_room: patch.waiting_room.unwrap_or(current.waiting_room),
-        auto_record: patch.auto_record.unwrap_or(current.auto_record),
-        record_quality: patch
-            .record_quality
-            .clone()
-            .unwrap_or(current.record_quality),
-    };
-    let room_code: Option<String> =
-        sqlx::query_scalar("SELECT room_code FROM meetings WHERE id = $1")
-            .bind(meeting_id)
-            .fetch_one(&state.db)
-            .await?;
-    if let Some(code) = &room_code {
-        let e2ee: Option<bool> = sqlx::query_scalar("SELECT e2ee FROM rooms WHERE code = $1")
-            .bind(code)
-            .fetch_optional(&state.db)
-            .await?;
-        refuse_auto_record_on_e2ee(next.auto_record, e2ee.unwrap_or(false))?;
-    }
-    sqlx::query(
-        "UPDATE meetings SET format = $2, waiting_room = $3, auto_record = $4, record_quality = $5
-         WHERE id = $1",
-    )
-    .bind(meeting_id)
-    .bind(&next.format)
-    .bind(next.waiting_room)
-    .bind(next.auto_record)
-    .bind(&next.record_quality)
-    .execute(&state.db)
-    .await?;
-    if let Some(code) = &room_code {
-        crate::rooms::apply_session_options(&state.db, code, &next).await?;
-    }
-    Ok(next)
+    let repository = PgSessionOptions::new(state.db.clone());
+    Ok(meeting_options::apply(&repository, meeting_id, patch).await?)
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -551,7 +413,7 @@ pub async fn create(
     let externos = external_emails(&req.external_emails)?;
     // `sessions.create` (ADR-0008 §1): o poder de criar, avaliado sobre o dono.
     crate::org::require_session_create(&state, auth.user_id, None).await?;
-    req.options.validate()?;
+    meeting_options::validate(&req.options)?;
     if let Some(min) = req.sms_reminder_min {
         if !crate::sms_notify::REMINDER_MIN_RANGE.contains(&min) {
             return Err(ApiError::BadRequest(
@@ -1493,12 +1355,7 @@ pub async fn start(
 
     // As opções agendadas passam à sala. Lidas já aqui porque também vão na
     // resposta — a sala criada ao agendar e a criada agora devolvem as mesmas.
-    let opts: SessionOptions = sqlx::query_as(
-        "SELECT format, waiting_room, auto_record, record_quality FROM meetings WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(&state.db)
-    .await?;
+    let opts = load_session_options(&state.db, id).await?;
 
     // A sala nasce com a reunião desde a migração 0114. Só as agendadas ANTES
     // dela chegam aqui sem sala — e essas só o dono as pode abrir.
@@ -1630,22 +1487,6 @@ pub async fn get_one(
     Ok(Json(meeting))
 }
 
-/// `PATCH /api/meetings/{meeting_id}` — só as opções de sessão (R184). Campos
-/// fora destes são recusados, não ignorados: um título mandado aqui não muda
-/// nada e o cliente tem de o saber.
-#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PatchMeetingOptionsReq {
-    #[serde(default)]
-    pub format: Option<String>,
-    #[serde(default)]
-    pub waiting_room: Option<bool>,
-    #[serde(default)]
-    pub auto_record: Option<bool>,
-    #[serde(default)]
-    pub record_quality: Option<String>,
-}
-
 /// Altera as opções de sessão de uma reunião. Só o anfitrião. Se a sala já
 /// existe, as opções passam-lhe logo: a sala de espera vale para as entradas
 /// seguintes, e a gravação automática para a próxima vez que o anfitrião
@@ -1670,28 +1511,12 @@ pub async fn patch(
     Path(id): Path<Uuid>,
     Json(req): Json<PatchMeetingOptionsReq>,
 ) -> Result<Json<SessionOptions>, ApiError> {
-    let owner: Option<Uuid> = sqlx::query_scalar("SELECT owner_id FROM meetings WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?;
-    match owner {
-        Some(o) if o == auth.user_id => {}
-        Some(o) if is_owner_or_invitee(&state, id, o, auth.user_id).await? => {
-            return Err(
-                delonix_meet_core::DomainError::forbidden("meeting.not_host")
-                    .with_message("só o anfitrião altera as opções da reunião")
-                    .into(),
-            );
-        }
-        _ => return Err(ApiError::NotFound),
-    }
-    let patch = SessionOptionsPatch {
-        format: req.format,
-        waiting_room: req.waiting_room,
-        auto_record: req.auto_record,
-        record_quality: req.record_quality,
+    let service = MeetingOptionsService {
+        reader: PgMeetingReader::new(state.db.clone()),
+        repository: PgSessionOptions::new(state.db.clone()),
     };
-    patch_session_options(&state, id, &patch).await.map(Json)
+    let options = service.change(auth.user_id, id, req.into()).await?;
+    Ok(Json(options))
 }
 
 // PORQUE É UMA ROTA PRÓPRIA, e não um campo do PATCH: o
