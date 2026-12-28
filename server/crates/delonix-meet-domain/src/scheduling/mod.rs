@@ -3,6 +3,7 @@
 //! `meetings.rs` até à fatia D do ADR-0006.
 
 pub mod agenda;
+pub mod availability;
 pub mod calendar;
 pub mod invitation;
 pub mod meeting_change;

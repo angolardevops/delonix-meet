@@ -12,6 +12,7 @@
 mod account_mail;
 pub mod agenda;
 pub mod api_key;
+pub mod availability;
 pub mod bulk;
 pub mod department;
 pub mod directory;

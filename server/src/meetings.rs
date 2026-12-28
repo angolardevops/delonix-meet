@@ -9,6 +9,7 @@ use axum::{
 };
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use delonix_meet_application::agenda::AgendaService;
+use delonix_meet_application::availability::{ensure_room_is_free, AvailabilityService};
 use delonix_meet_application::meeting_change::MeetingChangeService;
 use delonix_meet_application::meeting_minutes::MinutesWritingService;
 use delonix_meet_application::meeting_options::{self, MeetingOptionsService};
@@ -17,6 +18,7 @@ use delonix_meet_application::{
     meeting_invitation::MeetingInvitationService, meeting_reading::MeetingReadingService,
 };
 use delonix_meet_core::DomainError;
+use delonix_meet_domain::scheduling::availability::Slot;
 use delonix_meet_domain::scheduling::calendar;
 pub(crate) use delonix_meet_domain::scheduling::calendar::Method as IcsMethod;
 use delonix_meet_domain::scheduling::invitation::{external_emails, InvitationNotices};
@@ -24,6 +26,9 @@ use delonix_meet_domain::scheduling::meeting_change::MeetingChangeNotices;
 use delonix_meet_domain::scheduling::minutes::Redactor;
 use delonix_meet_facade::agenda::Agenda;
 pub use delonix_meet_facade::agenda::MeetingItem;
+use delonix_meet_facade::availability::{
+    Availability, ConflictCheckReq, Conflicts, ParticipantConflict, RoomConflict,
+};
 use delonix_meet_facade::meeting_change::{MeetingChanges, RescheduleMeetingReq};
 use delonix_meet_facade::meeting_invitation::{
     ExternalInviteeReq, ExternalInviteeResp, MeetingInvitations, RespondReq,
@@ -37,9 +42,9 @@ use delonix_meet_facade::meeting_reading::{
 use delonix_meet_facade::quarantine::{Quarantine, QuarantineRow};
 use delonix_meet_facade::Caller;
 use delonix_meet_store::scheduling::{
-    agenda::PgAgenda, invitation::PgInvitations, meeting_change::PgMeetingChanges,
-    meeting_reading::PgMeetingReader, minutes::PgMinutes, quarantine::PgQuarantine,
-    session_options::PgSessionOptions,
+    agenda::PgAgenda, availability::PgAvailability, invitation::PgInvitations,
+    meeting_change::PgMeetingChanges, meeting_reading::PgMeetingReader, minutes::PgMinutes,
+    quarantine::PgQuarantine, session_options::PgSessionOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -222,96 +227,10 @@ fn default_rrule_interval() -> i16 {
 
 // ---------- deteção de colisão ----------
 
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct ParticipantConflict {
-    pub user_id: Uuid,
-    pub username: String,
-    pub meeting_id: Uuid,
-    pub meeting_title: String,
-    pub starts_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct RoomConflict {
-    pub meeting_id: Uuid,
-    pub meeting_title: String,
-    pub starts_at: DateTime<Utc>,
-}
-
-/// Sobreposições encontradas. As de participantes só avisam; as de sala
-/// física bloqueiam a criação.
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-pub struct Conflicts {
-    pub participants: Vec<ParticipantConflict>,
-    pub room: Vec<RoomConflict>,
-}
-
-/// Deteta sobreposições de agenda (para os utilizadores dados) e de sala
-/// física, na janela [starts_at, starts_at+duration]. Ignora `exclude`.
-/// Sobreposição: a.start < b.end AND b.start < a.end.
-async fn detect_conflicts(
-    state: &AppState,
-    starts_at: DateTime<Utc>,
-    duration_min: i32,
-    user_ids: &[Uuid],
-    room_ref: Option<Uuid>,
-    exclude: Option<Uuid>,
-) -> Result<Conflicts, ApiError> {
-    let ends_at = starts_at + chrono::Duration::minutes(duration_min as i64);
-
-    let participants: Vec<ParticipantConflict> = if user_ids.is_empty() {
-        vec![]
-    } else {
-        sqlx::query_as(
-            r#"
-            SELECT DISTINCT part.user_id, u.username,
-                   m.id AS meeting_id, m.title AS meeting_title, m.starts_at
-            FROM meetings m
-            JOIN LATERAL (
-                SELECT m.owner_id AS user_id
-                UNION
-                SELECT i.user_id FROM meeting_invitees i
-                WHERE i.meeting_id = m.id AND i.status <> 'declined'
-            ) part ON part.user_id = ANY($3)
-            JOIN users u ON u.id = part.user_id
-            WHERE m.starts_at < $2
-              AND (m.starts_at + make_interval(mins => m.duration_min)) > $1
-              AND ($4::uuid IS NULL OR m.id <> $4)
-            ORDER BY m.starts_at
-            "#,
-        )
-        .bind(starts_at)
-        .bind(ends_at)
-        .bind(user_ids)
-        .bind(exclude)
-        .fetch_all(&state.db)
-        .await?
-    };
-
-    let room: Vec<RoomConflict> = match room_ref {
-        None => vec![],
-        Some(r) => {
-            sqlx::query_as(
-                r#"
-            SELECT m.id AS meeting_id, m.title AS meeting_title, m.starts_at
-            FROM meetings m
-            WHERE m.room_ref = $1
-              AND m.starts_at < $3
-              AND (m.starts_at + make_interval(mins => m.duration_min)) > $2
-              AND ($4::uuid IS NULL OR m.id <> $4)
-            ORDER BY m.starts_at
-            "#,
-            )
-            .bind(r)
-            .bind(starts_at)
-            .bind(ends_at)
-            .bind(exclude)
-            .fetch_all(&state.db)
-            .await?
-        }
-    };
-
-    Ok(Conflicts { participants, room })
+fn availability(state: &AppState) -> AvailabilityService<PgAvailability> {
+    AvailabilityService {
+        reader: PgAvailability::new(state.db.clone()),
+    }
 }
 
 /// Marca em quarentena quem não respondeu (ainda 'pending') a reuniões que
@@ -471,32 +390,15 @@ pub async fn create(
     }
 
     // Colisão de agenda (anfitrião + convidados) e de sala física, antes de criar.
-    let mut all_users: Vec<Uuid> = req
-        .invitee_ids
-        .iter()
-        .copied()
-        .filter(|u| *u != auth.user_id)
-        .collect();
-    all_users.push(auth.user_id);
-    let conflicts = detect_conflicts(
-        &state,
+    let slot = Slot::new(
+        auth.user_id,
+        &req.invitee_ids,
         req.starts_at,
         req.duration_min,
-        &all_users,
         req.room_ref,
-        None,
-    )
-    .await?;
-
-    // Uma sala física não pode acolher duas reuniões em simultâneo — bloqueio.
-    // (A colisão de agenda de participantes só avisa; eles aceitam/recusam.)
-    if !conflicts.room.is_empty() {
-        let other = &conflicts.room[0];
-        return Err(ApiError::Conflict(format!(
-            "a sala presencial já está reservada por «{}» nesse horário",
-            other.meeting_title
-        )));
-    }
+    );
+    let conflicts = availability(&state).conflicts(&slot).await?;
+    ensure_room_is_free(&conflicts)?;
 
     // A SALA NASCE AQUI, antes da transacção (migração 0114). Era criada só no
     // `start`, e por isso uma reunião agendada não tinha link nenhum para
@@ -1761,18 +1663,6 @@ pub async fn ics(
 
 // ---------- pré-verificação de conflitos (antes de agendar) ----------
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct ConflictCheckReq {
-    pub starts_at: DateTime<Utc>,
-    #[serde(default = "default_duration")]
-    #[schema(default = 30)]
-    pub duration_min: i32,
-    #[serde(default)]
-    pub invitee_ids: Vec<Uuid>,
-    #[serde(default)]
-    pub room_ref: Option<Uuid>,
-}
-
 #[utoipa::path(
     post, path = "/api/meetings/check-conflicts", tag = "meetings",
     security(("session" = [])),
@@ -1787,23 +1677,7 @@ pub async fn check_conflicts(
     auth: AuthUser,
     Json(req): Json<ConflictCheckReq>,
 ) -> Result<Json<Conflicts>, ApiError> {
-    let mut users: Vec<Uuid> = req
-        .invitee_ids
-        .iter()
-        .copied()
-        .filter(|u| *u != auth.user_id)
-        .collect();
-    users.push(auth.user_id);
-    let c = detect_conflicts(
-        &state,
-        req.starts_at,
-        req.duration_min,
-        &users,
-        req.room_ref,
-        None,
-    )
-    .await?;
-    Ok(Json(c))
+    Ok(Json(availability(&state).check(auth.user_id, req).await?))
 }
 
 // ---------- respostas dos convidados ----------
