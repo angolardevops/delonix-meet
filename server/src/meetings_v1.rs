@@ -37,6 +37,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use delonix_meet_application::meeting_options;
+use delonix_meet_domain::scheduling::session_options::refuse_auto_record_on_e2ee;
+
 use crate::{
     apikeys::{ApiKeyAuth, Scope},
     error::ApiError,
@@ -621,8 +624,8 @@ pub async fn create(
         return Err(ApiError::BadRequest("máximo de 200 convidados".into()));
     }
     // A mesma validação das opções que a BFF usa (regra 8).
-    req.options.validate()?;
-    crate::meetings::refuse_auto_record_on_e2ee(req.options.auto_record, req.e2ee)?;
+    meeting_options::validate(&req.options)?;
+    refuse_auto_record_on_e2ee(req.options.auto_record, req.e2ee)?;
     let external_ref: Option<String> = req
         .external_ref
         .as_deref()
@@ -862,7 +865,7 @@ pub async fn patch(
     // Validar tudo antes de escrever o que quer que seja: antes, o tecto de
     // convidados só era verificado DEPOIS de gravar título, datas e opções, e um
     // `400` deixava a reunião meio alterada.
-    req.options.validate()?;
+    meeting_options::validate_patch(&req.options)?;
     // A mesma função do `PATCH` da BFF: reunião e sala (regra 8).
     crate::meetings::patch_session_options(&state, id, &req.options).await?;
 

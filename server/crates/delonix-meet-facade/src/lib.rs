@@ -28,6 +28,7 @@ pub mod live_page;
 pub mod meeting_change;
 pub mod meeting_invitation;
 pub mod meeting_minutes;
+pub mod meeting_options;
 pub mod meeting_reading;
 pub mod member;
 pub mod mfa;
