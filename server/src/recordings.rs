@@ -1388,6 +1388,7 @@ pub async fn list_chapters(
         (status = 401, body = crate::openapi::ErrorBody),
         (status = 403, body = crate::openapi::ErrorBody, description = "`recording.not_manager`"),
         (status = 404, body = crate::openapi::ErrorBody),
+        (status = 409, body = crate::openapi::ErrorBody, description = "Já existe um capítulo nesse instante."),
         (status = 422, body = crate::openapi::ErrorBody, description = "`recording.too_many_chapters` (máx. 100)"),
     )
 )]
