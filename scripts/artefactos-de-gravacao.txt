@@ -43,7 +43,8 @@ src/telephony_fs_xml.rs | execute_on_answer=record_session ${recordings_dir}/del
 
 # ---- Noutra árvore ----
 src/data_exports.rs | {id}.zip | fora-do-recordings-dir | Exportação de dados pessoais, no `data_exports_dir`.
-src/data_exports.rs | transcripts/{rid}.txt | fora-do-recordings-dir | Entrada DENTRO do zip da exportação, não um caminho no disco.
+crates/delonix-meet-domain/src/identity/data_export.rs | transcripts/{}.txt | fora-do-recordings-dir | Entrada DENTRO do zip da exportação, não um caminho no disco.
+crates/delonix-meet-domain/src/identity/data_export.rs | transcripts/{id}.txt | fixture | A mesma entrada, no teste do conteúdo do zip.
 src/broadcast.rs | {k}.bin | fora-do-recordings-dir | Chave de directo, no directório de segredos.
 src/broadcast.rs | {k}.marca | fora-do-recordings-dir | Marca de uma chave de directo, idem.
 src/broadcast.rs | {chave_b}.bin | fixture | Caso de teste do directório de chaves.

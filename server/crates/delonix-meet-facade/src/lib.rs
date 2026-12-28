@@ -17,6 +17,7 @@ pub mod api_key;
 pub mod availability;
 pub mod bulk;
 pub mod caller;
+pub mod data_export;
 pub mod department;
 pub mod directory;
 pub mod directory_sync;
