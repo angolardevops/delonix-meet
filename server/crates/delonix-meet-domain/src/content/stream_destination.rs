@@ -8,7 +8,11 @@
 //! exactamente o que a guarda anti-SSRF dos webhooks bloquearia. A decisão de
 //! para onde o `ffmpeg` pode empurrar media é do módulo de directo (ADR-0003).
 
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use delonix_meet_core::DomainError;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 pub const MAX_LABEL: usize = 80;
 pub const MAX_URL: usize = 2048;
@@ -136,6 +140,103 @@ pub fn key_prefix(key: &str) -> String {
 /// para outro destino (mesmo da mesma org) não o abre.
 pub fn key_aad(destination_id: &uuid::Uuid) -> String {
     format!("stream_destinations.stream_key:{destination_id}")
+}
+
+/// Um destino guardado. A chave nunca viaja com ele.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Destination {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub kind: String,
+    pub label: String,
+    pub url: String,
+    pub key_prefix: String,
+    pub has_key: bool,
+    pub state: String,
+    pub created_by: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Uma chave como se guarda: cifrada, e o princípio dela para a reconhecer.
+/// Vazia num destino sem chave.
+#[derive(Debug, Clone, Default)]
+pub struct SealedKey {
+    pub sealed: String,
+    pub prefix: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewDestination {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub kind: Kind,
+    pub label: String,
+    pub url: String,
+    pub key: SealedKey,
+    pub created_by: Uuid,
+}
+
+/// O que muda; `None` deixa ficar.
+#[derive(Debug, Clone, Default)]
+pub struct Change {
+    pub label: Option<String>,
+    pub url: Option<String>,
+    pub state: Option<String>,
+}
+
+/// Um destino pronto a emitir, com a chave ainda cifrada.
+#[derive(Debug, Clone)]
+pub struct Ready {
+    pub id: Uuid,
+    pub kind: String,
+    pub label: String,
+    pub url: String,
+    pub sealed_key: String,
+}
+
+/// Ascendente por `(created_at, id)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cursor {
+    pub at: DateTime<Utc>,
+    pub id: Uuid,
+}
+
+/// Tudo dentro de uma organização: um id de outra é como se não existisse.
+#[async_trait]
+pub trait DestinationRepository: Send + Sync {
+    async fn list(
+        &self,
+        org: Uuid,
+        after: Option<&Cursor>,
+        limit: i64,
+    ) -> Result<Vec<Destination>, DomainError>;
+    async fn find(&self, org: Uuid, id: Uuid) -> Result<Option<Destination>, DomainError>;
+    async fn insert(&self, new: &NewDestination) -> Result<Destination, DomainError>;
+    async fn change(
+        &self,
+        org: Uuid,
+        id: Uuid,
+        change: &Change,
+    ) -> Result<Option<Destination>, DomainError>;
+    /// Troca a chave e volta a pôr o destino pronto.
+    async fn replace_key(
+        &self,
+        org: Uuid,
+        id: Uuid,
+        key: &SealedKey,
+    ) -> Result<Option<Destination>, DomainError>;
+    async fn delete(&self, org: Uuid, id: Uuid) -> Result<bool, DomainError>;
+    /// Os que estão prontos, de entre estes.
+    async fn ready(&self, org: Uuid, ids: &[Uuid]) -> Result<Vec<Ready>, DomainError>;
+}
+
+#[async_trait]
+pub trait DestinationVault: Send + Sync {
+    /// O servidor vai LIGAR a este endereço: um interno é recusado.
+    async fn ensure_reachable(&self, url: &str) -> Result<(), DomainError>;
+    /// Cifra a chave ligada a ESTE destino. Sem chaves de cifra, recusa.
+    fn seal(&self, id: Uuid, key: &str) -> Result<String, DomainError>;
 }
 
 #[cfg(test)]

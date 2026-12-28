@@ -19,77 +19,31 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, Utc};
-use delonix_meet_core::{
-    page::{Page, PageRequest},
-    DomainError,
+use delonix_meet_application::stream_destinations::StreamDestinationsService;
+use delonix_meet_core::{page::PageRequest, DomainError};
+use delonix_meet_domain::{
+    content::stream_destination::{self as rules, DestinationRepository, DestinationVault},
+    identity::authorization::{Capability, ResourceScope},
 };
-use delonix_meet_domain::content::stream_destination as rules;
-use serde::{Deserialize, Serialize};
+use delonix_meet_facade::{
+    stream_destinations::{
+        CreateStreamDestinationReq, RotateKeyReq, StreamDestination, StreamDestinationPage,
+        StreamDestinationWithKey, StreamDestinations, UpdateStreamDestinationReq,
+    },
+    Caller,
+};
+use delonix_meet_store::content::stream_destination::PgStreamDestinations;
+use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, AppState};
-
-#[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct StreamDestination {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    /// `youtube` | `facebook` | `linkedin` | `rtmp` | `internal`.
-    pub kind: String,
-    pub label: String,
-    pub url: String,
-    /// Primeiros caracteres da chave, para a reconhecer.
-    pub key_prefix: String,
-    pub has_key: bool,
-    /// `ready` | `expired` | `error`.
-    pub state: String,
-    pub created_by: Uuid,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-const COLUMNS: &str =
-    "id, org_id, kind, label, url, key_prefix, (stream_key_sealed <> '') AS has_key, \
-                       state, created_by, created_at, updated_at";
-
-/// O destino e a chave completa — só na criação e na rotação.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct StreamDestinationWithKey {
-    #[serde(flatten)]
-    pub destination: StreamDestination,
-    /// A chave em claro, mostrada esta única vez. Ausente se o destino não tem chave.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stream_key: Option<String>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct StreamDestinationPage {
-    pub items: Vec<StreamDestination>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateStreamDestinationReq {
-    pub kind: String,
-    pub label: String,
-    pub url: String,
-    #[serde(default)]
-    pub stream_key: Option<String>,
-}
-
-#[derive(Deserialize, Default, utoipa::ToSchema)]
-pub struct UpdateStreamDestinationReq {
-    pub label: Option<String>,
-    pub url: Option<String>,
-    pub state: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct RotateKeyReq {
-    pub stream_key: String,
-}
+use crate::{
+    auth::AuthUser,
+    error::ApiError,
+    secrets_at_rest,
+    seiva_ports::{AuditTrail, RandomIds},
+    AppState,
+};
 
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -99,33 +53,41 @@ pub struct ListQuery {
     pub page_token: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Cursor {
-    at: DateTime<Utc>,
-    id: Uuid,
+/// Só quem tem `broadcast.manage_rtmp_keys` (ADR-0008 §4) passa daqui.
+async fn manager(state: &AppState, org_id: Uuid, user_id: Uuid) -> Result<Caller, ApiError> {
+    let capability = Capability::BroadcastManageRtmpKeys;
+    let scope = ResourceScope::Organization;
+    crate::org::require_capability(state, org_id, user_id, capability, scope).await?;
+    Ok(Caller::verified(user_id, org_id))
 }
 
-/// `broadcast.manage_rtmp_keys` (ADR-0008 §4): o `admin` de sistema tem-na, como hoje.
-async fn require_rtmp_keys(state: &AppState, org_id: Uuid, user: Uuid) -> Result<(), ApiError> {
-    crate::org::require_capability(
-        state,
-        org_id,
-        user,
-        delonix_meet_domain::identity::authorization::Capability::BroadcastManageRtmpKeys,
-        delonix_meet_domain::identity::authorization::ResourceScope::Organization,
-    )
-    .await
-    .map(|_| ())
+struct Vault<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl DestinationVault for Vault<'_> {
+    async fn ensure_reachable(&self, url: &str) -> Result<(), DomainError> {
+        let checked = self.0.outbound.check_tenant_stream_config_url(url).await;
+        checked.map(|_| ()).map_err(crate::sessions::to_domain)
+    }
+
+    fn seal(&self, id: Uuid, key: &str) -> Result<String, DomainError> {
+        let sealed = secrets_at_rest::seal(&self.0.config, key, &rules::key_aad(&id));
+        sealed.map_err(crate::sessions::to_domain)
+    }
 }
 
-fn secret_box(state: &AppState) -> Result<&delonix_meet_core::secret_box::SecretBox, ApiError> {
-    state.config.secret_box.as_deref().ok_or_else(|| {
-        DomainError::precondition(
-            "secrets.encryption_unconfigured",
-            "esta instalação não tem DATA_ENCRYPTION_KEYS — não se guardam chaves de terceiros em claro",
-        )
-        .into()
-    })
+type Service<'a> =
+    StreamDestinationsService<PgStreamDestinations, Vault<'a>, RandomIds, AuditTrail>;
+
+fn service(state: &AppState) -> Service<'_> {
+    StreamDestinationsService {
+        destinations: PgStreamDestinations {
+            db: state.db.clone(),
+        },
+        vault: Vault(state),
+        ids: RandomIds,
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
 #[derive(utoipa::OpenApi)]
@@ -160,34 +122,12 @@ pub async fn list(
     Path(org_id): Path<Uuid>,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<StreamDestinationPage>, ApiError> {
-    require_rtmp_keys(&state, org_id, auth.user_id).await?;
+    let caller = manager(&state, org_id, auth.user_id).await?;
     let page = PageRequest {
         page_size: q.page_size,
         page_token: q.page_token,
     };
-    let size = page.size();
-    let cursor: Option<Cursor> = page.cursor()?;
-    let rows: Vec<StreamDestination> = sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM stream_destinations
-          WHERE org_id = $1
-            AND ($2::timestamptz IS NULL OR (created_at, id) > ($2, $3))
-          ORDER BY created_at, id
-          LIMIT $4"
-    ))
-    .bind(org_id)
-    .bind(cursor.as_ref().map(|c| c.at))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let p = Page::from_overfetch(rows, size, |d| Cursor {
-        at: d.created_at,
-        id: d.id,
-    });
-    Ok(Json(StreamDestinationPage {
-        items: p.items,
-        next_page_token: p.next_page_token,
-    }))
+    Ok(Json(service(&state).list(&caller, page).await?))
 }
 
 /// Cria um destino. A chave (se vier) é cifrada e devolvida só nesta resposta.
@@ -210,68 +150,11 @@ pub async fn create(
     Path(org_id): Path<Uuid>,
     Json(req): Json<CreateStreamDestinationReq>,
 ) -> Result<Response, ApiError> {
-    require_rtmp_keys(&state, org_id, auth.user_id).await?;
-    let kind = rules::Kind::parse(&req.kind)?;
-    let label = rules::validate_label(&req.label)?;
-    let url = rules::validate_url(&req.url)?;
-    // Um destino é um sítio a que o `ffmpeg` do servidor vai LIGAR: um nome ou
-    // IP interno é SSRF, e diz-se logo ao gravar (RFC-0001, B2).
-    state.outbound.check_tenant_stream_config_url(&url).await?;
-    let key = req.stream_key.as_deref().filter(|k| !k.is_empty());
-    let id = Uuid::new_v4();
-    let (sealed, prefix) = match key {
-        Some(k) => {
-            rules::validate_key(k)?;
-            (
-                secret_box(&state)?.seal(k, &rules::key_aad(&id)),
-                rules::key_prefix(k),
-            )
-        }
-        None => (String::new(), String::new()),
-    };
-    let destination: StreamDestination = sqlx::query_as(&format!(
-        "INSERT INTO stream_destinations (id, org_id, kind, label, url, stream_key_sealed, key_prefix, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING {COLUMNS}"
-    ))
-    .bind(id)
-    .bind(org_id)
-    .bind(kind.as_str())
-    .bind(&label)
-    .bind(&url)
-    .bind(&sealed)
-    .bind(&prefix)
-    .bind(auth.user_id)
-    .fetch_one(&state.db)
-    .await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "stream_destination.created",
-        &label,
-    )
-    .await;
+    let caller = manager(&state, org_id, auth.user_id).await?;
+    let made = service(&state).create(&caller, req).await?;
+    let id = made.destination.id;
     let location = format!("/api/orgs/{org_id}/stream-destinations/{id}");
-    Ok((
-        StatusCode::CREATED,
-        [(LOCATION, location)],
-        Json(StreamDestinationWithKey {
-            destination,
-            stream_key: key.map(str::to_string),
-        }),
-    )
-        .into_response())
-}
-
-async fn fetch(state: &AppState, org_id: Uuid, id: Uuid) -> Result<StreamDestination, ApiError> {
-    sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM stream_destinations WHERE id = $1 AND org_id = $2"
-    ))
-    .bind(id)
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)
+    Ok((StatusCode::CREATED, [(LOCATION, location)], Json(made)).into_response())
 }
 
 /// Um destino (sem a chave).
@@ -290,8 +173,8 @@ pub async fn get_one(
     auth: AuthUser,
     Path((org_id, dest_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<StreamDestination>, ApiError> {
-    require_rtmp_keys(&state, org_id, auth.user_id).await?;
-    Ok(Json(fetch(&state, org_id, dest_id).await?))
+    let caller = manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(service(&state).one(&caller, dest_id).await?))
 }
 
 /// Altera rótulo, URL ou estado. A chave NÃO se altera aqui: é `rotate-key`.
@@ -313,43 +196,9 @@ pub async fn update(
     Path((org_id, dest_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateStreamDestinationReq>,
 ) -> Result<Json<StreamDestination>, ApiError> {
-    require_rtmp_keys(&state, org_id, auth.user_id).await?;
-    // Valida tudo ANTES de escrever (sem escritas parciais).
-    let label = req
-        .label
-        .as_deref()
-        .map(rules::validate_label)
-        .transpose()?;
-    let url = req.url.as_deref().map(rules::validate_url).transpose()?;
-    if let Some(u) = url.as_deref() {
-        state.outbound.check_tenant_stream_config_url(u).await?;
-    }
-    if let Some(s) = &req.state {
-        rules::validate_state(s)?;
-    }
-    let d: Option<StreamDestination> = sqlx::query_as(&format!(
-        "UPDATE stream_destinations SET
-            label = COALESCE($3, label), url = COALESCE($4, url),
-            state = COALESCE($5, state), updated_at = now()
-          WHERE id = $1 AND org_id = $2 RETURNING {COLUMNS}"
-    ))
-    .bind(dest_id)
-    .bind(org_id)
-    .bind(label)
-    .bind(url)
-    .bind(req.state.as_deref())
-    .fetch_optional(&state.db)
-    .await?;
-    let d = d.ok_or(ApiError::NotFound)?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "stream_destination.updated",
-        &dest_id.to_string(),
-    )
-    .await;
-    Ok(Json(d))
+    let caller = manager(&state, org_id, auth.user_id).await?;
+    let changed = service(&state).change(&caller, dest_id, req).await?;
+    Ok(Json(changed))
 }
 
 /// Método personalizado: substitui a chave (cifrada) e devolve-a esta única vez.
@@ -372,41 +221,9 @@ pub async fn rotate_key(
     Path((org_id, dest_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<RotateKeyReq>,
 ) -> Result<Json<StreamDestinationWithKey>, ApiError> {
-    require_rtmp_keys(&state, org_id, auth.user_id).await?;
-    rules::validate_key(&req.stream_key)?;
-    if req.stream_key.is_empty() {
-        return Err(DomainError::invalid(
-            "stream_destination.invalid_key",
-            "a chave nova não pode ser vazia",
-        )
-        .with_field("stream_key", "obrigatória")
-        .into());
-    }
-    let sealed = secret_box(&state)?.seal(&req.stream_key, &rules::key_aad(&dest_id));
-    let d: Option<StreamDestination> = sqlx::query_as(&format!(
-        "UPDATE stream_destinations SET stream_key_sealed = $3, key_prefix = $4,
-            state = 'ready', updated_at = now()
-          WHERE id = $1 AND org_id = $2 RETURNING {COLUMNS}"
-    ))
-    .bind(dest_id)
-    .bind(org_id)
-    .bind(&sealed)
-    .bind(rules::key_prefix(&req.stream_key))
-    .fetch_optional(&state.db)
-    .await?;
-    let destination = d.ok_or(ApiError::NotFound)?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "stream_destination.key_rotated",
-        &dest_id.to_string(),
-    )
-    .await;
-    Ok(Json(StreamDestinationWithKey {
-        destination,
-        stream_key: Some(req.stream_key),
-    }))
+    let caller = manager(&state, org_id, auth.user_id).await?;
+    let rotated = service(&state).rotate_key(&caller, dest_id, req).await?;
+    Ok(Json(rotated))
 }
 
 /// Apaga um destino.
@@ -425,23 +242,8 @@ pub async fn delete(
     auth: AuthUser,
     Path((org_id, dest_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    require_rtmp_keys(&state, org_id, auth.user_id).await?;
-    let r = sqlx::query("DELETE FROM stream_destinations WHERE id = $1 AND org_id = $2")
-        .bind(dest_id)
-        .bind(org_id)
-        .execute(&state.db)
-        .await?;
-    if r.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "stream_destination.deleted",
-        &dest_id.to_string(),
-    )
-    .await;
+    let caller = manager(&state, org_id, auth.user_id).await?;
+    service(&state).delete(&caller, dest_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -453,22 +255,13 @@ pub(crate) async fn resolve_for_broadcast(
     org_id: Uuid,
     ids: &[Uuid],
 ) -> Result<Vec<(Uuid, String, String, String, String)>, ApiError> {
-    let rows: Vec<(Uuid, String, String, String, String)> = sqlx::query_as(
-        "SELECT id, url, stream_key_sealed, label, kind FROM stream_destinations
-          WHERE org_id = $1 AND id = ANY($2) AND state = 'ready'",
-    )
-    .bind(org_id)
-    .bind(ids)
-    .fetch_all(&state.db)
-    .await?;
-    if rows.len() != ids.len() {
+    let ready = service(state).destinations.ready(org_id, ids).await?;
+    if ready.len() != ids.len() {
         return Err(ApiError::NotFound);
     }
-    let sb = secret_box(state)?;
-    rows.into_iter()
-        .map(|(id, url, sealed, label, kind)| {
-            let key = sb.open(&sealed, &rules::key_aad(&id))?;
-            Ok((id, url, key, label, kind))
-        })
-        .collect()
+    let opened = ready.into_iter().map(|d| {
+        let key = secrets_at_rest::open(&state.config, &d.sealed_key, &rules::key_aad(&d.id))?;
+        Ok((d.id, d.url, key, d.label, d.kind))
+    });
+    opened.collect()
 }
