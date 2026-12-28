@@ -1,6 +1,9 @@
 //! As ocorrências de uma reunião recorrente.
 
+use async_trait::async_trait;
 use chrono::{DateTime, Datelike, Duration, Months, NaiveDate, Utc};
+use delonix_meet_core::DomainError;
+use uuid::Uuid;
 
 /// Dias da semana, na forma em que `recurrence_byday` os guarda.
 const WEEKDAYS: [&str; 7] = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
@@ -83,6 +86,61 @@ impl Rule<'_> {
         }
         found
     }
+}
+
+/// Até onde se geram as ocorrências. A passagem diária empurra o horizonte.
+pub const HORIZON_DAYS: i64 = 183;
+
+/// A reunião-mãe de uma série.
+#[derive(Debug, Clone)]
+pub struct Series {
+    pub id: Uuid,
+    pub starts_at: DateTime<Utc>,
+    pub freq: String,
+    pub interval: i16,
+    pub until: Option<NaiveDate>,
+    pub count: Option<i16>,
+    pub byday: Option<String>,
+    /// Quantas ocorrências já existem, sem contar a mãe.
+    pub children: i64,
+}
+
+impl Series {
+    /// Já tem todas as que pediu: a passagem diária não lhe toca.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.count
+            .is_some_and(|max| self.children >= i64::from(max) - 1)
+    }
+
+    /// As ocorrências até ao horizonte visto de `now`.
+    #[must_use]
+    pub fn occurrences(&self, now: DateTime<Utc>) -> Vec<DateTime<Utc>> {
+        let rule = Rule {
+            freq: &self.freq,
+            interval: self.interval,
+            until: self.until,
+            count: self.count,
+            byday: self.byday.as_deref(),
+        };
+        rule.occurrences(self.starts_at, now + Duration::days(HORIZON_DAYS))
+    }
+}
+
+#[async_trait]
+pub trait SeriesRepository: Send + Sync {
+    /// `None` = a reunião não existe, ou não é a mãe de uma série.
+    async fn find(&self, meeting_id: Uuid) -> Result<Option<Series>, DomainError>;
+    /// As que ainda não chegaram ao fim.
+    async fn active(&self) -> Result<Vec<Series>, DomainError>;
+    /// Grava as que vêm DEPOIS da última que já existe, com os convidados, a
+    /// sala, a organização e as opções da mãe. Tudo ou nada, e uma passagem de
+    /// cada vez por série.
+    async fn append(
+        &self,
+        parent_id: Uuid,
+        occurrences: &[DateTime<Utc>],
+    ) -> Result<(), DomainError>;
 }
 
 #[cfg(test)]
