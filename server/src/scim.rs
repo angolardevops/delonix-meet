@@ -52,15 +52,20 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use delonix_meet_core::crypto::{prefixed_token, sha256_hex};
-use serde::{Deserialize, Serialize};
+use delonix_meet_application::directory_sync::DirectorySyncService;
+use delonix_meet_core::{DomainError, ErrorKind};
+use delonix_meet_domain::organization::directory_sync::{SessionEnder, DIRECTORY_ACTOR};
+use delonix_meet_facade::directory_sync::{
+    DirectorySync, EnrolMember, ScimTokenResp, SyncQuery, SyncedMember,
+};
+use delonix_meet_facade::Caller;
+use delonix_meet_store::organization::directory_sync::PgDirectorySync;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, AppState};
+use crate::{auth::AuthUser, error::ApiError, seiva_ports::AuditTrail, AppState};
 
-/// Prefixo do token desta superfície. Ver a R142 no cabeçalho.
-const TOKEN_PREFIX: &str = "dlxs_";
 const SCHEMA_USER: &str = "urn:ietf:params:scim:schemas:core:2.0:User";
 const SCHEMA_LIST: &str = "urn:ietf:params:scim:api:messages:2.0:ListResponse";
 const SCHEMA_PATCH: &str = "urn:ietf:params:scim:api:messages:2.0:PatchOp";
@@ -125,14 +130,46 @@ impl From<ApiError> for ScimError {
     }
 }
 
-impl From<sqlx::Error> for ScimError {
-    fn from(e: sqlx::Error) -> Self {
-        tracing::error!(error = ?e, "scim: base de dados");
-        ScimError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            None,
-            "o pedido não pôde ser atendido",
-        )
+impl From<DomainError> for ScimError {
+    /// As recusas do caso de uso no vocabulário da norma; o resto sai sem
+    /// detalhe, como qualquer erro nosso.
+    fn from(e: DomainError) -> Self {
+        match e.code {
+            "directory_sync.invalid_email" => ScimError::bad("invalidValue", e.message),
+            "directory_sync.foreign_account" => {
+                ScimError::new(StatusCode::CONFLICT, Some("uniqueness"), e.message)
+            }
+            "directory_sync.readmission_refused" => {
+                ScimError::new(StatusCode::CONFLICT, None, e.message)
+            }
+            _ => {
+                if e.kind == ErrorKind::Internal {
+                    tracing::error!(error = %e, "scim");
+                }
+                ApiError::from(e).into()
+            }
+        }
+    }
+}
+
+fn service(
+    state: &AppState,
+) -> DirectorySyncService<PgDirectorySync, crate::org::DirectoryMembers, Sessions<'_>, AuditTrail> {
+    DirectorySyncService {
+        repository: PgDirectorySync::new(state.db.clone()),
+        members: crate::org::DirectoryMembers(state.db.clone()),
+        sessions: Sessions(state),
+        audit: AuditTrail::new(state.db.clone()),
+        public_url: state.config.public_url.clone(),
+    }
+}
+
+struct Sessions<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl SessionEnder for Sessions<'_> {
+    async fn end_all(&self, user_id: Uuid) {
+        let _ = crate::sessions::revoke_all_except(self.0, user_id, None).await;
     }
 }
 
@@ -141,6 +178,12 @@ impl From<sqlx::Error> for ScimError {
 /// Quem fala nesta superfície: o directório de UMA organização.
 pub struct ScimAuth {
     pub org_id: Uuid,
+}
+
+impl ScimAuth {
+    fn caller(&self) -> Caller {
+        Caller::verified(DIRECTORY_ACTOR, self.org_id)
+    }
 }
 
 impl FromRequestParts<Arc<AppState>> for ScimAuth {
@@ -155,28 +198,9 @@ impl FromRequestParts<Arc<AppState>> for ScimAuth {
         // SÓ o token desta superfície (R142): o `dlxo_` provisiona pelo Odoo e
         // o `dlx_` é a chave da org para a `/api/v1`. Nenhum dos dois declarou
         // o poder de reescrever membros por SCIM.
-        if !raw.starts_with(TOKEN_PREFIX) {
-            return Err(ScimError::new(
-                StatusCode::UNAUTHORIZED,
-                None,
-                "token inválido",
-            ));
-        }
-        let hash = sha256_hex(raw);
-        let org_id: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM organizations WHERE scim_token_hash = $1 AND scim_enabled",
-        )
-        .bind(&hash)
-        .fetch_optional(&state.db)
-        .await?;
+        let org_id = service(state).identify(raw.to_string()).await?;
         let org_id = org_id
             .ok_or_else(|| ScimError::new(StatusCode::UNAUTHORIZED, None, "token inválido"))?;
-        // «O SCIM parou» é a queixa, e esta coluna é a resposta: saber se o
-        // directório ainda fala connosco, e quando falou pela última vez.
-        let _ = sqlx::query("UPDATE organizations SET scim_last_seen_at = now() WHERE id = $1")
-            .bind(org_id)
-            .execute(&state.db)
-            .await;
         Ok(ScimAuth { org_id })
     }
 }
@@ -239,18 +263,18 @@ fn verdadeiro() -> bool {
     true
 }
 
-/// O recurso da norma, a partir da linha de membro que o `org.rs` devolve.
+/// O recurso da norma, a partir de um membro.
 trait ParaRecurso {
     fn to_resource(&self) -> Value;
 }
 
-impl ParaRecurso for crate::org::ScimMemberRow {
+impl ParaRecurso for SyncedMember {
     fn to_resource(&self) -> Value {
         json!({
             "schemas": [SCHEMA_USER],
             "id": self.id,
             "userName": self.email,
-            "externalId": self.scim_external_id,
+            "externalId": self.external_id,
             "name": {"formatted": self.username},
             "emails": [{"value": self.email, "primary": true, "type": "work"}],
             "active": self.active,
@@ -262,12 +286,13 @@ impl ParaRecurso for crate::org::ScimMemberRow {
     }
 }
 
-async fn read_user(
-    state: &AppState,
-    org_id: Uuid,
-    id: Uuid,
-) -> Result<Option<crate::org::ScimMemberRow>, ScimError> {
-    Ok(crate::org::scim_member(state, org_id, id).await?)
+/// O membro, ou o 404 da norma com o id pedido.
+async fn read_user(state: &AppState, scim: &ScimAuth, id: Uuid) -> Result<SyncedMember, ScimError> {
+    let found = service(state).get(&scim.caller(), id).await;
+    found.map_err(|e| match e.kind {
+        ErrorKind::NotFound => ScimError::not_found(&id.to_string()),
+        _ => e.into(),
+    })
 }
 
 // ---------- descoberta ----------
@@ -466,14 +491,16 @@ pub async fn list_users(
         None => None,
     };
     let p = pagina(params.start_index.as_deref(), params.count.as_deref())?;
-    let total = crate::org::scim_members_total(&state, scim.org_id, email.as_deref()).await?;
-    let rows =
-        crate::org::scim_members(&state, scim.org_id, email.as_deref(), p.start - 1, p.count)
-            .await?;
-    let recursos: Vec<Value> = rows.iter().map(ParaRecurso::to_resource).collect();
+    let query = SyncQuery {
+        email,
+        offset: p.start - 1,
+        limit: p.count,
+    };
+    let page = service(&state).list(&scim.caller(), query).await?;
+    let recursos: Vec<Value> = page.items.iter().map(ParaRecurso::to_resource).collect();
     Ok(Json(json!({
         "schemas": [SCHEMA_LIST],
-        "totalResults": total,
+        "totalResults": page.total,
         "itemsPerPage": recursos.len(),
         "startIndex": p.start,
         "Resources": recursos,
@@ -486,10 +513,7 @@ pub async fn get_user(
     scim: ScimAuth,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ScimError> {
-    match read_user(&state, scim.org_id, id).await? {
-        Some(u) => Ok(Json(u.to_resource())),
-        None => Err(ScimError::not_found(&id.to_string())),
-    }
+    Ok(Json(read_user(&state, &scim, id).await?.to_resource()))
 }
 
 /// `POST /scim/v2/Users` — o directório manda alguém para dentro.
@@ -503,72 +527,14 @@ pub async fn create_user(
     Json(req): Json<ScimUserReq>,
 ) -> Result<Response, ScimError> {
     esquema_de_user_ok(&req.schemas)?;
-    use delonix_meet_domain::identity::validation::{normalize_email, validate_email};
-    let email = normalize_email(&req.user_name);
-    validate_email(&email).map_err(|m| ScimError::bad("invalidValue", m))?;
-    let nome = req.name.as_ref().map(ScimName::display).unwrap_or_default();
-
-    let mut tx = state.db.begin().await?;
-    // QUEM PODE SER RECLAMADO. Saber o endereço de alguém não o traz para
-    // dentro: é a regra da R142, com a diferença que o SCIM gere pertença e não
-    // autenticação (ver `org::claim_for_org_tx`). Sem isto, bastava listar o
-    // email de alguém no directório para o capturar — o buraco que o Odoo já
-    // teve, e que custou uma regressão a fechar.
-    let user_id = match crate::org::claim_for_org_tx(&mut tx, scim.org_id, &email).await? {
-        crate::org::EmailClaim::DestaOrg(id) => {
-            // Já é desta organização: adopta-se (e o `active` abaixo decide se
-            // fica ligada). É o caso de quem já estava aqui antes de o SCIM ser
-            // ligado — sem isto, uma instalação com 200 pessoas não podia
-            // adoptar ninguém.
-            id
-        }
-        crate::org::EmailClaim::DeFora => {
-            return Err(ScimError::new(
-                StatusCode::CONFLICT,
-                Some("uniqueness"),
-                "existe uma conta com este endereço que não pertence a esta organização",
-            ))
-        }
-        crate::org::EmailClaim::Nova => {
-            let (id, _) = crate::org::ensure_user_tx(&mut tx, &email, &nome).await?;
-            // A pertença passa pelos helpers de `org.rs` (regra 1 do ADR-0004):
-            // é lá que `archived_at` e os papéis são decididos.
-            // Sem título: o directório diz quem pertence, não que cargo tem.
-            crate::org::insert_member_tx(&mut tx, scim.org_id, id, "member", "").await?;
-            id
-        }
+    let cmd = EnrolMember {
+        email: req.user_name,
+        name: req.name.as_ref().map(ScimName::display).unwrap_or_default(),
+        external_id: req.external_id,
+        active: req.active,
     };
-    sqlx::query(
-        "UPDATE users SET scim_managed = TRUE, scim_org_id = $1, scim_external_id = $2
-          WHERE id = $3",
-    )
-    .bind(scim.org_id)
-    .bind(req.external_id.as_deref())
-    .bind(user_id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    // O `active` do corpo manda: um `false` à criação é alguém que saiu antes
-    // da primeira volta do directório, e um `true` sobre quem estava arquivado
-    // é uma readmissão.
-    if req.active {
-        reactivar(&state, scim.org_id, user_id).await?;
-    } else {
-        suspender(&state, scim.org_id, user_id).await?;
-    }
-    crate::audit::log(
-        &state.db,
-        Some(scim.org_id),
-        Uuid::nil(),
-        "member.scim_created",
-        &user_id.to_string(),
-    )
-    .await;
-    let u = read_user(&state, scim.org_id, user_id)
-        .await?
-        .ok_or_else(|| ScimError::not_found(&user_id.to_string()))?;
-    Ok((StatusCode::CREATED, Json(u.to_resource())).into_response())
+    let member = service(&state).enrol(&scim.caller(), cmd).await?;
+    Ok((StatusCode::CREATED, Json(member.to_resource())).into_response())
 }
 
 #[derive(Deserialize)]
@@ -599,9 +565,8 @@ pub async fn patch_user(
     Path(id): Path<Uuid>,
     Json(req): Json<PatchReq>,
 ) -> Result<Json<Value>, ScimError> {
-    if read_user(&state, scim.org_id, id).await?.is_none() {
-        return Err(ScimError::not_found(&id.to_string()));
-    }
+    read_user(&state, &scim, id).await?;
+    let (service, caller) = (service(&state), scim.caller());
     if !req.schemas.iter().any(|s| s == SCHEMA_PATCH) {
         return Err(ScimError::bad("invalidValue", "falta o schema do PatchOp"));
     }
@@ -628,31 +593,23 @@ pub async fn patch_user(
                         ))
                     }
                 };
-                if ligado {
-                    reactivar(&state, scim.org_id, id).await?;
-                } else {
-                    suspender(&state, scim.org_id, id).await?;
-                }
+                service.set_active(&caller, id, ligado).await?;
             }
             // Sem `path`, o valor é um objecto com os atributos a substituir —
             // é a forma que o Okta usa.
             "" => {
                 if let Some(Value::Object(mapa)) = op.value.as_ref() {
                     if let Some(ligado) = mapa.get("active").and_then(Value::as_bool) {
-                        if ligado {
-                            reactivar(&state, scim.org_id, id).await?;
-                        } else {
-                            suspender(&state, scim.org_id, id).await?;
-                        }
+                        service.set_active(&caller, id, ligado).await?;
                     }
                     if let Some(nome) = mapa.get("displayName").and_then(Value::as_str) {
-                        renomear(&state, id, nome).await?;
+                        service.rename(&caller, id, nome.into()).await?;
                     }
                 }
             }
             "displayname" | "name.formatted" => {
                 if let Some(nome) = op.value.as_ref().and_then(Value::as_str) {
-                    renomear(&state, id, nome).await?;
+                    service.rename(&caller, id, nome.into()).await?;
                 }
             }
             // `userName` é a identidade da conta: mudá-la é tomá-la (R25).
@@ -671,10 +628,7 @@ pub async fn patch_user(
             }
         }
     }
-    let u = read_user(&state, scim.org_id, id)
-        .await?
-        .ok_or_else(|| ScimError::not_found(&id.to_string()))?;
-    Ok(Json(u.to_resource()))
+    Ok(Json(read_user(&state, &scim, id).await?.to_resource()))
 }
 
 /// `PUT /scim/v2/Users/{id}` — substituição. Só o que esta superfície mexe:
@@ -686,9 +640,7 @@ pub async fn replace_user(
     Json(req): Json<ScimUserReq>,
 ) -> Result<Json<Value>, ScimError> {
     esquema_de_user_ok(&req.schemas)?;
-    let actual = read_user(&state, scim.org_id, id)
-        .await?
-        .ok_or_else(|| ScimError::not_found(&id.to_string()))?;
+    let actual = read_user(&state, &scim, id).await?;
     // O `userName` do corpo tem de ser o da conta: um PUT com outro endereço é
     // uma tentativa de mudar a identidade, não uma substituição.
     let email = delonix_meet_domain::identity::validation::normalize_email(&req.user_name);
@@ -699,20 +651,12 @@ pub async fn replace_user(
             "o endereço de uma conta não se muda por SCIM",
         ));
     }
+    let (service, caller) = (service(&state), scim.caller());
     if let Some(nome) = req.name.as_ref().map(ScimName::display) {
-        if !nome.is_empty() {
-            renomear(&state, id, &nome).await?;
-        }
+        service.rename(&caller, id, nome).await?;
     }
-    if req.active {
-        reactivar(&state, scim.org_id, id).await?;
-    } else {
-        suspender(&state, scim.org_id, id).await?;
-    }
-    let u = read_user(&state, scim.org_id, id)
-        .await?
-        .ok_or_else(|| ScimError::not_found(&id.to_string()))?;
-    Ok(Json(u.to_resource()))
+    service.set_active(&caller, id, req.active).await?;
+    Ok(Json(read_user(&state, &scim, id).await?.to_resource()))
 }
 
 /// `DELETE /scim/v2/Users/{id}` — **suspende**, não apaga (ver o cabeçalho).
@@ -721,112 +665,14 @@ pub async fn delete_user(
     scim: ScimAuth,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ScimError> {
-    if read_user(&state, scim.org_id, id).await?.is_none() {
-        return Err(ScimError::not_found(&id.to_string()));
-    }
-    suspender(&state, scim.org_id, id).await?;
+    read_user(&state, &scim, id).await?;
+    service(&state)
+        .set_active(&scim.caller(), id, false)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-// ---------- as três operações, pelos helpers da casa ----------
-
-async fn suspender(state: &AppState, org_id: Uuid, user_id: Uuid) -> Result<(), ScimError> {
-    let mut tx = state.db.begin().await?;
-    let mudou = crate::org::archive_member_tx(&mut tx, org_id, user_id, MOTIVO_SAIDA, None).await?;
-    tx.commit().await?;
-    if mudou {
-        // Uma pessoa suspensa não pode continuar a usar as sessões que tem
-        // abertas — era a diferença entre «saiu» e «saiu mesmo».
-        let _ = crate::sessions::revoke_all_except(state, user_id, None).await;
-        crate::audit::log(
-            &state.db,
-            Some(org_id),
-            Uuid::nil(),
-            "member.scim_exit",
-            &user_id.to_string(),
-        )
-        .await;
-    }
-    Ok(())
-}
-
-/// O motivo com que o SCIM arquiva. Entra no catálogo do `archived_reason`
-/// (migração 0122) ao lado do `odoo_exit`, e é a proveniência que responde «quem
-/// tirou esta pessoa?» na trilha de auditoria.
-const MOTIVO_SAIDA: &str = "scim_exit";
-
-async fn reactivar(state: &AppState, org_id: Uuid, user_id: Uuid) -> Result<(), ScimError> {
-    let mut tx = state.db.begin().await?;
-    // A readmissão passa pelo caminho DO DIRECTÓRIO, não pelo genérico: o
-    // `reactivate_member_tx` recusa uma saída de directório de propósito
-    // (ADR-0008 §7), e o caminho do directório recusa desfazer uma suspensão
-    // feita por um administrador. Nenhum dos dois desfaz a decisão do outro.
-    let mudou = match crate::org::reactivate_from_directory_tx(
-        &mut tx,
-        org_id,
-        user_id,
-        MOTIVO_SAIDA,
-    )
-    .await
-    {
-        Ok(v) => v,
-        Err(e) => {
-            // Uma recusa de regra (tecto de lugares, saída de outra
-            // autoridade) é 409 com explicação: é o `detail` que o painel do
-            // provedor mostra a quem está a configurar.
-            let status = axum::response::IntoResponse::into_response(e).status();
-            return Err(ScimError::new(
-                if status.is_client_error() {
-                    StatusCode::CONFLICT
-                } else {
-                    status
-                },
-                None,
-                "não foi possível readmitir: a saída não foi feita por este directório, \
-                     ou a organização está no limite de lugares",
-            ));
-        }
-    };
-    // SEM ISTO O UPDATE É DESFEITO: a transacção cai ao sair da função e a
-    // resposta sai 200 com `active: false` — foi o que o teste apanhou.
-    tx.commit().await?;
-    if mudou {
-        crate::audit::log(
-            &state.db,
-            Some(org_id),
-            Uuid::nil(),
-            "member.scim_reactivated",
-            &user_id.to_string(),
-        )
-        .await;
-    }
-    Ok(())
-}
-
-async fn renomear(state: &AppState, user_id: Uuid, nome: &str) -> Result<(), ScimError> {
-    let nome: String = nome.trim().chars().take(80).collect();
-    if nome.is_empty() {
-        return Ok(());
-    }
-    let _ = sqlx::query("UPDATE users SET username = $1 WHERE id = $2")
-        .bind(&nome)
-        .bind(user_id)
-        .execute(&state.db)
-        .await?;
-    Ok(())
-}
-
 // ---------- o token, emitido pelo administrador ----------
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct ScimTokenResp {
-    /// Em claro, **uma vez só**. Depois disto só existe o hash.
-    pub token: String,
-    /// Os primeiros 12 caracteres, o que fica visível na configuração.
-    pub prefix: String,
-    /// O caminho base a dar ao provedor.
-    pub base_url: String,
-}
 
 /// A rota de ADMINISTRAÇÃO do SCIM entra no OpenAPI como qualquer outra da BFF.
 ///
@@ -858,38 +704,8 @@ pub async fn rotate_token(
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<ScimTokenResp>, ApiError> {
     crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let token = prefixed_token(TOKEN_PREFIX);
-    let prefix = token[..12].to_string();
-    let hash = sha256_hex(&token);
-    sqlx::query(
-        "UPDATE organizations
-            SET scim_token_hash = $1, scim_token_prefix = $2, scim_enabled = TRUE
-          WHERE id = $3",
-    )
-    .bind(&hash)
-    .bind(&prefix)
-    .bind(org_id)
-    .execute(&state.db)
-    .await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "org.scim_token_rotated",
-        &prefix,
-    )
-    .await;
-    let base = state
-        .config
-        .public_url
-        .as_deref()
-        .unwrap_or_default()
-        .to_string();
-    Ok(Json(ScimTokenResp {
-        token,
-        prefix,
-        base_url: format!("{base}/scim/v2"),
-    }))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(service(&state).rotate_token(&caller).await?))
 }
 
 #[cfg(test)]

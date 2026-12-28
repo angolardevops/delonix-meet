@@ -2485,6 +2485,9 @@ use delonix_meet_domain::organization::directory::{
     DirectoryBucket, DirectoryEntry, DirectoryFilter, DirectoryGrouping, DirectoryOrder,
     DirectoryPosition, DirectoryReader, DirectoryTotals, RepositoryError,
 };
+use delonix_meet_domain::organization::directory_sync::{
+    Enrolment, SyncedMember, SyncedMembership,
+};
 
 /// O utilizador de serviço que «possui» as orgs provisionadas. Nunca é dono,
 /// nunca ocupa lugar, nunca é atribuível (ADR-0008 §3).
@@ -3060,89 +3063,154 @@ pub(crate) async fn reactivate_member_tx(
 
 /// Junta (ou devolve) alguém à org por convite, com papel, departamento e
 /// lugares. Uma pertença arquivada é reactivada com o papel do convite.
-/// Uma linha de membro na forma que o SCIM publica: a conta mais o estado da
-/// pertença NESTA organização.
-///
-/// **Porque vive aqui e não no `scim.rs`:** é `org_members`, e a pertença
-/// decide-se em `org.rs` (regra 1 do ADR-0004, que a catraca conta). O `scim.rs`
-/// transforma isto no recurso da norma; quem decide quem é membro é este módulo.
-#[derive(sqlx::FromRow)]
-pub(crate) struct ScimMemberRow {
-    pub id: Uuid,
-    pub email: String,
-    pub username: String,
-    pub scim_external_id: Option<String>,
-    /// `archived_at IS NULL` na pertença desta organização.
-    pub active: bool,
-}
+/// O motivo com que o SCIM arquiva (migração 0122): é a proveniência que
+/// responde «quem tirou esta pessoa?», e só ele se desfaz por SCIM.
+const SCIM_EXIT: &str = "scim_exit";
 
 const SCIM_MEMBER_COLUMNS: &str = "u.id, u.email, u.username, u.scim_external_id,
                                    (m.archived_at IS NULL) AS active";
 
-/// Um membro desta organização, por id. `None` quando não é desta organização —
-/// é o que faz o SCIM responder 404 em vez de revelar que a conta existe.
-pub(crate) async fn scim_member(
-    state: &AppState,
-    org_id: Uuid,
-    user_id: Uuid,
-) -> Result<Option<ScimMemberRow>, ApiError> {
-    Ok(sqlx::query_as(&format!(
-        "SELECT {SCIM_MEMBER_COLUMNS} FROM users u
-           JOIN org_members m ON m.user_id = u.id
-          WHERE u.id = $1 AND m.org_id = $2"
-    ))
-    .bind(user_id)
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await?)
+/// Os membros desta organização, como o directório da empresa os vê.
+pub(crate) struct DirectoryMembers(pub sqlx::PgPool);
+
+fn synced_member(row: &sqlx::postgres::PgRow) -> sqlx::Result<SyncedMember> {
+    use sqlx::Row;
+    Ok(SyncedMember {
+        id: row.try_get("id")?,
+        email: row.try_get("email")?,
+        username: row.try_get("username")?,
+        external_id: row.try_get("scim_external_id")?,
+        active: row.try_get("active")?,
+    })
 }
 
-/// Os membros desta organização, ou só o de um email (o filtro que os
-/// provedores de SCIM mandam para reconciliar), numa página: `desvio` linhas
-/// saltadas, no máximo `limite`.
-///
-/// A ordem é total (`email`, depois `id`) de propósito: um provedor pagina em
-/// pedidos separados, e com uma ordem parcial o Postgres pode devolver a mesma
-/// linha em duas páginas e saltar outra.
-pub(crate) async fn scim_members(
-    state: &AppState,
-    org_id: Uuid,
-    email: Option<&str>,
-    desvio: i64,
-    limite: i64,
-) -> Result<Vec<ScimMemberRow>, ApiError> {
-    Ok(sqlx::query_as(&format!(
-        "SELECT {SCIM_MEMBER_COLUMNS} FROM users u
-           JOIN org_members m ON m.user_id = u.id
-          WHERE m.org_id = $1 AND ($2::text IS NULL OR u.email = $2)
-          ORDER BY u.email, u.id
-          LIMIT $3 OFFSET $4"
-    ))
-    .bind(org_id)
-    .bind(email)
-    .bind(limite)
-    .bind(desvio)
-    .fetch_all(&state.db)
-    .await?)
+impl DirectoryMembers {
+    async fn enrol_tx(&self, member: &Enrolment) -> Result<Uuid, ApiError> {
+        let mut tx = self.0.begin().await?;
+        let user_id = match claim_for_org_tx(&mut tx, member.org_id, &member.email).await? {
+            // Já era desta organização: adopta-se. É o caso de quem já estava
+            // aqui antes de o SCIM ser ligado.
+            EmailClaim::DestaOrg(id) => id,
+            EmailClaim::DeFora => {
+                return Err(
+                    delonix_meet_domain::organization::directory_sync::foreign_account().into(),
+                )
+            }
+            EmailClaim::Nova => {
+                let (id, _) = ensure_user_tx(&mut tx, &member.email, &member.name).await?;
+                // Sem título: o directório diz quem pertence, não que cargo tem.
+                insert_member_tx(&mut tx, member.org_id, id, "member", "").await?;
+                id
+            }
+        };
+        sqlx::query(
+            "UPDATE users SET scim_managed = TRUE, scim_org_id = $1, scim_external_id = $2
+              WHERE id = $3",
+        )
+        .bind(member.org_id)
+        .bind(member.external_id.as_deref())
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(user_id)
+    }
+
+    async fn archive(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, ApiError> {
+        let mut tx = self.0.begin().await?;
+        let changed = archive_member_tx(&mut tx, org_id, user_id, SCIM_EXIT, None).await?;
+        tx.commit().await?;
+        Ok(changed)
+    }
+
+    async fn restore(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, ApiError> {
+        let mut tx = self.0.begin().await?;
+        // A readmissão passa pelo caminho DO DIRECTÓRIO, não pelo genérico:
+        // nenhum dos dois desfaz a decisão do outro.
+        let changed = reactivate_from_directory_tx(&mut tx, org_id, user_id, SCIM_EXIT).await?;
+        tx.commit().await?;
+        Ok(changed)
+    }
 }
 
-/// Quantos membros o [`scim_members`] alcança com o mesmo filtro, sem página.
-/// É o `totalResults` do SCIM — o número pelo qual o provedor decide quando
-/// parar de paginar, e por isso tem de contar o mesmo conjunto.
-pub(crate) async fn scim_members_total(
-    state: &AppState,
-    org_id: Uuid,
-    email: Option<&str>,
-) -> Result<i64, ApiError> {
-    Ok(sqlx::query_scalar(
-        "SELECT count(*) FROM users u
-           JOIN org_members m ON m.user_id = u.id
-          WHERE m.org_id = $1 AND ($2::text IS NULL OR u.email = $2)",
-    )
-    .bind(org_id)
-    .bind(email)
-    .fetch_one(&state.db)
-    .await?)
+#[async_trait::async_trait]
+impl SyncedMembership for DirectoryMembers {
+    /// `None` quando não é desta organização: a resposta não revela que a conta
+    /// existe.
+    async fn find(&self, org_id: Uuid, id: Uuid) -> Result<Option<SyncedMember>, DomainError> {
+        let row = sqlx::query(&format!(
+            "SELECT {SCIM_MEMBER_COLUMNS} FROM users u
+               JOIN org_members m ON m.user_id = u.id
+              WHERE u.id = $1 AND m.org_id = $2"
+        ))
+        .bind(id)
+        .bind(org_id)
+        .fetch_optional(&self.0)
+        .await
+        .map_err(DomainError::internal)?;
+        row.as_ref()
+            .map(synced_member)
+            .transpose()
+            .map_err(DomainError::internal)
+    }
+
+    /// A ordem é total (`email`, depois `id`) de propósito: com uma parcial o
+    /// Postgres podia dar a mesma linha em duas páginas e saltar outra.
+    async fn page(
+        &self,
+        org_id: Uuid,
+        email: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> Result<Vec<SyncedMember>, DomainError> {
+        let rows = sqlx::query(&format!(
+            "SELECT {SCIM_MEMBER_COLUMNS} FROM users u
+               JOIN org_members m ON m.user_id = u.id
+              WHERE m.org_id = $1 AND ($2::text IS NULL OR u.email = $2)
+              ORDER BY u.email, u.id
+              LIMIT $3 OFFSET $4"
+        ))
+        .bind(org_id)
+        .bind(email)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.0)
+        .await
+        .map_err(DomainError::internal)?;
+        let members: sqlx::Result<Vec<_>> = rows.iter().map(synced_member).collect();
+        members.map_err(DomainError::internal)
+    }
+
+    async fn total(&self, org_id: Uuid, email: Option<&str>) -> Result<i64, DomainError> {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM users u
+               JOIN org_members m ON m.user_id = u.id
+              WHERE m.org_id = $1 AND ($2::text IS NULL OR u.email = $2)",
+        )
+        .bind(org_id)
+        .bind(email)
+        .fetch_one(&self.0)
+        .await
+        .map_err(DomainError::internal)
+    }
+
+    async fn enrol(&self, member: &Enrolment) -> Result<Uuid, DomainError> {
+        self.enrol_tx(member)
+            .await
+            .map_err(crate::sessions::to_domain)
+    }
+
+    async fn suspend(&self, org_id: Uuid, id: Uuid) -> Result<bool, DomainError> {
+        self.archive(org_id, id)
+            .await
+            .map_err(crate::sessions::to_domain)
+    }
+
+    async fn readmit(&self, org_id: Uuid, id: Uuid) -> Result<bool, DomainError> {
+        self.restore(org_id, id)
+            .await
+            .map_err(crate::sessions::to_domain)
+    }
 }
 
 /// Readmite quem o PRÓPRIO directório tinha tirado.
