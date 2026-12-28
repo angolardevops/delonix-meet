@@ -22,18 +22,20 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use delonix_meet_application::{
-    bulk::{refused, BulkService, InvitationActions},
+    bulk::BulkService,
     department::DepartmentService,
     directory::DirectoryService,
     entry_rules::EntryRulesService,
+    import::ImportService,
     invitation::{InvitationEntryService, InvitationService},
     seats::{SeatService, DEFAULT_INACTIVE_DAYS},
     tenant::TenantService,
 };
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::identity::authorization::{Capability, Decision, ResourceScope};
-use delonix_meet_domain::organization::bulk::{BulkAction, MemberAdministration, MemberSnapshot};
+use delonix_meet_domain::organization::bulk::{MemberAdministration, MemberSnapshot};
 use delonix_meet_domain::organization::directory::NAMED_FILTERS;
+use delonix_meet_domain::organization::import::{KnownMember, KnownMembers};
 use delonix_meet_domain::organization::invitation::{
     InvitationMailer, InvitationRepository, InvitingAuthority, MemberOnboarding,
 };
@@ -44,6 +46,7 @@ use delonix_meet_facade::directory::{
     UsersQuery,
 };
 use delonix_meet_facade::entry_rules::{AttendanceLog, EntryRules, EntryRulesAdmin, EntryRulesReq};
+use delonix_meet_facade::import::{Import, ImportLine, ImportReport, ImportReq};
 use delonix_meet_facade::invitation::{
     AcceptInvitationReq, AcceptedInvitation, CreateInvitationReq, Invitation, InvitationEntry,
     InvitationPage, InvitationQuery, InvitationWithToken, Invitations,
@@ -59,11 +62,11 @@ use delonix_meet_facade::Caller;
 use delonix_meet_store::organization::{
     department::PgDepartments,
     entry_rules::PgEntryRules,
+    import::PgImport,
     invitation::{PgInvitationAcceptance, PgInvitations},
     tenant::PgTenants,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -470,10 +473,6 @@ fn item_refusal(e: ApiError) -> DomainError {
     }
 }
 
-fn item_err(kind: &'static str, id: Uuid, e: ApiError) -> BulkItemResult {
-    refused(kind, id, item_refusal(e))
-}
-
 /// As mesmas funções de `org.rs` e `roles.rs` que as rotas de um só membro usam.
 struct Administration<'a>(&'a AppState);
 
@@ -527,6 +526,26 @@ impl MemberAdministration for Administration<'_> {
     }
 }
 
+#[async_trait::async_trait]
+impl KnownMembers for Administration<'_> {
+    async fn by_email(
+        &self,
+        org_id: Uuid,
+        email: &str,
+    ) -> Result<Option<KnownMember>, DomainError> {
+        let found = crate::org::member_by_email(&self.0.db, org_id, email).await;
+        Ok(found.map_err(item_refusal)?.map(
+            |(user_id, active, archived_reason, role_id, department_id)| KnownMember {
+                user_id,
+                active,
+                archived_reason,
+                role_id,
+                department_id,
+            },
+        ))
+    }
+}
+
 /// Acções em massa: cada item é atómico por si e tem o seu resultado.
 #[utoipa::path(
     post, path = "/api/orgs/{org_id}/users/bulk-actions", tag = "directory",
@@ -562,64 +581,6 @@ pub async fn bulk_actions(
 //  Importar CSV
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct ImportReq {
-    /// CSV UTF-8 com cabeçalho: `email` obrigatório; `role` (nome ou chave),
-    /// `department` (nome) e `delivery` (`link`|`code`) opcionais.
-    pub csv: String,
-    /// Valida e diz o que faria, sem escrever.
-    #[serde(default)]
-    pub dry_run: bool,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct ImportLine {
-    /// Número da linha no ficheiro (o cabeçalho é a 1).
-    pub line: usize,
-    pub email: String,
-    /// `invited` | `updated` | `unchanged` | `error` (em `dry_run`: `would_invite`, `would_update`).
-    pub outcome: String,
-    pub code: Option<String>,
-    pub message: Option<String>,
-    pub invitation_id: Option<Uuid>,
-    /// Token do convite criado, esta única vez.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct ImportReport {
-    pub dry_run: bool,
-    pub lines: Vec<ImportLine>,
-    pub invited: usize,
-    pub updated: usize,
-    pub unchanged: usize,
-    pub errors: usize,
-}
-
-const IMPORT_MAX_LINES: usize = 1000;
-
-/// Separa uma linha de CSV (aspas duplas; `;` também serve de separador se não houver vírgula).
-fn split_csv_line(line: &str, sep: char) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                cur.push('"');
-                chars.next();
-            }
-            '"' => quoted = !quoted,
-            c if c == sep && !quoted => out.push(std::mem::take(&mut cur).trim().to_string()),
-            c => cur.push(c),
-        }
-    }
-    out.push(cur.trim().to_string());
-    out
-}
-
 /// Importa pessoas. Idempotente: membro activo com o mesmo papel e departamento
 /// fica igual; convite pendente para o mesmo correio é actualizado, nunca
 /// duplicado; ninguém é criado como conta — cria-se um convite.
@@ -642,228 +603,15 @@ pub async fn import_users(
     Path(org_id): Path<Uuid>,
     Json(req): Json<ImportReq>,
 ) -> Result<Json<ImportReport>, ApiError> {
-    let restricted = accounts_scope(&state, org_id, auth.user_id).await?;
-    let text = req.csv.trim_start_matches('\u{feff}');
-    let mut lines = text
-        .lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty());
-    let Some((_, header)) = lines.next() else {
-        return Err(DomainError::invalid("import.empty", "CSV vazio")
-            .with_field("csv", "cabeçalho + linhas")
-            .into());
+    let within = accounts_scope(&state, org_id, auth.user_id).await?;
+    let service = ImportService {
+        repository: PgImport::new(state.db.clone()),
+        members: Administration(&state),
+        invitations: invitations(&state),
+        audit: AuditTrail::new(state.db.clone()),
     };
-    let sep = if header.contains(',') { ',' } else { ';' };
-    let cols: Vec<String> = split_csv_line(header, sep)
-        .into_iter()
-        .map(|c| c.to_lowercase())
-        .collect();
-    let col = |name: &str| cols.iter().position(|c| c == name);
-    let Some(email_col) = col("email").or_else(|| col("correio")) else {
-        return Err(
-            DomainError::invalid("import.missing_email_column", "falta a coluna email")
-                .with_field("csv", "cabeçalho com email")
-                .into(),
-        );
-    };
-    let role_col = col("role").or_else(|| col("papel"));
-    let dept_col = col("department").or_else(|| col("departamento"));
-    let delivery_col = col("delivery");
-    let body: Vec<(usize, &str)> = lines.collect();
-    if body.len() > IMPORT_MAX_LINES {
-        return Err(DomainError::invalid(
-            "import.too_many_lines",
-            format!("no máximo {IMPORT_MAX_LINES} linhas"),
-        )
-        .with_field("csv", "≤ 1000 linhas")
-        .into());
-    }
-    let roles: Vec<(Uuid, Option<String>, String)> =
-        sqlx::query_as("SELECT id, system_key, name FROM org_roles WHERE org_id = $1")
-            .bind(org_id)
-            .fetch_all(&state.db)
-            .await?;
-    let member_role = roles
-        .iter()
-        .find(|r| r.1.as_deref() == Some("member"))
-        .map(|r| r.0)
-        .unwrap_or_default();
-    let departments: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT id, name FROM departments WHERE org_id = $1")
-            .bind(org_id)
-            .fetch_all(&state.db)
-            .await?;
-    let mut seen = BTreeSet::new();
-    let mut report = ImportReport {
-        dry_run: req.dry_run,
-        lines: Vec::new(),
-        invited: 0,
-        updated: 0,
-        unchanged: 0,
-        errors: 0,
-    };
-    for (idx, raw) in body {
-        let cells = split_csv_line(raw, sep);
-        let get = |i: Option<usize>| {
-            i.and_then(|i| cells.get(i))
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-        };
-        let email = delonix_meet_domain::identity::validation::normalize_email(
-            get(Some(email_col)).unwrap_or(""),
-        );
-        let mut line = ImportLine {
-            line: idx + 1,
-            email: email.clone(),
-            outcome: "error".into(),
-            code: None,
-            message: None,
-            invitation_id: None,
-            token: None,
-        };
-        let outcome: Result<(String, Option<Uuid>, Option<String>), ApiError> = async {
-            delonix_meet_domain::identity::validation::validate_email(&email)
-                .map_err(|m| ApiError::from(DomainError::invalid("import.invalid_email", m)))?;
-            if !seen.insert(email.clone()) {
-                return Err(DomainError::invalid("import.duplicate_in_file", "correio repetido no ficheiro").into());
-            }
-            let role_id = match get(role_col) {
-                None => member_role,
-                Some(r) => roles
-                    .iter()
-                    .find(|x| x.1.as_deref() == Some(r) || x.2.eq_ignore_ascii_case(r))
-                    .map(|x| x.0)
-                    .ok_or_else(|| ApiError::from(DomainError::invalid("import.unknown_role", format!("papel desconhecido: {r}"))))?,
-            };
-            let department_id = match get(dept_col) {
-                None => None,
-                Some(d) => Some(
-                    departments
-                        .iter()
-                        .find(|x| x.1.eq_ignore_ascii_case(d))
-                        .map(|x| x.0)
-                        .ok_or_else(|| ApiError::from(DomainError::invalid("import.unknown_department", format!("departamento desconhecido: {d}"))))?,
-                ),
-            };
-            let delivery = get(delivery_col).unwrap_or("link");
-            if let Some((user_id, active, reason, cur_role, cur_dept)) =
-                crate::org::member_by_email(&state.db, org_id, &email).await?
-            {
-                if !active {
-                    return Err(DomainError::precondition(
-                        "import.member_suspended",
-                        format!("membro suspenso ({}) — reactive-o", reason.unwrap_or_default()),
-                    )
-                    .into());
-                }
-                if restricted.is_some() && (cur_dept != restricted || (dept_col.is_some() && department_id != restricted)) {
-                    return Err(outside_scope());
-                }
-                let role_change = role_col.is_some() && get(role_col).is_some() && cur_role != role_id;
-                let dept_change = dept_col.is_some() && department_id != cur_dept;
-                if !role_change && !dept_change {
-                    return Ok(("unchanged".to_string(), None, None));
-                }
-                if req.dry_run {
-                    if role_change {
-                        crate::roles::ensure_can_assign(&state, org_id, auth.user_id, role_id).await?;
-                    }
-                    return Ok(("would_update".to_string(), None, None));
-                }
-                if role_change {
-                    crate::roles::assign_role_as(&state, org_id, auth.user_id, user_id, role_id).await?;
-                }
-                if dept_change {
-                    crate::org::set_member_department(&state.db, org_id, user_id, department_id).await?;
-                    crate::audit::log(&state.db, Some(org_id), auth.user_id, "member.department_changed",
-                        &serde_json::json!({"user_id": user_id, "before": cur_dept, "after": department_id, "via": "import"}).to_string()).await;
-                }
-                return Ok(("updated".to_string(), None, None));
-            }
-            let pending: Option<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
-                "SELECT id, role_id, department_id FROM org_invitations
-                  WHERE org_id = $1 AND lower(email) = $2 AND status = 'pending' AND expires_at > now()",
-            )
-            .bind(org_id)
-            .bind(&email)
-            .fetch_optional(&state.db)
-            .await?;
-            if let Some((inv_id, inv_role, inv_dept)) = pending {
-                let wants_role = if role_col.is_some() && get(role_col).is_some() { role_id } else { inv_role };
-                let wants_dept = if dept_col.is_some() { department_id } else { inv_dept };
-                if wants_role == inv_role && wants_dept == inv_dept {
-                    return Ok(("unchanged".to_string(), Some(inv_id), None));
-                }
-                if req.dry_run {
-                    return Ok(("would_update".to_string(), Some(inv_id), None));
-                }
-                let caller = Caller::verified(auth.user_id, org_id);
-                let service = invitations(&state);
-                if wants_role != inv_role {
-                    let role = BulkAction::ChangeRole(Some(wants_role));
-                    service.act(&caller, restricted, role, inv_id).await?;
-                }
-                if wants_dept != inv_dept {
-                    let department = BulkAction::ChangeDepartment(wants_dept);
-                    service.act(&caller, restricted, department, inv_id).await?;
-                }
-                return Ok(("updated".to_string(), Some(inv_id), None));
-            }
-            if req.dry_run {
-                crate::roles::ensure_can_assign(&state, org_id, auth.user_id, role_id).await?;
-                return Ok(("would_invite".to_string(), None, None));
-            }
-            let caller = Caller::verified(auth.user_id, org_id);
-            // Como nas acções em massa, a importação não manda correio.
-            let (id, token) = invitations(&state)
-                .issue(
-                    &caller,
-                    restricted,
-                    CreateInvitationReq {
-                        email: email.clone(),
-                        role_id,
-                        department_id,
-                        delivery: Some(delivery.to_string()),
-                        expires_in_hours: None,
-                    },
-                )
-                .await?;
-            Ok(("invited".to_string(), Some(id), Some(token)))
-        }
-        .await;
-        match outcome {
-            Ok((o, inv, token)) => {
-                match o.as_str() {
-                    "invited" | "would_invite" => report.invited += 1,
-                    "updated" | "would_update" => report.updated += 1,
-                    _ => report.unchanged += 1,
-                }
-                line.outcome = o;
-                line.invitation_id = inv;
-                line.token = token;
-            }
-            Err(e) => {
-                let r = item_err("member", Uuid::nil(), e);
-                line.code = r.code;
-                line.message = r.message;
-                report.errors += 1;
-            }
-        }
-        report.lines.push(line);
-    }
-    if !req.dry_run {
-        crate::audit::log(
-            &state.db,
-            Some(org_id),
-            auth.user_id,
-            "users.imported",
-            &serde_json::json!({"invited": report.invited, "updated": report.updated,
-                                "unchanged": report.unchanged, "errors": report.errors})
-            .to_string(),
-        )
-        .await;
-    }
-    Ok(Json(report))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(service.run(&caller, within, req).await?))
 }
 
 // ---------------------------------------------------------------------------
@@ -1400,32 +1148,7 @@ pub struct ApiDoc;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use delonix_meet_domain::organization::invitation::{new_token, token_hash, CODE_ALPHABET};
-
-    #[test]
-    fn a_failure_never_shows_its_inner_message() {
-        let down = DomainError::internal("connection refused 10.0.0.1:5432");
-        let item = item_err("member", Uuid::nil(), down.into());
-        assert_eq!(item.code.as_deref(), Some("internal"));
-        assert_eq!(item.message.as_deref(), Some("erro interno"));
-        let refused = DomainError::precondition("seats.limit_reached", "sem lugares");
-        let item = item_err("member", Uuid::nil(), refused.into());
-        assert_eq!(item.code.as_deref(), Some("seats.limit_reached"));
-        assert_eq!(item.message.as_deref(), Some("sem lugares"));
-    }
-
-    #[test]
-    fn csv_line_split_handles_quotes_and_separators() {
-        assert_eq!(
-            split_csv_line("a@b.co, \"Silva, Ana\" ,Membro", ','),
-            vec!["a@b.co", "Silva, Ana", "Membro"]
-        );
-        assert_eq!(
-            split_csv_line("x;\"diz \"\"olá\"\"\";", ';'),
-            vec!["x", "diz \"olá\"", ""]
-        );
-    }
 
     #[test]
     fn codes_are_normalised_and_links_are_not() {
