@@ -16,3 +16,4 @@ pub mod jobs;
 
 pub mod content;
 pub mod identity;
+pub mod organization;

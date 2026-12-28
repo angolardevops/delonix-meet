@@ -21,23 +21,25 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Duration, Utc};
-use delonix_meet_application::directory::DirectoryService;
+use delonix_meet_application::{department::DepartmentService, directory::DirectoryService};
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::identity::authorization::{
     Capability, Decision, ResourceScope, SystemRole,
 };
 use delonix_meet_domain::organization::directory::NAMED_FILTERS;
+use delonix_meet_facade::department::{Department, DepartmentPage, DepartmentReq, Departments};
 use delonix_meet_facade::directory::{
     Directory, DirectoryCounts, DirectoryEntry, DirectoryGroup, DirectoryPage, ListDirectory,
     UsersQuery,
 };
 use delonix_meet_facade::Caller;
+use delonix_meet_store::organization::department::PgDepartments;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, AppState};
+use crate::{auth::AuthUser, error::ApiError, seiva_ports::AuditTrail, AppState};
 
 // ---------------------------------------------------------------------------
 //  Âmbito de quem gere contas
@@ -1637,64 +1639,36 @@ pub async fn import_users(
 //  Departamentos
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct Department {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    pub name: String,
-    /// `manual` | `odoo` (este não se edita à mão).
-    pub source: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    #[sqlx(default)]
-    pub member_count: i64,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct DepartmentPage {
-    pub items: Vec<Department>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct DepartmentReq {
-    pub name: String,
-}
-
 #[derive(Serialize, Deserialize)]
 struct NameCursor {
     name: String,
     id: Uuid,
 }
 
-fn department_name(raw: &str) -> Result<String, ApiError> {
-    let n = raw.trim();
-    if n.is_empty() || n.chars().count() > 80 {
-        return Err(
-            DomainError::invalid("department.invalid_name", "nome com 1–80 caracteres")
-                .with_field("name", "1–80")
-                .into(),
-        );
+fn departments(
+    state: &AppState,
+) -> DepartmentService<PgDepartments<crate::org::DepartmentMembership>, AuditTrail> {
+    DepartmentService {
+        repository: PgDepartments::new(state.db.clone(), crate::org::DepartmentMembership),
+        audit: AuditTrail::new(state.db.clone()),
     }
-    Ok(n.to_string())
 }
 
-async fn load_department(state: &AppState, org_id: Uuid, id: Uuid) -> Result<Department, ApiError> {
-    let mut d: Department = sqlx::query_as(
-        "SELECT id, org_id, name, source, created_at, updated_at FROM departments WHERE org_id = $1 AND id = $2",
+/// Quem pode mudar os departamentos: a capacidade que o contrato declara.
+async fn accounts_manager(
+    state: &AppState,
+    org_id: Uuid,
+    user_id: Uuid,
+) -> Result<Caller, ApiError> {
+    crate::org::require_capability(
+        state,
+        org_id,
+        user_id,
+        Capability::AdminManageAccounts,
+        ResourceScope::Organization,
     )
-    .bind(org_id)
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| ApiError::from(DomainError::not_found("department.not_found")))?;
-    d.member_count = crate::org::department_member_counts(&state.db, org_id)
-        .await?
-        .get(&id)
-        .copied()
-        .unwrap_or(0);
-    Ok(d)
+    .await?;
+    Ok(Caller::verified(user_id, org_id))
 }
 
 /// Departamentos da org (qualquer membro activo lê).
@@ -1712,35 +1686,12 @@ pub async fn list_departments(
     Query(q): Query<crate::roles::PageQuery>,
 ) -> Result<Json<DepartmentPage>, ApiError> {
     crate::org::require_member_pub(&state, org_id, auth.user_id).await?;
+    let caller = Caller::verified(auth.user_id, org_id);
     let page = PageRequest {
         page_size: q.page_size,
         page_token: q.page_token,
     };
-    let size = page.size();
-    let cursor: Option<NameCursor> = page.cursor()?;
-    let mut rows: Vec<Department> = sqlx::query_as(
-        "SELECT id, org_id, name, source, created_at, updated_at FROM departments
-          WHERE org_id = $1 AND ($2::text IS NULL OR (lower(name), id) > ($2, $3))
-          ORDER BY lower(name), id LIMIT $4",
-    )
-    .bind(org_id)
-    .bind(cursor.as_ref().map(|c| c.name.clone()))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let counts = crate::org::department_member_counts(&state.db, org_id).await?;
-    for d in rows.iter_mut() {
-        d.member_count = counts.get(&d.id).copied().unwrap_or(0);
-    }
-    let p = delonix_meet_core::page::Page::from_overfetch(rows, size, |d| NameCursor {
-        name: d.name.to_lowercase(),
-        id: d.id,
-    });
-    Ok(Json(DepartmentPage {
-        items: p.items,
-        next_page_token: p.next_page_token,
-    }))
+    Ok(Json(departments(&state).list(&caller, page).await?))
 }
 
 /// Cria um departamento manual.
@@ -1760,45 +1711,15 @@ pub async fn create_department(
     Path(org_id): Path<Uuid>,
     Json(req): Json<DepartmentReq>,
 ) -> Result<Response, ApiError> {
-    crate::org::require_capability(
-        &state,
-        org_id,
-        auth.user_id,
-        Capability::AdminManageAccounts,
-        ResourceScope::Organization,
-    )
-    .await?;
-    let name = department_name(&req.name)?;
-    let id: Uuid =
-        sqlx::query_scalar("INSERT INTO departments (org_id, name) VALUES ($1, $2) RETURNING id")
-            .bind(org_id)
-            .bind(&name)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| match &e {
-                sqlx::Error::Database(db) if db.is_unique_violation() => {
-                    ApiError::from(DomainError::conflict(
-                        "department.duplicate_name",
-                        "já existe um departamento com esse nome",
-                    ))
-                }
-                _ => ApiError::from(e),
-            })?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "department.created",
-        &serde_json::json!({"department_id": id, "name": name}).to_string(),
-    )
-    .await;
+    let caller = accounts_manager(&state, org_id, auth.user_id).await?;
+    let created = departments(&state).create(&caller, req).await?;
     Ok((
         StatusCode::CREATED,
         [(
             header::LOCATION,
-            format!("/api/orgs/{org_id}/departments/{id}"),
+            format!("/api/orgs/{org_id}/departments/{}", created.id),
         )],
-        Json(load_department(&state, org_id, id).await?),
+        Json(created),
     )
         .into_response())
 }
@@ -1817,7 +1738,8 @@ pub async fn get_department(
     Path((org_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Department>, ApiError> {
     crate::org::require_member_pub(&state, org_id, auth.user_id).await?;
-    Ok(Json(load_department(&state, org_id, id).await?))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(departments(&state).get(&caller, id).await?))
 }
 
 /// Muda o nome de um departamento manual.
@@ -1837,49 +1759,8 @@ pub async fn update_department(
     Path((org_id, id)): Path<(Uuid, Uuid)>,
     Json(req): Json<DepartmentReq>,
 ) -> Result<Json<Department>, ApiError> {
-    crate::org::require_capability(
-        &state,
-        org_id,
-        auth.user_id,
-        Capability::AdminManageAccounts,
-        ResourceScope::Organization,
-    )
-    .await?;
-    let before = load_department(&state, org_id, id).await?;
-    if before.source == "odoo" {
-        return Err(DomainError::conflict(
-            "department.managed_by_odoo",
-            "vem do Odoo — muda-se lá",
-        )
-        .into());
-    }
-    let name = department_name(&req.name)?;
-    sqlx::query(
-        "UPDATE departments SET name = $3, updated_at = now() WHERE org_id = $1 AND id = $2",
-    )
-    .bind(org_id)
-    .bind(id)
-    .bind(&name)
-    .execute(&state.db)
-    .await
-    .map_err(|e| match &e {
-        sqlx::Error::Database(db) if db.is_unique_violation() => {
-            ApiError::from(DomainError::conflict(
-                "department.duplicate_name",
-                "já existe um departamento com esse nome",
-            ))
-        }
-        _ => ApiError::from(e),
-    })?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "department.renamed",
-        &serde_json::json!({"department_id": id, "before": before.name, "after": name}).to_string(),
-    )
-    .await;
-    Ok(Json(load_department(&state, org_id, id).await?))
+    let caller = accounts_manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(departments(&state).rename(&caller, id, req).await?))
 }
 
 /// Apaga um departamento manual (as pessoas ficam sem departamento).
@@ -1896,60 +1777,8 @@ pub async fn delete_department(
     auth: AuthUser,
     Path((org_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    crate::org::require_capability(
-        &state,
-        org_id,
-        auth.user_id,
-        Capability::AdminManageAccounts,
-        ResourceScope::Organization,
-    )
-    .await?;
-    let before = load_department(&state, org_id, id).await?;
-    if before.source == "odoo" {
-        return Err(DomainError::conflict(
-            "department.managed_by_odoo",
-            "vem do Odoo — sai quando sair lá",
-        )
-        .into());
-    }
-    let pinned: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM org_roles WHERE org_id = $1 AND scope_department_id = $2)",
-    )
-    .bind(org_id)
-    .bind(id)
-    .fetch_one(&state.db)
-    .await?;
-    if pinned {
-        return Err(DomainError::conflict(
-            "department.in_use_by_role",
-            "há papéis com âmbito neste departamento",
-        )
-        .into());
-    }
-    let mut tx = state.db.begin().await?;
-    let cleared = crate::org::clear_department_tx(&mut tx, org_id, id).await?;
-    sqlx::query(
-        "UPDATE org_invitations SET department_id = NULL WHERE org_id = $1 AND department_id = $2",
-    )
-    .bind(org_id)
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query("DELETE FROM departments WHERE org_id = $1 AND id = $2")
-        .bind(org_id)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "department.deleted",
-        &serde_json::json!({"department_id": id, "name": before.name, "members_cleared": cleared})
-            .to_string(),
-    )
-    .await;
+    let caller = accounts_manager(&state, org_id, auth.user_id).await?;
+    departments(&state).delete(&caller, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
