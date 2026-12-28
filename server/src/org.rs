@@ -776,6 +776,23 @@ pub(crate) fn active_member_count_sql(org_col: &str) -> String {
     )
 }
 
+/// O lugar de `viewer` nas organizações de `subject`, o dono de uma gravação,
+/// lido UMA vez: administra-as (`recordings.view_others`), é membro activo, é
+/// membro arquivado. O dono não se filtra por `archived_at` — a gravação de quem
+/// saiu continua da empresa (S3); quem pede sim. Uma linha, para um `LATERAL`.
+pub(crate) fn standing_over_recording_sql(subject: &str, viewer: &str) -> String {
+    format!(
+        "SELECT COALESCE(bool_or(me.archived_at IS NULL AND EXISTS (
+                    SELECT 1 FROM org_role_effective_capabilities vo
+                     WHERE vo.role_id = me.role_id AND vo.capability = 'recordings.view_others'
+                       AND vo.org_decision = 'allow')), false) AS org_admin,
+                COALESCE(bool_or(me.archived_at IS NULL), false) AS active_member,
+                COALESCE(bool_or(me.archived_at IS NOT NULL), false) AS archived_member
+           FROM org_members me JOIN org_members o ON o.org_id = me.org_id
+          WHERE me.user_id = {viewer} AND o.user_id = {subject}"
+    )
+}
+
 /// A organização do autor a mostrar a quem pede: de entre as organizações de
 /// `subject`, a que `viewer` também partilha como membro ACTIVO — e, se não
 /// partilhar nenhuma, a mais antiga. Sub-consulta de uma linha (`id`, `name`),
