@@ -29,12 +29,15 @@ use axum::{
     Json,
 };
 use delonix_meet_application::{
-    role::RoleService, role_admin::RoleAdminService, role_conflict::RoleConflictService,
+    role::RoleService,
+    role_admin::RoleAdminService,
+    role_assignment::{AssignmentGuard, RoleAssignmentService},
+    role_conflict::RoleConflictService,
     segregation::SegregationService,
 };
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::identity::authorization::{
-    self as authz, Capability, ResourceScope, RoleSet, Subject, SystemRole,
+    self as authz, Capability, ResourceScope, RoleSet, Subject,
 };
 use delonix_meet_domain::identity::role::RoleRepository;
 use delonix_meet_domain::identity::role_conflict::RoleGrants;
@@ -43,7 +46,7 @@ use delonix_meet_facade::role::{
     AssignRoleReq, CapabilityCatalog, CapabilityItem, CreateRoleReq, DeleteRoleQuery,
     DuplicateRoleReq, EvaluationItem, EvaluationReq, EvaluationResult, LimitDto, LimitsReq,
     MatrixQuery, MatrixRole, MatrixRow, MyCapabilities, MyCapability, OdooSyncDto,
-    PermissionMatrix, PutCapabilitiesReq, Role, RoleAssignment, RoleCapabilities,
+    PermissionMatrix, PutCapabilitiesReq, Role, RoleAssignment, RoleAssignments, RoleCapabilities,
     RoleCapabilityRow, RoleLimitsDto, RolePage, RoleRef, RoleScopeDto, RoleWithWarnings, Roles,
     RolesAdmin, ScopeReq, SodWarning, UpdateRoleReq,
 };
@@ -135,21 +138,6 @@ pub(crate) async fn ensure_can_assign(
     Ok(())
 }
 
-pub(crate) async fn ensure_can_assign_system(
-    state: &AppState,
-    org_id: Uuid,
-    actor: Uuid,
-    role: SystemRole,
-) -> Result<(), ApiError> {
-    let role_id: Uuid =
-        sqlx::query_scalar("SELECT id FROM org_roles WHERE org_id = $1 AND system_key = $2")
-            .bind(org_id)
-            .bind(role.key())
-            .fetch_one(&state.db)
-            .await?;
-    ensure_can_assign(state, org_id, actor, role_id).await
-}
-
 async fn require_roles(
     state: &AppState,
     org_id: Uuid,
@@ -163,14 +151,6 @@ async fn require_roles(
         ResourceScope::Organization,
     )
     .await
-}
-
-// ---------------------------------------------------------------------------
-//  DTOs
-// ---------------------------------------------------------------------------
-
-fn audit_json(v: serde_json::Value) -> String {
-    v.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -624,52 +604,32 @@ pub async fn assign_role(
     Path((org_id, user_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<AssignRoleReq>,
 ) -> Result<Json<RoleAssignment>, ApiError> {
-    let (changed, name) =
-        assign_role_as(&state, org_id, auth.user_id, user_id, req.role_id).await?;
-    Ok(Json(RoleAssignment {
-        user_id,
-        role_id: req.role_id,
-        role_name: name,
-        changed,
-    }))
+    let done = assign_role_as(&state, org_id, auth.user_id, user_id, req.role_id).await?;
+    Ok(Json(done))
 }
 
 /// Caminho único de atribuição manual (usado também pelas acções em massa).
 pub(crate) async fn assign_role_as(
-    state: &AppState,
+    state: &Arc<AppState>,
     org_id: Uuid,
     actor: Uuid,
     user_id: Uuid,
     role_id: Uuid,
-) -> Result<(bool, String), ApiError> {
+) -> Result<RoleAssignment, ApiError> {
     let target = crate::org::member_subject(&state.db, org_id, user_id).await?;
     // O âmbito é o da pessoa-alvo; um estranho à org responde como membro inexistente.
     require_accounts_over(state, org_id, actor, target.and_then(|t| t.1)).await?;
-    let Some((before_role, _)) = target else {
-        return Err(DomainError::not_found("member.not_found").into());
+    let service = RoleAssignmentService {
+        guard: AssignmentGuard {
+            roles: PgRoles::new(state.db.clone()),
+            holders: crate::org::PgRoleHolders(state.clone()),
+        },
+        assigner: crate::org::ManualAssignment(state.db.clone()),
+        audit: AuditTrail::new(state.db.clone()),
     };
-    ensure_can_assign(state, org_id, actor, role_id).await?;
-    let mut tx = state.db.begin().await?;
-    let changed =
-        crate::org::set_member_role_tx(&mut tx, org_id, user_id, role_id, "manual").await?;
-    tx.commit()
-        .await
-        .map_err(crate::org::map_member_write_error)?;
-    let set = load_role_set_db(state, org_id).await?;
-    let name = set.get(role_id).map(|r| r.name.clone()).unwrap_or_default();
-    if changed {
-        crate::audit::log(
-            &state.db,
-            Some(org_id),
-            actor,
-            "member.role_changed",
-            &audit_json(serde_json::json!({"user_id": user_id,
-                "before": {"role_id": before_role, "role_name": set.get(before_role).map(|r| r.name.clone())},
-                "after": {"role_id": role_id, "role_name": name}})),
-        )
-        .await;
-    }
-    Ok((changed, name))
+    let caller = Caller::verified(actor, org_id);
+    let cmd = AssignRoleReq { role_id };
+    Ok(service.assign(&caller, user_id, cmd).await?)
 }
 
 // ---------------------------------------------------------------------------
