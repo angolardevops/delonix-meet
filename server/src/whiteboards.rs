@@ -15,18 +15,17 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use base64::{engine::general_purpose, Engine};
-use chrono::{DateTime, Utc};
-use delonix_meet_core::crypto;
-use delonix_meet_domain::content::whiteboard as rules;
-use serde::{Deserialize, Serialize};
+use delonix_meet_application::whiteboard_library::WhiteboardService;
+use delonix_meet_core::{crypto, DomainError};
+use delonix_meet_domain::content::{whiteboard as rules, whiteboard_library::Standing};
+use delonix_meet_facade::whiteboard_library::Whiteboards;
+pub use delonix_meet_facade::whiteboard_library::{SaveReq, ShareReq, SignedUrl, WhiteboardMeta};
+use delonix_meet_store::content::whiteboard_library::PgWhiteboards;
+use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, org::orgs_of_user, AppState};
-
-/// PNG máximo aceite (evita abusos): 8 MB.
-const MAX_PNG_BYTES: usize = 8 * 1024 * 1024;
+use crate::{auth::AuthUser, error::ApiError, AppState};
 
 /// Imagem PNG em bruto (só para o spec).
 #[derive(utoipa::ToSchema)]
@@ -41,65 +40,6 @@ pub struct PngBytes(Vec<u8>);
     components(schemas(WhiteboardMeta, SaveReq, ShareReq, SignedUrl))
 )]
 pub struct ApiDoc;
-
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct WhiteboardMeta {
-    pub id: Uuid,
-    pub title: String,
-    pub room_code: String,
-    pub is_public: bool,
-    /// Token do link público; string vazia enquanto `is_public = false`.
-    pub share_token: String,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-#[schema(as = WhiteboardSaveReq)]
-pub struct SaveReq {
-    /// Truncado a 120 caracteres; vazio = «Quadro sem título».
-    #[serde(default)]
-    pub title: String,
-    /// Truncado a 64 caracteres. Não é verificado.
-    #[serde(default)]
-    pub room_code: String,
-    /// PNG em base64 (com ou sem prefixo `data:image/png;base64,`).
-    pub png_base64: String,
-}
-
-const PNG_MAGIC: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-
-fn decode_png(s: &str) -> Result<Vec<u8>, ApiError> {
-    let raw = s.split(',').next_back().unwrap_or(s).trim();
-    // Rejeita ANTES de descodificar (evita alocar ~500MB só para rejeitar).
-    if raw.len() > MAX_PNG_BYTES * 4 / 3 + 4 {
-        return Err(ApiError::BadRequest(
-            "tamanho do quadro fora do limite".into(),
-        ));
-    }
-    let bytes = general_purpose::STANDARD
-        .decode(raw)
-        .map_err(|_| ApiError::BadRequest("PNG inválido".into()))?;
-    if bytes.len() > MAX_PNG_BYTES {
-        return Err(ApiError::BadRequest(
-            "tamanho do quadro fora do limite".into(),
-        ));
-    }
-    // Valida a assinatura PNG (impede guardar bytes arbitrários servidos como image/png).
-    if !bytes.starts_with(PNG_MAGIC) {
-        return Err(ApiError::BadRequest(
-            "o conteúdo não é um PNG válido".into(),
-        ));
-    }
-    Ok(bytes)
-}
-
-/// Não expõe o token de partilha enquanto o quadro não for público.
-fn mask_token(mut m: WhiteboardMeta) -> WhiteboardMeta {
-    if !m.is_public {
-        m.share_token = String::new();
-    }
-    m
-}
 
 /// Guarda um quadro na biblioteca da organização do utilizador (a primeira,
 /// se tiver várias). PNG até 8 MiB, validado pela assinatura.
@@ -119,29 +59,7 @@ pub async fn save(
     auth: AuthUser,
     Json(req): Json<SaveReq>,
 ) -> Result<Json<WhiteboardMeta>, ApiError> {
-    let org_id = *orgs_of_user(&state, auth.user_id)
-        .await
-        .first()
-        .ok_or(ApiError::BadRequest("utilizador sem organização".into()))?;
-    let png = decode_png(&req.png_base64)?;
-    let title = if req.title.trim().is_empty() {
-        "Quadro sem título".to_string()
-    } else {
-        req.title.trim().chars().take(120).collect()
-    };
-    let meta: WhiteboardMeta = sqlx::query_as(
-        "INSERT INTO whiteboards (org_id, owner_id, title, room_code, png)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, title, room_code, is_public, share_token, created_at",
-    )
-    .bind(org_id)
-    .bind(auth.user_id)
-    .bind(title)
-    .bind(req.room_code.chars().take(64).collect::<String>())
-    .bind(png)
-    .fetch_one(&state.db)
-    .await?;
-    Ok(Json(mask_token(meta)))
+    Ok(Json(service(&state).save(auth.user_id, req).await?))
 }
 
 /// Lista os quadros das organizações a que o utilizador pertence (máx. 200,
@@ -165,18 +83,7 @@ pub async fn list(
         let page = crate::search::list_whiteboards(&state, auth.user_id, &params).await?;
         return Ok(Json(page).into_response());
     }
-    let orgs = orgs_of_user(&state, auth.user_id).await;
-    if orgs.is_empty() {
-        return Ok(Json(Vec::<WhiteboardMeta>::new()).into_response());
-    }
-    let items: Vec<WhiteboardMeta> = sqlx::query_as(
-        "SELECT id, title, room_code, is_public, share_token, created_at
-         FROM whiteboards WHERE org_id = ANY($1) ORDER BY created_at DESC LIMIT 200",
-    )
-    .bind(&orgs)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(items.into_iter().map(mask_token).collect::<Vec<_>>()).into_response())
+    Ok(Json(service(&state).all(auth.user_id).await?).into_response())
 }
 
 /// Metadados de um quadro (sem a imagem).
@@ -195,16 +102,7 @@ pub async fn get_one(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<WhiteboardMeta>, ApiError> {
-    let orgs = orgs_of_user(&state, auth.user_id).await;
-    let item: Option<WhiteboardMeta> = sqlx::query_as(
-        "SELECT id, title, room_code, is_public, share_token, created_at
-         FROM whiteboards WHERE id = $1 AND org_id = ANY($2)",
-    )
-    .bind(id)
-    .bind(&orgs)
-    .fetch_optional(&state.db)
-    .await?;
-    Ok(Json(mask_token(item.ok_or(ApiError::NotFound)?)))
+    Ok(Json(service(&state).one(auth.user_id, id).await?))
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -216,24 +114,31 @@ pub struct PngQuery {
     pub sig: Option<String>,
 }
 
-/// A subchave dos URLs assinados, derivada do segredo do servidor.
-fn signing_key(state: &AppState) -> [u8; 32] {
-    crypto::derive_key(&state.config.jwt_secret, rules::KEY_PURPOSE)
+/// `org.rs` continua a decidir quem pertence e quem administra.
+struct OrgStanding<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl Standing for OrgStanding<'_> {
+    async fn orgs_of(&self, user_id: Uuid) -> Result<Vec<Uuid>, DomainError> {
+        Ok(crate::org::orgs_of_user(self.0, user_id).await)
+    }
+
+    async fn role_in(&self, org_id: Uuid, user_id: Uuid) -> Result<Option<String>, DomainError> {
+        let role = crate::org::role_in_org(self.0, org_id, user_id).await;
+        role.map_err(crate::sessions::to_domain)
+    }
+
+    async fn administers(&self, org_id: Uuid, user_id: Uuid) -> Result<bool, DomainError> {
+        let allowed = crate::org::require_admin_pub(self.0, org_id, user_id).await;
+        Ok(allowed.is_ok())
+    }
 }
 
-/// O PNG do quadro, se quem pede o puder ver (membro activo da org
-/// dona). Inexistente e alheio dão o mesmo `404`.
-async fn viewable_png(state: &AppState, id: Uuid, user_id: Uuid) -> Result<Vec<u8>, ApiError> {
-    let orgs = orgs_of_user(state, user_id).await;
-    let row: Option<(Vec<u8>, Uuid)> =
-        sqlx::query_as("SELECT png, org_id FROM whiteboards WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?;
-    match row {
-        Some((png, org)) if orgs.contains(&org) => Ok(png),
-        // Quadro de outra organização: não se confirma que existe.
-        _ => Err(ApiError::NotFound),
+fn service(state: &AppState) -> WhiteboardService<PgWhiteboards, OrgStanding<'_>> {
+    WhiteboardService {
+        boards: PgWhiteboards(state.db.clone()),
+        standing: OrgStanding(state),
+        signing_key: crypto::derive_key(&state.config.jwt_secret, rules::KEY_PURPOSE),
     }
 }
 
@@ -262,21 +167,9 @@ pub async fn png(
     Query(q): Query<PngQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     if q.sig.is_some() || q.exp.is_some() {
-        let id = Uuid::parse_str(&id).map_err(|_| ApiError::NotFound)?;
-        let valid = match (q.exp.as_deref(), q.sig.as_deref()) {
-            (Some(exp), Some(sig)) => {
-                rules::verify(&signing_key(&state), id, exp, sig, Utc::now().timestamp())
-            }
-            _ => false,
-        };
-        if !valid {
-            return Err(ApiError::NotFound);
-        }
-        let png: Option<Vec<u8>> = sqlx::query_scalar("SELECT png FROM whiteboards WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&state.db)
+        let png = service(&state)
+            .signed_image(&id, q.exp.as_deref(), q.sig.as_deref())
             .await?;
-        let png = png.ok_or(ApiError::NotFound)?;
         return Ok((
             [
                 (header::CONTENT_TYPE, "image/png"),
@@ -292,17 +185,8 @@ pub async fn png(
     let auth = auth?;
     let id =
         Uuid::parse_str(&id).map_err(|_| ApiError::BadRequest("id de quadro inválido".into()))?;
-    let png = viewable_png(&state, id, auth.user_id).await?;
+    let png = service(&state).image(auth.user_id, id).await?;
     Ok(([(header::CONTENT_TYPE, "image/png")], png).into_response())
-}
-
-/// URL assinado do PNG.
-#[derive(Serialize, utoipa::ToSchema)]
-#[schema(as = WhiteboardSignedUrl)]
-pub struct SignedUrl {
-    /// Caminho relativo (`/api/whiteboards/{id}/image?exp=…&sig=…`), carregável sem sessão.
-    pub url: String,
-    pub expires_at: DateTime<Utc>,
 }
 
 /// Método personalizado: emite um URL assinado do PNG, válido 15 minutos, para
@@ -322,19 +206,7 @@ pub async fn signed_url(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<SignedUrl>, ApiError> {
-    let orgs = orgs_of_user(&state, auth.user_id).await;
-    let org: Option<Uuid> = sqlx::query_scalar("SELECT org_id FROM whiteboards WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?;
-    if !org.is_some_and(|o| orgs.contains(&o)) {
-        return Err(ApiError::NotFound);
-    }
-    let exp = rules::expiry_from(Utc::now().timestamp());
-    Ok(Json(SignedUrl {
-        url: rules::signed_path(&signing_key(&state), id, exp),
-        expires_at: DateTime::from_timestamp(exp, 0).ok_or_else(|| ApiError::internal("prazo"))?,
-    }))
+    Ok(Json(service(&state).signed_url(auth.user_id, id).await?))
 }
 
 /// Apaga um quadro — dono ou admin da org.
@@ -354,34 +226,8 @@ pub async fn delete(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let row: (Uuid, Uuid) =
-        sqlx::query_as("SELECT owner_id, org_id FROM whiteboards WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or(ApiError::NotFound)?;
-    // Fora da organização do quadro (ou arquivado nela) não existe: 404.
-    let role = crate::org::role_in_org(&state, row.1, auth.user_id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    if row.0 != auth.user_id && role != "admin" {
-        return Err(
-            delonix_meet_core::DomainError::forbidden("whiteboard.not_manager")
-                .with_message("só o dono do quadro ou um administrador da organização o apaga")
-                .into(),
-        );
-    }
-    sqlx::query("DELETE FROM whiteboards WHERE id = $1")
-        .bind(id)
-        .execute(&state.db)
-        .await?;
+    service(&state).delete(auth.user_id, id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-#[schema(as = WhiteboardShareReq)]
-pub struct ShareReq {
-    pub public: bool,
 }
 
 /// Ativa/desativa a partilha por link público. Dono ou admin.
@@ -404,30 +250,8 @@ pub async fn set_share(
     Path(id): Path<Uuid>,
     Json(req): Json<ShareReq>,
 ) -> Result<Json<WhiteboardMeta>, ApiError> {
-    let row: (Uuid, Uuid) =
-        sqlx::query_as("SELECT owner_id, org_id FROM whiteboards WHERE id = $1")
-            .bind(id)
-            .fetch_one(&state.db)
-            .await?;
-    let is_owner = row.0 == auth.user_id;
-    let is_admin = crate::org::require_admin_pub(&state, row.1, auth.user_id)
-        .await
-        .is_ok();
-    if !is_owner && !is_admin {
-        return Err(ApiError::Forbidden);
-    }
-    // Ao desativar a partilha, roda o token (o link antigo deixa de funcionar).
-    let meta: WhiteboardMeta = sqlx::query_as(
-        "UPDATE whiteboards SET is_public = $1,
-             share_token = CASE WHEN $1 THEN share_token ELSE encode(gen_random_bytes(12), 'hex') END
-         WHERE id = $2
-         RETURNING id, title, room_code, is_public, share_token, created_at",
-    )
-    .bind(req.public)
-    .bind(id)
-    .fetch_one(&state.db)
-    .await?;
-    Ok(Json(mask_token(meta)))
+    let service = service(&state);
+    Ok(Json(service.set_public(auth.user_id, id, req).await?))
 }
 
 /// Vista pública só-leitura por token — sem autenticação, se `is_public`.
@@ -443,15 +267,8 @@ pub async fn shared_png(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let row: (Vec<u8>, bool) =
-        sqlx::query_as("SELECT png, is_public FROM whiteboards WHERE share_token = $1")
-            .bind(token)
-            .fetch_one(&state.db)
-            .await?;
-    if !row.1 {
-        return Err(ApiError::NotFound);
-    }
-    Ok(([(header::CONTENT_TYPE, "image/png")], row.0))
+    let png = service(&state).public_image(&token).await?;
+    Ok(([(header::CONTENT_TYPE, "image/png")], png))
 }
 
 /// Os quadros de uma página de pesquisa, pelos ids e na ordem pedida; só dos
@@ -461,16 +278,5 @@ pub(crate) async fn metas_by_ids(
     user_id: Uuid,
     ids: &[Uuid],
 ) -> Result<Vec<WhiteboardMeta>, ApiError> {
-    let orgs = orgs_of_user(state, user_id).await;
-    let rows: Vec<WhiteboardMeta> = sqlx::query_as(
-        "SELECT id, title, room_code, is_public, share_token, created_at
-           FROM whiteboards WHERE org_id = ANY($1) AND id = ANY($2)",
-    )
-    .bind(&orgs)
-    .bind(ids)
-    .fetch_all(&state.db)
-    .await?;
-    let mut by_id: std::collections::HashMap<Uuid, WhiteboardMeta> =
-        rows.into_iter().map(|m| (m.id, mask_token(m))).collect();
-    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+    Ok(service(state).pick(user_id, ids).await?)
 }
