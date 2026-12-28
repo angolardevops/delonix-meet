@@ -409,11 +409,13 @@ export interface ParticipantConflict {
   user_id: string
   username: string
   meeting_id: string
+  /** Vazio quando não participas nessa reunião. */
   meeting_title: string
   starts_at: string
 }
 export interface RoomConflict {
   meeting_id: string
+  /** Vazio quando não participas nessa reunião. */
   meeting_title: string
   starts_at: string
 }
