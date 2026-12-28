@@ -67,6 +67,7 @@ pub mod sso_settings;
 pub mod stats;
 pub mod structure;
 pub mod tenant;
+pub mod transcription;
 pub mod tv_channel;
 pub mod webhooks;
 pub mod whiteboard_library;

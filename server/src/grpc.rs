@@ -2,7 +2,7 @@
 //! ingress (`GRPC_BIND_ADDR`), com mTLS.
 //!
 //! Os serviços são adaptadores finos: convertem mensagens e chamam as MESMAS
-//! funções que o HTTP (`voice::validate_pin`, `transcription::claim`, …). Uma
+//! funções que o HTTP (`voice::validate_pin`, `transcription::jobs`, …). Uma
 //! regra nunca tem uma segunda implementação aqui.
 //!
 //! Não há gRPC para o browser (ADR-0004 §4).
@@ -140,16 +140,17 @@ impl TranscriptionService for Transcription {
         req: Request<ClaimJobRequest>,
     ) -> Result<Response<ClaimJobResponse>, Status> {
         let r = req.into_inner();
-        let job = crate::transcription::claim(&self.state, &r.worker_id, r.lease_seconds)
+        let job = crate::transcription::jobs(&self.state)
+            .claim(&r.worker_id, r.lease_seconds)
             .await
-            .map_err(status_from)?;
+            .map_err(|e| status_from(e.into()))?;
         Ok(Response::new(ClaimJobResponse {
             job: job.map(|j| TranscriptionJob {
                 recording_id: j.recording_id.to_string(),
+                media_file: j.media_file(),
                 lease_token: j.lease_token,
-                media_file: j.media_file,
                 room_code: j.room_code,
-                lease_expires_unix: j.lease_expires_unix,
+                lease_expires_unix: j.lease_expires_at.timestamp(),
                 attempt: j.attempt,
             }),
         }))
@@ -171,15 +172,16 @@ impl TranscriptionService for Transcription {
                 confidence: s.confidence,
             })
             .collect();
-        let delivery = crate::transcription::Delivery {
-            transcript: &r.transcript,
-            minutes: &r.minutes,
+        let delivery = delonix_meet_domain::content::transcription::Delivery {
+            transcript: r.transcript,
+            minutes: r.minutes,
             segments,
-            language: &r.language,
+            language: r.language,
         };
-        crate::transcription::complete(&self.state, id, &r.lease_token, delivery)
+        crate::transcription::jobs(&self.state)
+            .complete(id, &r.lease_token, delivery)
             .await
-            .map_err(status_from)?;
+            .map_err(|e| status_from(e.into()))?;
         Ok(Response::new(CompleteJobResponse {}))
     }
 
@@ -189,9 +191,10 @@ impl TranscriptionService for Transcription {
     ) -> Result<Response<FailJobResponse>, Status> {
         let r = req.into_inner();
         let id = parse_uuid("recording_id", &r.recording_id)?;
-        crate::transcription::fail(&self.state, id, &r.lease_token, &r.reason, r.retryable)
+        crate::transcription::jobs(&self.state)
+            .fail(id, &r.lease_token, &r.reason, r.retryable)
             .await
-            .map_err(status_from)?;
+            .map_err(|e| status_from(e.into()))?;
         Ok(Response::new(FailJobResponse {}))
     }
 }

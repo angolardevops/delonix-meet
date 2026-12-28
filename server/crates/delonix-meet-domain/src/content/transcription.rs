@@ -3,6 +3,13 @@
 
 use std::time::Duration;
 
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use delonix_meet_core::DomainError;
+use uuid::Uuid;
+
+use crate::scheduling::minutes::Redactor;
+
 /// Uma gravação que falha este número de vezes sai da fila: um ficheiro que
 /// rebenta o modelo não pode ocupar a GPU para sempre.
 pub const MAX_ATTEMPTS: i32 = 5;
@@ -94,6 +101,109 @@ pub fn sanitize_language(raw: &str) -> Option<String> {
     ok.then(|| t.to_string())
 }
 
+/// Uma gravação reservada por um worker.
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub recording_id: Uuid,
+    /// O segredo que só quem reservou conhece: entregar e desistir exigem-no.
+    pub lease_token: String,
+    pub lease_expires_at: DateTime<Utc>,
+    pub attempt: i32,
+    pub room_code: String,
+}
+
+impl Job {
+    pub fn media_file(&self) -> String {
+        format!("{}.webm", self.recording_id)
+    }
+}
+
+/// O que o worker entrega.
+#[derive(Debug, Clone, Default)]
+pub struct Delivery {
+    pub transcript: String,
+    pub minutes: String,
+    /// Vazio num worker que só entrega o texto (versão anterior do contrato).
+    pub segments: Vec<Segment>,
+    /// Língua detectada; vazia = desconhecida.
+    pub language: String,
+}
+
+/// A transcrição pronta a guardar: censurada e limpa.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Transcript {
+    pub text: String,
+    pub minutes: String,
+    pub segments: Vec<Segment>,
+    pub language: Option<String>,
+    pub confidence: Option<f32>,
+}
+
+impl Transcript {
+    /// DLP antes de qualquer byte chegar à base (e daí ao LLM da acta ou a um
+    /// webhook): cartões, NIF, chaves de API. Nos segmentos também: são o mesmo
+    /// texto, e é deles que saem as legendas.
+    ///
+    /// Censura ANTES de limpar: [`sanitize_segments`] corta o texto, e um padrão
+    /// que atravesse o corte deixava de bater certo depois de partido ao meio.
+    pub fn from_delivery(delivery: Delivery, dlp: &impl Redactor) -> Self {
+        let censored = delivery.segments.into_iter().map(|s| Segment {
+            text: dlp.redact(&s.text),
+            ..s
+        });
+        let segments = sanitize_segments(censored.collect());
+        Self {
+            text: dlp.redact(&delivery.transcript),
+            minutes: dlp.redact(&delivery.minutes),
+            confidence: mean_confidence(&segments),
+            language: sanitize_language(&delivery.language),
+            segments,
+        }
+    }
+}
+
+pub fn lease_lost() -> DomainError {
+    DomainError::precondition(
+        "transcription.lease_lost",
+        "a reserva expirou ou pertence a outro worker",
+    )
+}
+
+#[async_trait]
+pub trait TranscriptionQueue: Send + Sync {
+    /// Reserva a gravação pronta mais antiga ainda por transcrever, ou uma cuja
+    /// reserva expirou. Dois workers nunca levam a mesma.
+    async fn claim(&self, lease: Duration) -> Result<Option<Job>, DomainError>;
+    /// Guarda a transcrição, e a acta da reunião ligada se ainda não tinha
+    /// transcrição. `false` = a reserva já não está em vigor e nada se escreveu.
+    async fn complete(
+        &self,
+        recording_id: Uuid,
+        lease_token: &str,
+        transcript: &Transcript,
+    ) -> Result<bool, DomainError>;
+    /// Quantas tentativas já se contaram, a quem tem a reserva.
+    async fn attempts(
+        &self,
+        recording_id: Uuid,
+        lease_token: &str,
+    ) -> Result<Option<i32>, DomainError>;
+    /// Larga a reserva: volta à fila (`retry`) ou sai dela de vez.
+    async fn release(
+        &self,
+        recording_id: Uuid,
+        lease_token: &str,
+        reason: &str,
+        retry: bool,
+    ) -> Result<(), DomainError>;
+}
+
+/// Avisa quem gravou de que a transcrição está pronta.
+#[async_trait]
+pub trait TranscriptionReady: Send + Sync {
+    async fn announce(&self, recording_id: Uuid);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,6 +235,32 @@ mod tests {
         assert_eq!(s[1].text, "segundo");
         assert_eq!(mean_confidence(&s), Some(0.8));
         assert_eq!(mean_confidence(&[]), None);
+    }
+
+    struct Hide(String);
+    impl Redactor for Hide {
+        fn redact(&self, text: &str) -> String {
+            text.replace(&self.0, "[x]")
+        }
+    }
+
+    /// Um segredo que atravessa o corte dos segmentos sai inteiro: se se cortasse
+    /// primeiro, a parte de cá ficava guardada.
+    #[test]
+    fn a_secret_across_the_cut_is_still_removed() {
+        let lead = "a".repeat(MAX_SEGMENT_CHARS - 3);
+        let delivery = Delivery {
+            transcript: "chave SEGREDO".into(),
+            minutes: "SEGREDO".into(),
+            segments: vec![seg(0, 1, &format!("{lead}SEGREDO"), Some(0.5))],
+            language: "pt".into(),
+        };
+        let t = Transcript::from_delivery(delivery, &Hide("SEGREDO".into()));
+        assert_eq!(t.text, "chave [x]");
+        assert_eq!(t.minutes, "[x]");
+        assert_eq!(t.segments[0].text, format!("{lead}[x]"));
+        assert_eq!(t.confidence, Some(0.5));
+        assert_eq!(t.language.as_deref(), Some("pt"));
     }
 
     #[test]
