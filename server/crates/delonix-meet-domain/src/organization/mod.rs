@@ -1,5 +1,6 @@
 //! Contexto **organization**: organização, pertença, quotas, definições.
 
+pub mod department;
 pub mod directory;
 pub mod seats;
 pub mod slug;

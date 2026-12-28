@@ -3712,36 +3712,42 @@ impl DirectoryReader for PgDirectory<'_> {
     }
 }
 
-/// Pessoas por departamento (a coluna do ecrã e o «em uso» ao apagar).
-pub(crate) async fn department_member_counts(
-    db: &sqlx::PgPool,
-    org_id: Uuid,
-) -> Result<std::collections::HashMap<Uuid, i64>, ApiError> {
-    let rows: Vec<(Uuid, i64)> = sqlx::query_as(
-        "SELECT department_id, COUNT(*) FROM org_members
-          WHERE org_id = $1 AND archived_at IS NULL AND department_id IS NOT NULL
-          GROUP BY department_id",
-    )
-    .bind(org_id)
-    .fetch_all(db)
-    .await?;
-    Ok(rows.into_iter().collect())
-}
+/// A pertença vista pelos departamentos.
+pub(crate) struct DepartmentMembership;
 
-/// Tira o departamento a quem o tinha (apagar departamento).
-pub(crate) async fn clear_department_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    org_id: Uuid,
-    department_id: Uuid,
-) -> Result<u64, ApiError> {
-    Ok(sqlx::query(
-        "UPDATE org_members SET department_id = NULL WHERE org_id = $1 AND department_id = $2",
-    )
-    .bind(org_id)
-    .bind(department_id)
-    .execute(&mut **tx)
-    .await?
-    .rows_affected())
+#[async_trait::async_trait]
+impl delonix_meet_store::organization::department::DepartmentMembers for DepartmentMembership {
+    async fn counts(
+        &self,
+        db: &sqlx::PgPool,
+        org_id: Uuid,
+    ) -> sqlx::Result<std::collections::HashMap<Uuid, i64>> {
+        let rows: Vec<(Uuid, i64)> = sqlx::query_as(
+            "SELECT department_id, COUNT(*) FROM org_members
+              WHERE org_id = $1 AND archived_at IS NULL AND department_id IS NOT NULL
+              GROUP BY department_id",
+        )
+        .bind(org_id)
+        .fetch_all(db)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    async fn clear(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        org_id: Uuid,
+        department_id: Uuid,
+    ) -> sqlx::Result<u64> {
+        Ok(sqlx::query(
+            "UPDATE org_members SET department_id = NULL WHERE org_id = $1 AND department_id = $2",
+        )
+        .bind(org_id)
+        .bind(department_id)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected())
+    }
 }
 
 /// Pertença (qualquer estado) de um email nesta org: (user_id, activo, razão, papel, departamento).
