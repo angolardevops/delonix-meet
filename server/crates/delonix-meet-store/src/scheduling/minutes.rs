@@ -332,7 +332,7 @@ mod tests {
         let stale = format!("{SUMMARY_STALE_AFTER_SECS} seconds");
         assert!(QUEUE.ready_when.contains(&stale));
         for d in SUMMARY_RETRY.delays {
-            assert!((*d) < SUMMARY_STALE_AFTER_SECS);
+            assert!(*d < SUMMARY_STALE_AFTER_SECS);
         }
     }
 }
