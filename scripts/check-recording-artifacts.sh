@@ -22,7 +22,7 @@
 #
 #  O QUE SE MEDE, nos dois sentidos:
 #
-#   1. todo o literal de `server/src/**.rs` com forma de nome de ficheiro (um
+#   1. todo o literal de `server/src` e `server/crates` com forma de nome de ficheiro (um
 #      `{marcador}` e uma extensão) ou de pasta derivada (`tmp-`/`iso-`/
 #      `{ISO_PREFIX}`) está em `scripts/artefactos-de-gravacao.txt`;
 #   2. toda a linha dessa lista encontra o seu literal no código — é o
@@ -89,20 +89,27 @@ conta() { grep -c "$@" || true; }
 #  Os literais que o código constrói
 # ------------------------------------------------------------
 # Forma de nome de ficheiro: tem um `{marcador}` e acaba numa extensão curta.
-# Exclui-se o que não é um caminho: rotas (`/api/...`) e SQL (`SELECT`, `$1`).
+# Exclui-se o que não é um caminho: rotas (`/api/...`), SQL (`SELECT`, `$1`) e
+# endereços de correio.
+#
+# Lê também os crates (o código passa para lá, e um portão que ficasse no
+# monólito deixava de o ver) e o marcador vazio (`"{}.webm"`). De fora ficam os
+# dois sítios sem IO cujos `"{f}.nome"` são caminhos de CAMPOS de um documento:
+# a validação do estúdio e a linguagem de pesquisa.
+FONTES=(server/src server/crates --exclude-dir=studio --exclude-dir=query)
 literais_no_codigo() {
-    grep -rhoE '"[^"]*\{[a-zA-Z_]+\}[^"]*\.[a-z0-9]{2,6}"' --include='*.rs' server/src/ \
+    grep -rhoE '"[^"]*\{[a-zA-Z_]*\}[^"]*\.[a-z0-9]{2,6}"' --include='*.rs' "${FONTES[@]}" \
         | sed 's/^"//; s/"$//' \
-        | grep -vE '^/|SELECT |\$[0-9]'
+        | grep -vE '^/|SELECT |\$[0-9]|@'
     # E as pastas derivadas, que não têm extensão.
     grep -rhoE '"(tmp-|iso-)\{[a-zA-Z_]+\}"|"\{ISO_PREFIX\}\{[a-zA-Z_]+\}"' \
-        --include='*.rs' server/src/ \
+        --include='*.rs' "${FONTES[@]}" \
         | sed 's/^"//; s/"$//'
 }
 
 # Em que ficheiro(s) um literal aparece.
 ficheiros_de() {
-    grep -rlF "\"$1\"" --include='*.rs' server/src/ | sed 's|^server/||'
+    grep -rlF "\"$1\"" --include='*.rs' "${FONTES[@]}" | sed 's|^server/||'
 }
 
 mapfile -t CODIGO < <(literais_no_codigo | sort -u)
