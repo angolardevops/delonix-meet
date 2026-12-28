@@ -28,11 +28,13 @@ use delonix_meet_application::{
     entry_rules::EntryRulesService,
     import::ImportService,
     invitation::{InvitationEntryService, InvitationService},
+    password_reset::PasswordResetService,
     seats::{SeatService, DEFAULT_INACTIVE_DAYS},
     tenant::TenantService,
 };
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::identity::authorization::{Capability, Decision, ResourceScope};
+use delonix_meet_domain::identity::password_reset::{AccountGuard, ResetTarget};
 use delonix_meet_domain::organization::bulk::{MemberAdministration, MemberSnapshot};
 use delonix_meet_domain::organization::directory::NAMED_FILTERS;
 use delonix_meet_domain::organization::import::{KnownMember, KnownMembers};
@@ -51,6 +53,9 @@ use delonix_meet_facade::invitation::{
     AcceptInvitationReq, AcceptedInvitation, CreateInvitationReq, Invitation, InvitationEntry,
     InvitationPage, InvitationQuery, InvitationWithToken, Invitations,
 };
+use delonix_meet_facade::password_reset::{
+    AcceptPasswordResetReq, AcceptedPasswordReset, IssuedPasswordReset, PasswordResets,
+};
 use delonix_meet_facade::seats::{
     ReleaseSeatsReq, ReleaseSeatsResult, SeatSummary, Seats, SeatsQuery,
 };
@@ -59,6 +64,7 @@ use delonix_meet_facade::tenant::{
     SeatLimitReq, Tenants,
 };
 use delonix_meet_facade::Caller;
+use delonix_meet_store::identity::password_reset::PgPasswordResets;
 use delonix_meet_store::organization::{
     department::PgDepartments,
     entry_rules::PgEntryRules,
@@ -1188,35 +1194,58 @@ mod tests {
 //     seria sobrescrito no próximo login (a mesma razão que o `users.rs` dá
 //     para recusar a mudança pela própria pessoa).
 
-/// 24 h: é um token que alguém entrega à mão e que a pessoa usa no mesmo dia.
-const DEFAULT_RESET_HOURS: i64 = 24;
+/// As regras de conta que a reposição consulta; vivem onde já viviam.
+struct ResetGuard<'a>(&'a AppState);
 
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct IssuedPasswordReset {
-    pub id: Uuid,
-    pub user_id: Uuid,
-    pub expires_at: DateTime<Utc>,
-    /// Aparece **uma só vez**, nesta resposta. A base guarda só o hash.
-    pub token: String,
-    /// `manual`: quem emite entrega o token. Quando o correio existir
-    /// (D7), passa a poder ser `email`.
-    pub delivery_channel: &'static str,
+#[async_trait::async_trait]
+impl AccountGuard for ResetGuard<'_> {
+    async fn active_member(
+        &self,
+        org_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<ResetTarget>, DomainError> {
+        let subject = crate::org::member_subject(&self.0.db, org_id, user_id).await;
+        Ok(subject
+            .map_err(to_domain)?
+            .map(|(role_id, department_id)| ResetTarget {
+                role_id,
+                department_id,
+            }))
+    }
+
+    async fn ensure_can_assign(
+        &self,
+        org_id: Uuid,
+        actor: Uuid,
+        role_id: Uuid,
+    ) -> Result<(), DomainError> {
+        crate::roles::ensure_can_assign(self.0, org_id, actor, role_id)
+            .await
+            .map_err(to_domain)
+    }
+
+    async fn is_external(&self, user_id: Uuid) -> Result<bool, DomainError> {
+        crate::account::is_odoo_managed(self.0, user_id)
+            .await
+            .map_err(to_domain)
+    }
+
+    async fn end_all_sessions(&self, user_id: Uuid) -> Result<u64, DomainError> {
+        crate::sessions::revoke_all_except(self.0, user_id, None)
+            .await
+            .map_err(to_domain)
+    }
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct AcceptPasswordResetReq {
-    pub token: String,
-    pub password: String,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct AcceptedPasswordReset {
-    /// Sessões terminadas pela reposição. Todas: a pessoa entra de novo.
-    pub sessions_revoked: u64,
-}
-
-pub(crate) fn reset_token_hash(token: &str) -> String {
-    delonix_meet_core::crypto::sha256_hex(token.trim())
+fn password_resets(
+    state: &AppState,
+) -> PasswordResetService<PgPasswordResets<crate::account::OdooManaged>, ResetGuard<'_>, AuditTrail>
+{
+    PasswordResetService {
+        repository: PgPasswordResets::new(state.db.clone(), crate::account::OdooManaged),
+        guard: ResetGuard(state),
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
 /// Emite uma reposição de password para um membro da organização.
@@ -1237,72 +1266,12 @@ pub async fn issue_password_reset(
     auth: AuthUser,
     Path((org_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
-    let restricted = accounts_scope(&state, org_id, auth.user_id).await?;
-    let (role_id, department_id) = crate::org::member_subject(&state.db, org_id, user_id)
-        .await?
-        .ok_or_else(|| ApiError::from(DomainError::not_found("member.not_found")))?;
-    if restricted.is_some() && department_id != restricted {
-        return Err(outside_scope());
-    }
-    // Repor é tomar a conta: vale a mesma regra de nomeação (ADR-0008 §5).
-    crate::roles::ensure_can_assign(&state, org_id, auth.user_id, role_id).await?;
-    if crate::account::is_odoo_managed(&state, user_id).await? {
-        return Err(DomainError::conflict(
-            "account.managed_by_odoo",
-            "a password desta conta é a do Odoo: reponha-a no Odoo",
-        )
-        .into());
-    }
-
-    let token = delonix_meet_core::crypto::prefixed_token("dlxr_");
-    let hash = reset_token_hash(&token);
-    let prefix: String = token.chars().take(12).collect();
-    let expires_at = Utc::now() + chrono::Duration::hours(DEFAULT_RESET_HOURS);
-
-    let mut tx = state.db.begin().await?;
-    // Uma pendente por pessoa (índice parcial único): emitir outra REVOGA a
-    // anterior. Sem isto ficavam dois tokens válidos e revogar um não fechava
-    // o outro.
-    sqlx::query(
-        "UPDATE password_resets SET status = 'revoked' WHERE user_id = $1 AND status = 'pending'",
-    )
-    .bind(user_id)
-    .execute(&mut *tx)
-    .await?;
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO password_resets (user_id, org_id, token_hash, token_prefix, expires_at, issued_by)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
-    )
-    .bind(user_id)
-    .bind(org_id)
-    .bind(&hash)
-    .bind(&prefix)
-    .bind(expires_at)
-    .bind(auth.user_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "user.password_reset_issued",
-        &user_id.to_string(),
-    )
-    .await;
-
-    Ok((
-        StatusCode::CREATED,
-        Json(IssuedPasswordReset {
-            id,
-            user_id,
-            expires_at,
-            token,
-            delivery_channel: "manual",
-        }),
-    )
-        .into_response())
+    let within = accounts_scope(&state, org_id, auth.user_id).await?;
+    let caller = Caller::verified(auth.user_id, org_id);
+    let issued = password_resets(&state)
+        .issue(&caller, within, user_id)
+        .await?;
+    Ok((StatusCode::CREATED, Json(issued)).into_response())
 }
 
 /// Usa uma reposição de password. **Pública**: quem a usa está fora da conta.
@@ -1322,75 +1291,5 @@ pub async fn accept_password_reset(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AcceptPasswordResetReq>,
 ) -> Result<Json<AcceptedPasswordReset>, ApiError> {
-    // A MESMA política de password do registo e da mudança, num só sítio.
-    delonix_meet_domain::identity::validation::validate_password(&req.password)
-        .map_err(ApiError::BadRequest)?;
-
-    let hash = reset_token_hash(&req.token);
-    // Um 404 igual para token errado, usado, revogado e inexistente: distinguir
-    // dava um oráculo a quem adivinha.
-    let not_found = || ApiError::from(DomainError::not_found("password_reset.not_found"));
-
-    let mut tx = state.db.begin().await?;
-    // A busca É a comparação: a linha é encontrada PELO hash, que tem 256 bits
-    // imprevisíveis. Não se compara o hash outra vez — seria comparar um valor
-    // com ele próprio e fingir que isso é um controlo.
-    // `org_id` é `None` numa reposição pedida pela própria pessoa (E3, 0112):
-    // não age em nome de organização nenhuma.
-    let row: Option<(Uuid, Uuid, Option<Uuid>, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT id, user_id, org_id, expires_at FROM password_resets
-          WHERE token_hash = $1 AND status = 'pending' FOR UPDATE",
-    )
-    .bind(&hash)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let Some((id, user_id, org_id, expires_at)) = row else {
-        return Err(not_found());
-    };
-    if expires_at <= Utc::now() {
-        sqlx::query("UPDATE password_resets SET status = 'expired' WHERE id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        return Err(DomainError::precondition(
-            "password_reset.expired",
-            "a reposição expirou — peça outra",
-        )
-        .into());
-    }
-    // Reconfere o Odoo AGORA: a conta pode ter passado a ser gerida depois de
-    // a reposição ter sido emitida, e então este hash seria lixo. Vai pela
-    // transacção ABERTA: uma 2ª ligação à pool aqui esgotava-a.
-    if crate::account::is_odoo_managed_with(&mut *tx, user_id).await? {
-        return Err(DomainError::conflict(
-            "account.managed_by_odoo",
-            "a password desta conta é a do Odoo: reponha-a no Odoo",
-        )
-        .into());
-    }
-    let new_hash = crate::auth::hash_password(&req.password)?;
-    sqlx::query("UPDATE users SET password_hash = $1, password_changed_at = now() WHERE id = $2")
-        .bind(&new_hash)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE password_resets SET status = 'used', used_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-
-    // TODAS as sessões: quem repõe a password pode estar a recuperar de um
-    // acesso indevido, e deixar a sessão do intruso de pé esvaziava a reposição.
-    let sessions_revoked = crate::sessions::revoke_all_except(&state, user_id, None).await?;
-    crate::audit::log(
-        &state.db,
-        org_id,
-        user_id,
-        "user.password_reset_used",
-        &sessions_revoked.to_string(),
-    )
-    .await;
-    Ok(Json(AcceptedPasswordReset { sessions_revoked }))
+    Ok(Json(password_resets(&state).accept(req).await?))
 }
