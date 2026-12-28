@@ -135,6 +135,8 @@ pub use mail::{
     enabled as mail_enabled, enqueue as mail_enqueue, send_due as mail_send_due,
     sweep as mail_sweep, Outgoing as MailOutgoing, Purpose as MailPurpose,
 };
+/// A extensão diária das séries, exposta aos testes de integração.
+pub use meetings::extend_recurrence_horizon;
 pub use meetings::sweep_expired_seats;
 /// A varredura da quarentena, exposta aos testes de integração sem abrir o
 /// módulo inteiro (os handlers já não a chamam — ver `meetings::quarantine_sweep`).
