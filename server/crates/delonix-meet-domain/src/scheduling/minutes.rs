@@ -66,7 +66,8 @@ pub trait Redactor: Send + Sync {
 
 /// Tecto MÁXIMO que o `MOM_SUMMARY_TIMEOUT_SECS` pode pedir.
 ///
-/// Existe porque a margem «em execução» da fila é um LITERAL no SQL  e tem de cobrir qualquer tecto configurado: se o tecto
+/// Existe porque a margem «em execução» da fila é um LITERAL no SQL e
+/// tem de cobrir qualquer tecto configurado: se o tecto
 /// passasse a margem, um segundo worker reivindicava uma reunião cuja chamada
 /// ao Ollama ainda estava a correr — exactamente a corrida que a migração
 /// 0105 fechou.

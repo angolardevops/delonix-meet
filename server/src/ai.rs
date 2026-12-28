@@ -448,7 +448,7 @@ pub(crate) fn minutes_prompt(title: &str, transcript: &str, janela_chars: usize)
     // Janela de contexto: mantém o FIM da transcrição (decisões/ações tendem
     // a acontecer no fecho da reunião).
     // Defesa em profundidade (R231): a transcrição já entra censurada em
-    // `meetings::save_minutes` e em `transcription::complete`, mas o prompt é a
+    // `meetings::save_minutes` e na entrega da transcrição, mas o prompt é a
     // última porta antes de o texto sair do processo para o LLM. Censurar duas
     // vezes é barato; censurar zero vezes foi o que deixou um cartão de crédito
     // chegar ao Ollama.
