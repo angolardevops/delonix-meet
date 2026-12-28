@@ -43,6 +43,7 @@ pub mod profile;
 pub mod provisioning;
 pub mod quarantine;
 pub mod recording_notes;
+pub mod recording_public_link;
 pub mod recording_sharing;
 pub mod registration;
 pub mod role;
