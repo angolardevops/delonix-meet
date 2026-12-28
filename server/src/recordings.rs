@@ -281,65 +281,12 @@ async fn is_participant(state: &AppState, room_id: Uuid, user_id: Uuid) -> Resul
 
 // ---------- a regra de acesso, escrita uma vez ----------
 //
-// E é mesmo uma só: os predicados SQL que aqui viviam
-// (`sql_can_manage`/`sql_can_view`/`sql_direct_relation`) eram a SEGUNDA
-// derivação do acesso, e o único consumidor deles era o [`access`]. Faltava-lhes
-// a condição da S3 e por isso quem saía da organização do dono passava por eles
-// (R304). Saíram em vez de serem corrigidos: uma regra de acesso que existe em
-// dois sítios volta a divergir, e aqui não havia nada a pedi-la em SQL — nenhum
-// destes caminhos pagina, que é a razão por que a BIBLIOTECA tem os seus
-// (`LIBRARY_VISIBLE_*`, provados contra o domínio por
-// `library_scopes_agree_with_access_facts`).
-
-/// O que um pedido pode fazer a uma gravação.
-#[derive(Debug)]
-pub(crate) struct Access {
-    pub status: String,
-    pub duration_ms: Option<i64>,
-    pub can_manage: bool,
-}
-
-impl Access {
-    /// Escrever exige gerir. Quem só vê recebe 403 (já sabe que existe).
-    pub fn require_manage(&self) -> Result<(), ApiError> {
-        if self.can_manage {
-            Ok(())
-        } else {
-            Err(ApiError::Forbidden)
-        }
-    }
-
-    /// Recusa (`409`) o que só faz sentido sobre uma gravação com ficheiro:
-    /// `recording.processing` a compor, `recording.no_file` falhada. A mesma
-    /// regra e os mesmos códigos de partilhar e do link público.
-    pub fn require_file(&self) -> Result<(), ApiError> {
-        Ok(rules::require_file(rules::ProcessingFacts {
-            status: &self.status,
-            ..Default::default()
-        })?)
-    }
-}
-
-/// Resolve o acesso de `viewer` à gravação `id`. Quem não a pode ver recebe
-/// `404`: não se confirma a outra organização que o id existe.
-///
-/// Deriva do MESMO sítio que as rotas por id (`seen_item` → `AccessFacts`), e
-/// não de um predicado SQL próprio. Enquanto derivava do seu
-/// (`sql_can_view`/`sql_can_manage`/`sql_direct_relation`), faltava-lhe a
-/// condição da S3 que o `AccessFacts::departed` tem: quem saía da organização
-/// do dono recebia `200` em `/transcript`, `/participants` e `/captions`, e
-/// `204` em `POST /views`, da mesma gravação cujo `/details` já lhe respondia
-/// `404` (medido a 2026-10-05, escrito na R304). Uma gravação tem UMA regra de
-/// acesso; esta era a segunda porta.
-pub(crate) async fn access(state: &AppState, id: Uuid, viewer: Uuid) -> Result<Access, ApiError> {
-    let row = seen_item(state, id, viewer).await?;
-    let facts = row.facts();
-    Ok(Access {
-        status: row.status,
-        duration_ms: row.duration_ms,
-        can_manage: facts.can_manage(),
-    })
-}
+// Uma gravação tem UMA regra de acesso: `Entry::facts`, por
+// `recording_library::seen`. Houve aqui uma segunda derivação, em SQL, a que
+// faltava a condição da S3: quem saía da organização do dono lia por ela a
+// transcrição, os presentes e as legendas da mesma gravação cujo `/details` já
+// lhe respondia `404` (R304). Só a BIBLIOTECA tem predicados próprios, porque
+// pagina, e `library_scopes_agree_with_access_facts` prova-os contra o domínio.
 
 // ---------- recording.ready ----------
 
