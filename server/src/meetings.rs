@@ -8,14 +8,17 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
+use delonix_meet_application::agenda::AgendaService;
 use delonix_meet_application::meeting_reading::{invitee as invitee_dto, MeetingReadingService};
 use delonix_meet_domain::scheduling::calendar;
 pub(crate) use delonix_meet_domain::scheduling::calendar::Method as IcsMethod;
 use delonix_meet_domain::scheduling::meeting_reading::MeetingReader;
+use delonix_meet_facade::agenda::Agenda;
+pub use delonix_meet_facade::agenda::MeetingItem;
 use delonix_meet_facade::meeting_reading::{
     ExternalInvitee, InviteeResponse, MeetingMinutes, MeetingReading, RoomNotes,
 };
-use delonix_meet_store::scheduling::meeting_reading::PgMeetingReader;
+use delonix_meet_store::scheduling::{agenda::PgAgenda, meeting_reading::PgMeetingReader};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -123,44 +126,6 @@ pub const MEETING_COLUMNS: &str =
      room_code, started_at, created_at, room_ref, minutes, transcript, recurrence_freq, \
      recurrence_interval, recurrence_until, recurrence_count, recurrence_byday, \
      recurrence_parent_id, org_id";
-
-/// Reunião enriquecida para a UI do calendário.
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct MeetingItem {
-    pub id: Uuid,
-    pub owner_id: Uuid,
-    pub owner_name: String,
-    pub title: String,
-    pub description: String,
-    pub kind: String,
-    pub starts_at: DateTime<Utc>,
-    pub duration_min: i32,
-    pub room_code: Option<String>,
-    /// `null` enquanto o anfitrião não arrancar. A consola usa-o para saber se
-    /// mostra «entrar» ou a contagem até à hora (migração 0114).
-    pub started_at: Option<DateTime<Utc>>,
-    pub is_owner: bool,
-    pub minutes: String,
-    pub room_ref: Option<Uuid>,
-    pub room_name: Option<String>,
-    /// A minha resposta enquanto convidado: 'owner' | 'pending' | 'accepted' | 'declined' | 'tentative'.
-    pub my_status: String,
-    pub recurrence_freq: Option<String>,
-    pub recurrence_interval: i16,
-    pub recurrence_parent_id: Option<Uuid>,
-    /// `meeting` | `training` | `broadcast` | `hybrid` (migração 0059).
-    pub format: String,
-    pub waiting_room: bool,
-    pub auto_record: bool,
-    /// `2160p` | `1080p` | `720p` | `audio`.
-    pub record_quality: String,
-    /// Convidados (sem contar o anfitrião), qualquer que seja a resposta.
-    pub invitee_count: i64,
-    /// Sistema que criou a reunião, lido da referência externa
-    /// (`odoo:<bd>:calendar.event:<id>` → `odoo`; uma referência que não
-    /// declara sistema → `api`). `None` = criada no Meet.
-    pub external_source: Option<String>,
-}
 
 /// Opções de sessão de uma reunião (migração 0059).
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, utoipa::ToSchema)]
@@ -1174,6 +1139,12 @@ pub(crate) async fn register_and_ring(
     crate::presence::ring_users(state, owner_id, owner_name, targets, room_code, kind, title).await
 }
 
+fn agenda(state: &AppState) -> AgendaService<PgAgenda> {
+    AgendaService {
+        reader: PgAgenda::new(state.db.clone()),
+    }
+}
+
 /// Reuniões do utilizador: as que criou + aquelas para que foi convidado.
 #[utoipa::path(
     get, path = "/api/meetings", tag = "meetings",
@@ -1195,45 +1166,7 @@ pub async fn list(
         let page = crate::search::list_meetings(&state, auth.user_id, &params).await?;
         return Ok(Json(page).into_response());
     }
-    // Sem varredura da quarentena aqui: esta lista não lê `meet_quarantine`.
-    // Parte dos dois índices (`meetings_owner_idx`, `meeting_invitees_user_idx`)
-    // e só depois junta `meetings`: um `WHERE m.owner_id = $1 OR i.user_id IS NOT
-    // NULL` obriga a varrer a tabela inteira. O `UNION` tira o duplicado do dono
-    // que também é convidado.
-    let items: Vec<MeetingItem> = sqlx::query_as(
-        r#"
-        WITH mine AS (
-            SELECT id FROM meetings WHERE owner_id = $1
-            UNION
-            SELECT meeting_id FROM meeting_invitees WHERE user_id = $1
-        )
-        SELECT m.id, m.owner_id, u.username AS owner_name, m.title, m.description,
-               m.kind, m.starts_at, m.duration_min, m.room_code, m.started_at,
-               (m.owner_id = $1) AS is_owner, m.minutes,
-               m.room_ref, mr.name AS room_name,
-               CASE WHEN m.owner_id = $1 THEN 'owner' ELSE COALESCE(i.status, 'pending') END AS my_status,
-               m.recurrence_freq, m.recurrence_interval, m.recurrence_parent_id,
-               m.format, m.waiting_room, m.auto_record, m.record_quality,
-               (SELECT COUNT(*) FROM meeting_invitees ic WHERE ic.meeting_id = m.id) AS invitee_count,
-               -- Só o prefixo com forma de identificador (`odoo:…` → `odoo`); uma
-               -- referência que não declara sistema é `api`. A referência inteira
-               -- é da integração e nunca sai pela BFF.
-               CASE WHEN x.external_ref IS NULL THEN NULL
-                    WHEN x.external_ref ~ '^[A-Za-z0-9_-]{1,32}:'
-                    THEN lower(split_part(x.external_ref, ':', 1))
-                    ELSE 'api' END AS external_source
-        FROM mine
-        JOIN meetings m ON m.id = mine.id
-        JOIN users u ON u.id = m.owner_id
-        LEFT JOIN meeting_invitees i ON i.meeting_id = m.id AND i.user_id = $1
-        LEFT JOIN meeting_rooms mr ON mr.id = m.room_ref
-        LEFT JOIN meeting_external_refs x ON x.meeting_id = m.id
-        ORDER BY m.starts_at ASC
-        "#,
-    )
-    .bind(auth.user_id)
-    .fetch_all(&state.db)
-    .await?;
+    let items = agenda(&state).mine(auth.user_id).await?;
     Ok(Json(items).into_response())
 }
 
@@ -2918,25 +2851,6 @@ pub async fn ring_upcoming_meetings(state: &Arc<AppState>) {
     }
 }
 
-/// Uma reunião na forma da agenda, vista por `$1` — as mesmas colunas da
-/// listagem (`list`), para a forma da pesquisa (`search`) não divergir.
-const MEETING_ITEM_SELECT: &str = r#"
-SELECT m.id, m.owner_id, u.username AS owner_name, m.title, m.description,
-       m.kind, m.starts_at, m.duration_min, m.room_code, m.started_at,
-       (m.owner_id = $1) AS is_owner, m.minutes,
-       m.room_ref, mr.name AS room_name,
-       CASE WHEN m.owner_id = $1 THEN 'owner' ELSE COALESCE(i.status, 'pending') END AS my_status,
-       m.recurrence_freq, m.recurrence_interval, m.recurrence_parent_id,
-       m.format, m.waiting_room, m.auto_record, m.record_quality,
-       (SELECT COUNT(*) FROM meeting_invitees ic WHERE ic.meeting_id = m.id) AS invitee_count,
-       NULLIF(split_part(x.external_ref, ':', 1), '') AS external_source
-  FROM meetings m
-  JOIN users u ON u.id = m.owner_id
-  LEFT JOIN meeting_invitees i ON i.meeting_id = m.id AND i.user_id = $1
-  LEFT JOIN meeting_rooms mr ON mr.id = m.room_ref
-  LEFT JOIN meeting_external_refs x ON x.meeting_id = m.id
-"#;
-
 /// As reuniões de uma página de pesquisa, pelos ids e na ordem pedida. Volta
 /// a exigir dono ou convidado (defesa em profundidade).
 pub(crate) async fn items_by_ids(
@@ -2944,14 +2858,5 @@ pub(crate) async fn items_by_ids(
     user_id: Uuid,
     ids: &[Uuid],
 ) -> Result<Vec<MeetingItem>, ApiError> {
-    let rows: Vec<MeetingItem> = sqlx::query_as(&format!(
-        "{MEETING_ITEM_SELECT} WHERE m.id = ANY($2) AND (m.owner_id = $1 OR i.user_id IS NOT NULL)"
-    ))
-    .bind(user_id)
-    .bind(ids)
-    .fetch_all(&state.db)
-    .await?;
-    let mut by_id: std::collections::HashMap<Uuid, MeetingItem> =
-        rows.into_iter().map(|m| (m.id, m)).collect();
-    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+    Ok(agenda(state).pick(user_id, ids).await?)
 }
