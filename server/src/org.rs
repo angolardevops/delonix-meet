@@ -2481,6 +2481,10 @@ use delonix_meet_core::DomainError;
 use delonix_meet_domain::identity::authorization::{
     self as authz, Capability, Decision, ResourceScope, SystemRole,
 };
+use delonix_meet_domain::organization::directory::{
+    DirectoryBucket, DirectoryEntry, DirectoryFilter, DirectoryGrouping, DirectoryOrder,
+    DirectoryPosition, DirectoryReader, DirectoryTotals, RepositoryError,
+};
 
 /// O utilizador de serviço que «possui» as orgs provisionadas. Nunca é dono,
 /// nunca ocupa lugar, nunca é atribuível (ADR-0008 §3).
@@ -3510,49 +3514,6 @@ pub(crate) async fn odoo_group_sync_counts(
 //  regra da catraca; o módulo `directory` monta os pedidos e as respostas.
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Uma linha do directório: um membro (activo ou suspenso) ou um convite pendente.
-#[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct DirectoryEntry {
-    /// `member` | `invitation`.
-    pub kind: String,
-    /// `user_id` num membro, `invitation_id` num convite.
-    pub id: Uuid,
-    pub user_id: Option<Uuid>,
-    pub invitation_id: Option<Uuid>,
-    pub name: String,
-    pub email: String,
-    pub role_id: Uuid,
-    pub role_name: String,
-    pub role_key: Option<String>,
-    pub department_id: Option<Uuid>,
-    pub department_name: Option<String>,
-    /// `odoo_sso` | `invitation` | `code` | `registration` | `sso` | `api` | `manual`.
-    pub origin: String,
-    /// `active` | `invited` | `suspended`.
-    pub status: String,
-    /// Razão da suspensão (`suspended` | `inactive` | `guest_expired`), só em `suspended`.
-    pub suspension_reason: Option<String>,
-    pub last_access_at: Option<DateTime<Utc>>,
-    /// Convite: quando expira. Convidado externo activo: quando o acesso expira.
-    pub expires_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-}
-
-/// Filtros já validados pelo módulo `directory`.
-#[derive(Debug, Default, Clone)]
-pub(crate) struct DirectoryFilter {
-    pub terms: Vec<String>,
-    pub statuses: Vec<String>,
-    pub origins: Vec<String>,
-    /// Sem entrar há pelo menos N dias (inclui nunca).
-    pub inactive_days: Option<i32>,
-    pub never_signed_in: bool,
-    pub external_only: bool,
-    pub without_department: bool,
-    pub department_id: Option<Uuid>,
-    pub role_id: Option<Uuid>,
-}
-
 /// O CTE com todas as linhas do directório de `$1`. `$2` = email do serviço.
 const DIRECTORY_CTE: &str = "WITH entries AS (
     SELECT 'member'::text AS kind, m.user_id AS id, m.user_id AS user_id, NULL::uuid AS invitation_id,
@@ -3615,72 +3576,89 @@ macro_rules! bind_directory {
     };
 }
 
-/// Ordem da lista do directório.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DirectoryOrder {
-    NameAsc,
-    NameDesc,
-    LastAccessDesc,
-    LastAccessAsc,
+fn directory_entry(row: &sqlx::postgres::PgRow) -> sqlx::Result<DirectoryEntry> {
+    use sqlx::Row;
+    Ok(DirectoryEntry {
+        kind: row.try_get("kind")?,
+        id: row.try_get("id")?,
+        user_id: row.try_get("user_id")?,
+        invitation_id: row.try_get("invitation_id")?,
+        name: row.try_get("name")?,
+        email: row.try_get("email")?,
+        role_id: row.try_get("role_id")?,
+        role_name: row.try_get("role_name")?,
+        role_key: row.try_get("role_key")?,
+        department_id: row.try_get("department_id")?,
+        department_name: row.try_get("department_name")?,
+        origin: row.try_get("origin")?,
+        status: row.try_get("status")?,
+        suspension_reason: row.try_get("suspension_reason")?,
+        last_access_at: row.try_get("last_access_at")?,
+        expires_at: row.try_get("expires_at")?,
+        created_at: row.try_get("created_at")?,
+    })
 }
 
-/// Cursor de keyset do directório.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct DirectoryCursor {
-    pub text: String,
-    pub at: DateTime<Utc>,
-    pub id: Uuid,
-    pub fp: String,
-}
+/// As leituras do directório para o caso de uso (`delonix_meet_application::directory`).
+pub(crate) struct PgDirectory<'a>(pub &'a sqlx::PgPool);
 
-pub(crate) async fn directory_page(
-    db: &sqlx::PgPool,
-    org_id: Uuid,
-    f: &DirectoryFilter,
-    order: DirectoryOrder,
-    cursor: Option<&DirectoryCursor>,
-    limit: i64,
-) -> Result<Vec<DirectoryEntry>, ApiError> {
-    // `-infinity` para quem nunca entrou: fica no fim na ordem descendente.
-    let (order_sql, keyset) = match order {
-        DirectoryOrder::NameAsc => ("lower(e.name), e.id", "(lower(e.name), e.id) > ($12, $14)"),
-        DirectoryOrder::NameDesc => (
-            "lower(e.name) DESC, e.id DESC",
-            "(lower(e.name), e.id) < ($12, $14)",
-        ),
-        DirectoryOrder::LastAccessDesc => (
-            "COALESCE(e.last_access_at, '-infinity'::timestamptz) DESC, e.id DESC",
-            "(COALESCE(e.last_access_at, '-infinity'::timestamptz), e.id) < ($13, $14)",
-        ),
-        DirectoryOrder::LastAccessAsc => (
-            "COALESCE(e.last_access_at, '-infinity'::timestamptz), e.id",
-            "(COALESCE(e.last_access_at, '-infinity'::timestamptz), e.id) > ($13, $14)",
-        ),
-    };
-    let sql = format!(
-        "{DIRECTORY_CTE} SELECT e.* FROM entries e {} AND ($15 OR {keyset})
+#[async_trait::async_trait]
+impl DirectoryReader for PgDirectory<'_> {
+    async fn page(
+        &self,
+        org_id: Uuid,
+        f: &DirectoryFilter,
+        order: DirectoryOrder,
+        cursor: Option<&DirectoryPosition>,
+        limit: i64,
+    ) -> Result<Vec<DirectoryEntry>, RepositoryError> {
+        // `-infinity` para quem nunca entrou: fica no fim na ordem descendente.
+        let (order_sql, keyset) = match order {
+            DirectoryOrder::NameAsc => {
+                ("lower(e.name), e.id", "(lower(e.name), e.id) > ($12, $14)")
+            }
+            DirectoryOrder::NameDesc => (
+                "lower(e.name) DESC, e.id DESC",
+                "(lower(e.name), e.id) < ($12, $14)",
+            ),
+            DirectoryOrder::LastAccessDesc => (
+                "COALESCE(e.last_access_at, '-infinity'::timestamptz) DESC, e.id DESC",
+                "(COALESCE(e.last_access_at, '-infinity'::timestamptz), e.id) < ($13, $14)",
+            ),
+            DirectoryOrder::LastAccessAsc => (
+                "COALESCE(e.last_access_at, '-infinity'::timestamptz), e.id",
+                "(COALESCE(e.last_access_at, '-infinity'::timestamptz), e.id) > ($13, $14)",
+            ),
+        };
+        let sql = format!(
+            "{DIRECTORY_CTE} SELECT e.* FROM entries e {} AND ($15 OR {keyset})
           ORDER BY {order_sql} LIMIT $16",
-        directory_where(f)
-    );
-    let q = sqlx::query_as::<_, DirectoryEntry>(&sql);
-    let q = bind_directory!(q, org_id, f);
-    Ok(q.bind(cursor.map(|c| c.text.clone()).unwrap_or_default())
-        .bind(cursor.map(|c| c.at).unwrap_or_else(Utc::now))
-        .bind(cursor.map(|c| c.id).unwrap_or_default())
-        .bind(cursor.is_none())
-        .bind(limit)
-        .fetch_all(db)
-        .await?)
-}
+            directory_where(f)
+        );
+        let q = bind_directory!(sqlx::query(&sql), org_id, f);
+        let rows = q
+            .bind(cursor.map(|c| c.text.clone()).unwrap_or_default())
+            .bind(cursor.map(|c| c.at).unwrap_or_else(Utc::now))
+            .bind(cursor.map(|c| c.id).unwrap_or_default())
+            .bind(cursor.is_none())
+            .bind(limit)
+            .fetch_all(self.0)
+            .await
+            .map_err(RepositoryError::new)?;
+        rows.iter()
+            .map(directory_entry)
+            .collect::<sqlx::Result<_>>()
+            .map_err(RepositoryError::new)
+    }
 
-/// Total filtrado e contagens por estado (estas sobre a org, sem filtros).
-pub(crate) async fn directory_counts(
-    db: &sqlx::PgPool,
-    org_id: Uuid,
-    f: &DirectoryFilter,
-) -> Result<(i64, i64, i64, i64), ApiError> {
-    let sql = format!(
-        "{DIRECTORY_CTE} SELECT
+    /// Total filtrado e contagens por estado (estas sobre a org, sem filtros).
+    async fn totals(
+        &self,
+        org_id: Uuid,
+        f: &DirectoryFilter,
+    ) -> Result<DirectoryTotals, RepositoryError> {
+        let sql = format!(
+            "{DIRECTORY_CTE} SELECT
             (SELECT COUNT(*) FROM entries e {}),
             (SELECT COUNT(*) FROM entries WHERE status = 'active'
                 AND ($10::uuid IS NULL OR department_id = $10)),
@@ -3688,34 +3666,50 @@ pub(crate) async fn directory_counts(
                 AND ($10::uuid IS NULL OR department_id = $10)),
             (SELECT COUNT(*) FROM entries WHERE status = 'suspended'
                 AND ($10::uuid IS NULL OR department_id = $10))",
-        directory_where(f)
-    );
-    let q = sqlx::query_as::<_, (i64, i64, i64, i64)>(&sql);
-    Ok(bind_directory!(q, org_id, f).fetch_one(db).await?)
-}
+            directory_where(f)
+        );
+        let q = sqlx::query_as::<_, (i64, i64, i64, i64)>(&sql);
+        let (matching, active, invited, suspended) = bind_directory!(q, org_id, f)
+            .fetch_one(self.0)
+            .await
+            .map_err(RepositoryError::new)?;
+        Ok(DirectoryTotals {
+            matching,
+            active,
+            invited,
+            suspended,
+        })
+    }
 
-/// Grupos do primeiro campo de agrupamento, sobre o conjunto filtrado.
-pub(crate) async fn directory_groups(
-    db: &sqlx::PgPool,
-    org_id: Uuid,
-    f: &DirectoryFilter,
-    field: &str,
-) -> Result<Vec<(Option<String>, Option<String>, i64)>, ApiError> {
-    let (key, label) = match field {
-        "department" => ("e.department_id::text", "e.department_name"),
-        "role" => ("e.role_id::text", "e.role_name"),
-        "status" => ("e.status", "e.status"),
-        "origin" => ("e.origin", "e.origin"),
-        _ => return Err(ApiError::internal("campo de agrupamento não validado")),
-    };
-    let sql = format!(
-        "{DIRECTORY_CTE} SELECT {key} AS k, MIN({label}) AS l, COUNT(*) AS n
+    /// Grupos do primeiro campo de agrupamento, sobre o conjunto filtrado.
+    async fn groups(
+        &self,
+        org_id: Uuid,
+        f: &DirectoryFilter,
+        by: DirectoryGrouping,
+    ) -> Result<Vec<DirectoryBucket>, RepositoryError> {
+        let (key, label) = match by {
+            DirectoryGrouping::Department => ("e.department_id::text", "e.department_name"),
+            DirectoryGrouping::Role => ("e.role_id::text", "e.role_name"),
+            DirectoryGrouping::Status => ("e.status", "e.status"),
+            DirectoryGrouping::Origin => ("e.origin", "e.origin"),
+        };
+        let sql = format!(
+            "{DIRECTORY_CTE} SELECT {key} AS k, MIN({label}) AS l, COUNT(*) AS n
            FROM entries e {} GROUP BY {key}
           ORDER BY MIN({label}) NULLS LAST, {key} NULLS LAST LIMIT 100",
-        directory_where(f)
-    );
-    let q = sqlx::query_as::<_, (Option<String>, Option<String>, i64)>(&sql);
-    Ok(bind_directory!(q, org_id, f).fetch_all(db).await?)
+            directory_where(f)
+        );
+        let q = sqlx::query_as::<_, (Option<String>, Option<String>, i64)>(&sql);
+        let rows = bind_directory!(q, org_id, f)
+            .fetch_all(self.0)
+            .await
+            .map_err(RepositoryError::new)?;
+        Ok(rows
+            .into_iter()
+            .map(|(key, label, count)| DirectoryBucket { key, label, count })
+            .collect())
+    }
 }
 
 /// Pessoas por departamento (a coluna do ecrã e o «em uso» ao apagar).

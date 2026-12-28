@@ -21,21 +21,23 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Duration, Utc};
+use delonix_meet_application::directory::DirectoryService;
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::identity::authorization::{
     Capability, Decision, ResourceScope, SystemRole,
 };
+use delonix_meet_domain::organization::directory::NAMED_FILTERS;
+use delonix_meet_facade::directory::{
+    Directory, DirectoryCounts, DirectoryEntry, DirectoryGroup, DirectoryPage, ListDirectory,
+    UsersQuery,
+};
+use delonix_meet_facade::Caller;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{
-    auth::AuthUser,
-    error::ApiError,
-    org::{DirectoryCursor, DirectoryEntry, DirectoryFilter, DirectoryOrder},
-    AppState,
-};
+use crate::{auth::AuthUser, error::ApiError, AppState};
 
 // ---------------------------------------------------------------------------
 //  Âmbito de quem gere contas
@@ -88,180 +90,12 @@ async fn accounts_scope(
 }
 
 fn outside_scope() -> ApiError {
-    DomainError::forbidden("authz.missing_capability")
-        .with_message("fora do departamento que gere")
-        .with_field("capability", Capability::AdminManageAccounts.as_str())
-        .into()
+    delonix_meet_domain::organization::directory::outside_department().into()
 }
 
 // ---------------------------------------------------------------------------
 //  Directório
 // ---------------------------------------------------------------------------
-
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct UsersQuery {
-    /// Nome, correio, papel ou departamento (termos em E, sem maiúsculas).
-    pub q: Option<String>,
-    /// Filtros pré-definidos separados por vírgulas (ver `GET /api/search/schemas/users`).
-    pub filters: Option<String>,
-    /// O domínio JSON da pesquisa profunda — ainda não ligado nesta linha (`search.filter_unsupported`).
-    pub filter: Option<String>,
-    /// `department` | `role` | `status` | `origin`.
-    pub group_by: Option<String>,
-    /// `name` (omissão) | `-name` | `-last_access_at` | `last_access_at`.
-    pub order_by: Option<String>,
-    pub department_id: Option<Uuid>,
-    pub role_id: Option<Uuid>,
-    pub page_size: Option<u32>,
-    pub page_token: Option<String>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct DirectoryGroup {
-    pub key: Option<String>,
-    pub label: Option<String>,
-    pub count: i64,
-    /// Parâmetros a juntar para abrir o grupo (`department_id`, `role_id`, ou um filtro).
-    #[schema(value_type = Object)]
-    pub open: serde_json::Value,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct DirectoryCounts {
-    pub active: i64,
-    pub invited: i64,
-    pub suspended: i64,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct DirectoryPage {
-    pub items: Vec<DirectoryEntry>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-    /// Total do conjunto filtrado (exacto).
-    pub total: i64,
-    pub total_kind: &'static str,
-    /// Contagens da org (ou do departamento de quem pede, se só gere esse).
-    pub counts: DirectoryCounts,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub groups: Option<Vec<DirectoryGroup>>,
-    /// `null` = toda a org; um id = só o departamento que quem pede gere.
-    pub restricted_to_department: Option<Uuid>,
-}
-
-/// Filtros pré-definidos: (nome, rótulo, grupo).
-const NAMED_FILTERS: &[(&str, &str, &str)] = &[
-    ("active", "Activos", "status"),
-    ("invited", "Convidados", "status"),
-    ("suspended", "Suspensos", "status"),
-    ("inactive_30_days", "Sem entrar há 30 dias", "activity"),
-    ("inactive_60_days", "Sem entrar há 60 dias", "activity"),
-    ("inactive_90_days", "Sem entrar há 90 dias", "activity"),
-    ("never_signed_in", "Nunca entraram", "activity"),
-    ("origin_odoo_sso", "Odoo SSO", "origin"),
-    ("origin_invitation", "Convite", "origin"),
-    ("origin_code", "Código", "origin"),
-    ("origin_manual", "Criados na consola", "origin"),
-    ("external", "Convidados externos", "kind"),
-    ("without_department", "Sem departamento", "department"),
-];
-
-fn search_err(code: &'static str, msg: &str, field: &str) -> ApiError {
-    DomainError::invalid(code, msg)
-        .with_field(field, msg)
-        .into()
-}
-
-fn build_filter(q: &UsersQuery) -> Result<DirectoryFilter, ApiError> {
-    if q.filter.as_deref().is_some_and(|f| !f.trim().is_empty()) {
-        return Err(search_err(
-            "search.filter_unsupported",
-            "o domínio `filter` chega com o motor de pesquisa (ADR-0007); use `filters` e `q`",
-            "filter",
-        ));
-    }
-    let mut f = DirectoryFilter::default();
-    if let Some(text) = q.q.as_deref() {
-        let text = text.trim();
-        if text.chars().count() > 200 {
-            return Err(search_err(
-                "search.invalid_query",
-                "q tem no máximo 200 caracteres",
-                "q",
-            ));
-        }
-        f.terms = text
-            .split_whitespace()
-            .take(8)
-            .map(|t| t.to_lowercase())
-            .collect();
-    }
-    let mut inactive: Vec<i32> = Vec::new();
-    for name in q
-        .filters
-        .as_deref()
-        .unwrap_or("")
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        match name {
-            "active" | "invited" | "suspended" => f.statuses.push(name.into()),
-            "inactive_30_days" => inactive.push(30),
-            "inactive_60_days" => inactive.push(60),
-            "inactive_90_days" => inactive.push(90),
-            "never_signed_in" => f.never_signed_in = true,
-            "origin_odoo_sso" => f.origins.push("odoo_sso".into()),
-            "origin_invitation" => f.origins.push("invitation".into()),
-            "origin_code" => f.origins.push("code".into()),
-            "origin_manual" => f.origins.extend([
-                "manual".into(),
-                "registration".into(),
-                "sso".into(),
-                "api".into(),
-            ]),
-            "external" => f.external_only = true,
-            "without_department" => f.without_department = true,
-            _ => {
-                return Err(search_err(
-                    "search.unknown_filter",
-                    &format!("filtro desconhecido: {name}"),
-                    "filters",
-                ))
-            }
-        }
-    }
-    // Filtros do mesmo grupo juntam-se com OU: o menor número de dias é o mais largo.
-    f.inactive_days = inactive.into_iter().min();
-    f.department_id = q.department_id;
-    f.role_id = q.role_id;
-    Ok(f)
-}
-
-fn order_of(raw: Option<&str>) -> Result<DirectoryOrder, ApiError> {
-    Ok(match raw.unwrap_or("name") {
-        "name" => DirectoryOrder::NameAsc,
-        "-name" => DirectoryOrder::NameDesc,
-        "-last_access_at" => DirectoryOrder::LastAccessDesc,
-        "last_access_at" => DirectoryOrder::LastAccessAsc,
-        other => {
-            return Err(search_err(
-                "search.invalid_order_by",
-                &format!("ordem desconhecida: {other}"),
-                "order_by",
-            ))
-        }
-    })
-}
-
-fn fingerprint(q: &UsersQuery) -> String {
-    delonix_meet_core::crypto::sha256_hex(format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}",
-        q.q, q.filters, q.order_by, q.department_id, q.role_id
-    ))[..16]
-        .to_string()
-}
 
 /// Directório de pessoas da organização: membros (activos e suspensos) e
 /// convites pendentes, com pesquisa, filtros pré-definidos e agrupamento.
@@ -281,108 +115,18 @@ pub async fn list_users(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
-    Query(q): Query<UsersQuery>,
+    Query(query): Query<UsersQuery>,
 ) -> Result<Json<DirectoryPage>, ApiError> {
-    let restricted = accounts_scope(&state, org_id, auth.user_id).await?;
-    let mut f = build_filter(&q)?;
-    if let Some(d) = restricted {
-        if f.department_id.is_some_and(|x| x != d) {
-            return Err(outside_scope());
-        }
-        f.department_id = Some(d);
-    }
-    let order = order_of(q.order_by.as_deref())?;
-    let group_field = match q.group_by.as_deref() {
-        None | Some("") => None,
-        Some(g @ ("department" | "role" | "status" | "origin")) => Some(g),
-        Some(other) => {
-            return Err(search_err(
-                "search.invalid_group_by",
-                &format!("agrupamento desconhecido: {other}"),
-                "group_by",
-            ))
-        }
+    let restricted_to_department = accounts_scope(&state, org_id, auth.user_id).await?;
+    let caller = Caller::verified(auth.user_id, org_id);
+    let service = DirectoryService {
+        reader: crate::org::PgDirectory(&state.db),
     };
-    let page = PageRequest {
-        page_size: q.page_size,
-        page_token: q.page_token.clone(),
+    let cmd = ListDirectory {
+        query,
+        restricted_to_department,
     };
-    let size = page.size();
-    let fp = fingerprint(&q);
-    let cursor: Option<DirectoryCursor> = page.cursor()?;
-    if cursor.as_ref().is_some_and(|c| c.fp != fp) {
-        return Err(search_err(
-            "search.page_token_mismatch",
-            "o page_token é de outra pesquisa",
-            "page_token",
-        ));
-    }
-    let mut rows = crate::org::directory_page(
-        &state.db,
-        org_id,
-        &f,
-        order,
-        cursor.as_ref(),
-        size as i64 + 1,
-    )
-    .await?;
-    let next_page_token = if rows.len() > size as usize {
-        rows.truncate(size as usize);
-        rows.last().map(|last| {
-            delonix_meet_core::page::encode_cursor(&DirectoryCursor {
-                text: last.name.to_lowercase(),
-                at: last.last_access_at.unwrap_or(DateTime::<Utc>::MIN_UTC),
-                id: last.id,
-                fp: fp.clone(),
-            })
-        })
-    } else {
-        None
-    };
-    let (total, active, invited, suspended) =
-        crate::org::directory_counts(&state.db, org_id, &f).await?;
-    let groups = match group_field {
-        None => None,
-        Some(field) => Some(
-            crate::org::directory_groups(&state.db, org_id, &f, field)
-                .await?
-                .into_iter()
-                .map(|(key, label, count)| {
-                    let open = match (field, &key) {
-                        ("department", Some(k)) => serde_json::json!({"department_id": k}),
-                        ("department", None) => {
-                            serde_json::json!({"filters": "without_department"})
-                        }
-                        ("role", k) => serde_json::json!({"role_id": k}),
-                        ("status", Some(k)) => serde_json::json!({"filters": k}),
-                        ("origin", Some(k)) => {
-                            serde_json::json!({"filters": format!("origin_{k}")})
-                        }
-                        _ => serde_json::Value::Null,
-                    };
-                    DirectoryGroup {
-                        key,
-                        label,
-                        count,
-                        open,
-                    }
-                })
-                .collect(),
-        ),
-    };
-    Ok(Json(DirectoryPage {
-        items: rows,
-        next_page_token,
-        total,
-        total_kind: "exact",
-        counts: DirectoryCounts {
-            active,
-            invited,
-            suspended,
-        },
-        groups,
-        restricted_to_department: restricted,
-    }))
+    Ok(Json(service.list(&caller, cmd).await?))
 }
 
 /// Descrição da pesquisa do directório, na forma de `GET /api/search/schemas/{resource}`
@@ -2997,35 +2741,6 @@ mod tests {
         assert_eq!(code.len(), 10);
         assert!(code.bytes().all(|b| CODE_ALPHABET.contains(&b)));
         assert!(new_token("link").starts_with("dlxi_"));
-    }
-
-    #[test]
-    fn filters_and_orders() {
-        let q = |filters: &str| UsersQuery {
-            q: Some("  Ana  emissão ".into()),
-            filters: Some(filters.into()),
-            filter: None,
-            group_by: None,
-            order_by: None,
-            department_id: None,
-            role_id: None,
-            page_size: None,
-            page_token: None,
-        };
-        let f = build_filter(&q("inactive_90_days,inactive_60_days,active,origin_code")).unwrap();
-        assert_eq!(f.inactive_days, Some(60));
-        assert_eq!(f.terms, vec!["ana", "emissão"]);
-        assert_eq!(f.statuses, vec!["active"]);
-        assert_eq!(f.origins, vec!["code"]);
-        assert!(build_filter(&q("nope")).is_err());
-        let mut with_domain = q("");
-        with_domain.filter = Some("[]".into());
-        match build_filter(&with_domain) {
-            Err(ApiError::Domain(e)) => assert_eq!(e.code, "search.filter_unsupported"),
-            _ => panic!("filter devia ser recusado"),
-        }
-        assert!(order_of(Some("-last_access_at")).is_ok());
-        assert!(order_of(Some("email")).is_err());
     }
 }
 // ---------------------------------------------------------------------------
