@@ -242,3 +242,28 @@ async fn um_token_de_sala_nao_lista_salas(db: sqlx::PgPool) {
     let (st, _) = app.get(ROOMS, Some(room_token)).await;
     assert_eq!(st, 401, "um token de sala não é uma sessão");
 }
+
+/// Uma gravação que nasce enquanto se apaga a sala não vai atrás dela: o apagar
+/// espera por quem a está a gravar, e depois recusa.
+#[sqlx::test(migrations = "./migrations")]
+async fn apagar_espera_por_uma_gravacao_a_nascer(db: sqlx::PgPool) {
+    let app = TestApp::spawn(db).await;
+    let a = app.new_org("alfa.test").await;
+    let code = criar(&app, &a.token, "Sala").await;
+    let mut tx = app.db.begin().await.unwrap();
+    sqlx::query(
+        "INSERT INTO recordings (room_id, uploader_id, filename, size_bytes)
+         SELECT id, owner_id, 'a.webm', 1 FROM rooms WHERE code = $1",
+    )
+    .bind(&code)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let path = format!("/api/rooms/{code}");
+    let (deleted, ()) = tokio::join!(app.delete(&path, Some(&a.token)), async {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        tx.commit().await.unwrap();
+    });
+    assert_eq!(deleted.0, 409, "{}", deleted.1);
+    assert_eq!(deleted.1["code"], "room.has_recordings");
+}

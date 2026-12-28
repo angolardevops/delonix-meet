@@ -422,13 +422,9 @@ pub async fn v1_join_bot_room(
     Json(req): Json<JoinBotReq>,
 ) -> Result<Json<V1BotJoin>, ApiError> {
     key.require(Scope::BotsJoin)?;
-    let room: crate::rooms::Room = sqlx::query_as(&format!(
-        "SELECT {} FROM rooms WHERE code = $1",
-        crate::rooms::ROOM_COLUMNS
-    ))
-    .bind(code.to_lowercase())
-    .fetch_one(&state.db)
-    .await?;
+    let room = crate::rooms::find_room(&state.db, &code)
+        .await?
+        .ok_or(ApiError::NotFound)?;
 
     // O bot só pode entrar em salas que pertençam à sua organização.
     crate::org::require_member_pub(&state, key.org_id, room.owner_id).await?;

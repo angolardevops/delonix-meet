@@ -109,14 +109,9 @@ fn refuse(code: &'static str, msg: impl Into<String>) -> ApiError {
 /// A sala pelo código, só para quem a gere (anfitrião ou co-anfitrião). Quem
 /// não tem sequer acesso à sala recebe o mesmo `404` que um código inexistente.
 async fn room_for_host(state: &AppState, user_id: Uuid, code: &str) -> Result<Room, ApiError> {
-    let room: Room = sqlx::query_as(&format!(
-        "SELECT {} FROM rooms WHERE code = $1",
-        crate::rooms::ROOM_COLUMNS
-    ))
-    .bind(code.to_lowercase())
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)?;
+    let room = crate::rooms::find_room(&state.db, code)
+        .await?
+        .ok_or(ApiError::NotFound)?;
     let access = crate::rooms::room_access(state, user_id, &room).await?;
     if !access.admitter && !state.hub.user_admits(room.id, user_id) {
         return Err(if access.authorized {
