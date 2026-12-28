@@ -31,6 +31,7 @@ pub mod meeting_invitation;
 pub mod meeting_minutes;
 pub mod meeting_options;
 pub mod meeting_reading;
+pub mod meeting_start;
 pub mod member;
 pub mod mfa;
 pub mod own_account;

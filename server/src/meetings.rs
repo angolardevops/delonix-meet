@@ -7,12 +7,13 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use delonix_meet_application::agenda::AgendaService;
 use delonix_meet_application::availability::AvailabilityService;
 use delonix_meet_application::meeting_change::MeetingChangeService;
 use delonix_meet_application::meeting_minutes::MinutesWritingService;
 use delonix_meet_application::meeting_options::{self, MeetingOptionsService};
+use delonix_meet_application::meeting_start::MeetingStartService;
 use delonix_meet_application::quarantine::QuarantineService;
 use delonix_meet_application::{
     meeting_invitation::MeetingInvitationService, meeting_reading::MeetingReadingService,
@@ -23,7 +24,10 @@ use delonix_meet_domain::scheduling::calendar;
 pub(crate) use delonix_meet_domain::scheduling::calendar::Method as IcsMethod;
 use delonix_meet_domain::scheduling::invitation::{external_emails, InvitationNotices};
 use delonix_meet_domain::scheduling::meeting_change::MeetingChangeNotices;
+use delonix_meet_domain::scheduling::meeting_start::{MeetingRooms, StartSignal};
 use delonix_meet_domain::scheduling::minutes::Redactor;
+use delonix_meet_domain::scheduling::recurrence::Rule;
+use delonix_meet_domain::scheduling::session_options::Options;
 use delonix_meet_facade::agenda::Agenda;
 pub use delonix_meet_facade::agenda::MeetingItem;
 use delonix_meet_facade::availability::{
@@ -39,6 +43,7 @@ pub use delonix_meet_facade::meeting_options::{SessionOptions, SessionOptionsPat
 use delonix_meet_facade::meeting_reading::{
     ExternalInvitee, InviteeResponse, MeetingMinutes, MeetingReading, RoomNotes,
 };
+use delonix_meet_facade::meeting_start::{MeetingStart, StartResp};
 use delonix_meet_facade::quarantine::{Quarantine, QuarantineRow};
 use delonix_meet_facade::Caller;
 use delonix_meet_store::scheduling::{
@@ -47,6 +52,7 @@ use delonix_meet_store::scheduling::{
     invitation::PgInvitations,
     meeting_change::PgMeetingChanges,
     meeting_reading::PgMeetingReader,
+    meeting_start::PgScheduledMeetings,
     minutes::PgMinutes,
     quarantine::PgQuarantine,
     session_options::PgSessionOptions,
@@ -1174,21 +1180,6 @@ pub async fn notes_by_room(
     Ok(Json(reading(&state).room_notes(auth.user_id, &code).await?))
 }
 
-/// Resposta de `POST /api/meetings/{id}/start`.
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-pub struct StartResp {
-    /// Código da sala a que o cliente se liga.
-    pub code: String,
-    /// `video` | `voice`.
-    pub kind: String,
-    /// `meeting` | `training` | `broadcast` | `hybrid` (migração 0059).
-    pub format: String,
-    pub waiting_room: bool,
-    pub auto_record: bool,
-    /// `2160p` | `1080p` | `720p` | `audio`.
-    pub record_quality: String,
-}
-
 /// Cria a sala de uma reunião com as opções agendadas (R184): sala de espera,
 /// formato (a videoaula abre salas de grupo), gravação automática e a
 /// qualidade que o gravador do servidor tem de cumprir. Uma só definição para
@@ -1221,14 +1212,94 @@ async fn criar_sala_da_reuniao(
     Ok(room)
 }
 
-async fn sala_existe(state: &AppState, code: &str) -> Result<bool, ApiError> {
-    Ok(
-        sqlx::query_as::<_, (Uuid,)>("SELECT id FROM rooms WHERE code = $1")
-            .bind(code)
-            .fetch_optional(&state.db)
-            .await?
-            .is_some(),
+/// As salas e o arranque, sobre o que este servidor já tem: as salas, os
+/// webhooks e a presença ainda não estão nas camadas.
+struct Conferencing(Arc<AppState>);
+
+#[async_trait::async_trait]
+impl MeetingRooms for Conferencing {
+    async fn open(
+        &self,
+        host: Uuid,
+        title: &str,
+        options: &Options,
+    ) -> Result<String, DomainError> {
+        let options = SessionOptions {
+            format: options.format.clone(),
+            waiting_room: options.waiting_room,
+            auto_record: options.auto_record,
+            record_quality: options.record_quality.clone(),
+        };
+        let room = criar_sala_da_reuniao(&self.0, host, title, &options).await;
+        Ok(room.map_err(crate::sessions::to_domain)?.code)
+    }
+}
+
+#[async_trait::async_trait]
+impl StartSignal for Conferencing {
+    async fn begin(
+        &self,
+        host: Uuid,
+        meeting_id: Uuid,
+        room_code: &str,
+    ) -> Result<(), DomainError> {
+        let begun = begin_meeting(&self.0, host, meeting_id, room_code).await;
+        begun.map_err(crate::sessions::to_domain)
+    }
+}
+
+async fn begin_meeting(
+    state: &Arc<AppState>,
+    host: Uuid,
+    meeting_id: Uuid,
+    code: &str,
+) -> Result<(), ApiError> {
+    // ANTES da transacção: as consultas do dono usam a pool.
+    let dono = dono_do_evento(state, host).await;
+    let mut tx = state.db.begin().await?;
+    let started: Option<Meeting> = sqlx::query_as(&format!(
+        "UPDATE meetings SET started_at = now() WHERE id = $1 AND started_at IS NULL
+         RETURNING {MEETING_COLUMNS}"
+    ))
+    .bind(meeting_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(meeting) = started else {
+        return Ok(tx.rollback().await?);
+    };
+    let fila = match dono {
+        Some(d) => {
+            let ctx = monta_meeting_webhook(d, &meeting, "meeting.started");
+            enqueue_meeting_webhook(&mut tx, ctx, "meeting.started").await?
+        }
+        None => Vec::new(),
+    };
+    tx.commit().await?;
+    crate::webhooks::envia(state, "meeting.started", fila).await;
+
+    // Estilo Teams: a reunião começou → "desperta" os convidados. Quem está
+    // online recebe a chamada a tocar (aceitar entra na sala); quem não está
+    // fica com chamada perdida. Quem recusou o convite não é incomodado.
+    let targets = invitees_to_ring(state, meeting_id, host, code).await;
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let (caller_name,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = $1")
+        .bind(host)
+        .fetch_one(&state.db)
+        .await?;
+    let (ringing, offline) = register_and_ring(
+        state,
+        code,
+        host,
+        &caller_name,
+        targets,
+        &meeting.kind,
+        &meeting.title,
     )
+    .await;
+    tracing::info!(meeting = %meeting_id, ringing = ringing.len(), offline = offline.len(), "meeting start ring");
+    Ok(())
 }
 
 /// Arranca a reunião: marca o início, toca aos convidados e devolve o código
@@ -1251,123 +1322,14 @@ pub async fn start(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<StartResp>, ApiError> {
-    let meeting: Meeting = sqlx::query_as(&format!(
-        "SELECT {MEETING_COLUMNS} FROM meetings WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_one(&state.db)
-    .await?;
-
-    // Só dono ou convidado pode arrancar/entrar; para os outros não existe.
-    // (Quem recebeu o LINK e não está na lista entra pela porta da sala —
-    // `rooms::join_room` ou `guests::guest_join` —, não por aqui.)
-    if !is_owner_or_invitee(&state, id, meeting.owner_id, auth.user_id).await? {
-        return Err(ApiError::NotFound);
-    }
-
-    // As opções agendadas passam à sala. Lidas já aqui porque também vão na
-    // resposta — a sala criada ao agendar e a criada agora devolvem as mesmas.
-    let opts = load_session_options(&state.db, id).await?;
-
-    // A sala nasce com a reunião desde a migração 0114. Só as agendadas ANTES
-    // dela chegam aqui sem sala — e essas só o dono as pode abrir.
-    let code = match meeting.room_code.clone() {
-        Some(code) if sala_existe(&state, &code).await? => code,
-        _ => {
-            if meeting.owner_id != auth.user_id {
-                return Err(ApiError::BadRequest(
-                    "a reunião ainda não foi iniciada pelo anfitrião".into(),
-                ));
-            }
-            let room = criar_sala_da_reuniao(&state, auth.user_id, &meeting.title, &opts).await?;
-            sqlx::query("UPDATE meetings SET room_code = $1 WHERE id = $2")
-                .bind(&room.code)
-                .bind(id)
-                .execute(&state.db)
-                .await?;
-            room.code
-        }
+    let service = MeetingStartService {
+        reader: PgMeetingReader::new(state.db.clone()),
+        options: PgSessionOptions::new(state.db.clone()),
+        meetings: PgScheduledMeetings::new(state.db.clone()),
+        rooms: Conferencing(state.clone()),
+        signal: Conferencing(state.clone()),
     };
-
-    // Quem não é o anfitrião não abre a reunião antes da hora: a sala existe,
-    // mas entrar nela às 9h uma reunião das 15h é entrar numa sala vazia. O
-    // cliente lê este código e mostra o ecrã de espera com a contagem.
-    if meeting.owner_id != auth.user_id
-        && meeting.started_at.is_none()
-        && Utc::now() < meeting.starts_at
-    {
-        return Err(delonix_meet_core::DomainError::precondition(
-            "meeting.not_started_yet",
-            "a reunião ainda não começou",
-        )
-        .into());
-    }
-
-    // Arrancar acontece UMA vez, e é o anfitrião que arranca. O `WHERE
-    // started_at IS NULL` é o que garante o «uma vez» quando dois
-    // separadores do mesmo anfitrião carregam ao mesmo tempo: só um escreve,
-    // e só esse toca aos convidados e dispara o `meeting.started`.
-    if meeting.owner_id == auth.user_id && meeting.started_at.is_none() {
-        let dono = dono_do_evento(&state, auth.user_id).await;
-        let mut tx = state.db.begin().await?;
-        let marcou = sqlx::query(
-            "UPDATE meetings SET started_at = now() WHERE id = $1 AND started_at IS NULL",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
-        if marcou {
-            let mut started_meeting = meeting.clone();
-            started_meeting.room_code = Some(code.clone());
-            started_meeting.started_at = Some(Utc::now());
-            let fila = match dono {
-                Some(d) => {
-                    let ctx = monta_meeting_webhook(d, &started_meeting, "meeting.started");
-                    enqueue_meeting_webhook(&mut tx, ctx, "meeting.started").await?
-                }
-                None => Vec::new(),
-            };
-            tx.commit().await?;
-            crate::webhooks::envia(&state, "meeting.started", fila).await;
-
-            // Estilo Teams: a reunião começou → "desperta" os convidados. Quem
-            // está online recebe a chamada a tocar (aceitar entra na sala);
-            // quem não está fica com chamada perdida. Quem recusou o convite
-            // não é incomodado.
-            let targets = invitees_to_ring(&state, id, auth.user_id, &code).await;
-            if !targets.is_empty() {
-                let caller_name: (String,) =
-                    sqlx::query_as("SELECT username FROM users WHERE id = $1")
-                        .bind(auth.user_id)
-                        .fetch_one(&state.db)
-                        .await?;
-                let (ringing, offline) = register_and_ring(
-                    &state,
-                    &code,
-                    auth.user_id,
-                    &caller_name.0,
-                    targets,
-                    &meeting.kind,
-                    &meeting.title,
-                )
-                .await;
-                tracing::info!(meeting = %id, ringing = ringing.len(), offline = offline.len(), "meeting start ring");
-            }
-        } else {
-            tx.rollback().await?;
-        }
-    }
-
-    Ok(Json(StartResp {
-        code,
-        kind: meeting.kind,
-        format: opts.format,
-        waiting_room: opts.waiting_room,
-        auto_record: opts.auto_record,
-        record_quality: opts.record_quality,
-    }))
+    Ok(Json(service.start(auth.user_id, id).await?))
 }
 
 /// Uma reunião (dono ou convidado). Recurso completo: existe `DELETE`, existe `GET`.
@@ -1922,61 +1884,60 @@ pub async fn quarantine_analytics(
 
 // ─── Recorrência ─────────────────────────────────────────────────────────────
 
-/// Gera instâncias filhas para uma reunião recorrente.
-/// Produz ocorrências de agora até 6 meses no futuro.
+/// Gera as instâncias que faltam a uma reunião recorrente, até 6 meses no
+/// futuro. Uma falha não derruba quem chama: a passagem diária volta a tentar.
 pub async fn generate_instances(db: &sqlx::PgPool, parent: &Meeting, invitee_ids: &[Uuid]) {
-    let freq = match parent.recurrence_freq.as_deref() {
-        Some(f) => f,
-        None => return,
+    if let Err(e) = write_missing_instances(db, parent, invitee_ids).await {
+        tracing::warn!(meeting_id = %parent.id, error = %e, "série: instâncias por gerar");
+    }
+}
+
+async fn write_missing_instances(
+    db: &sqlx::PgPool,
+    parent: &Meeting,
+    invitee_ids: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    let Some(freq) = parent.recurrence_freq.as_deref() else {
+        return Ok(());
+    };
+    let rule = Rule {
+        freq,
+        interval: parent.recurrence_interval,
+        until: parent.recurrence_until,
+        count: parent.recurrence_count,
+        byday: parent.recurrence_byday.as_deref(),
     };
     let horizon = Utc::now() + ChronoDuration::days(183);
-    let byday: Vec<&str> = parent
-        .recurrence_byday
-        .as_deref()
-        .unwrap_or("MON,TUE,WED,THU,FRI")
-        .split(',')
-        .collect();
-    let interval = parent.recurrence_interval.max(1) as i64;
+    let occurrences = rule.occurrences(parent.starts_at, horizon);
 
-    let mut occurs: Vec<DateTime<Utc>> = Vec::new();
-    let mut cursor = parent.starts_at;
-
-    // Avança cursor para a próxima ocorrência após o pai.
-    loop {
-        cursor = next_occurrence(cursor, freq, interval, &byday);
-        if parent
-            .recurrence_until
-            .is_some_and(|u| cursor.date_naive() > u)
-        {
-            break;
-        }
-        if cursor > horizon {
-            break;
-        }
-        if let Some(max) = parent.recurrence_count {
-            if occurs.len() as i16 >= max - 1 {
-                // -1 porque o pai conta como a 1ª ocorrência
-                occurs.push(cursor);
-                break;
-            }
-        }
-        occurs.push(cursor);
-    }
-
-    for ts in occurs {
-        let child_id: Option<(Uuid,)> = sqlx::query_as(
+    let mut tx = db.begin().await?;
+    // A mãe fica trancada: duas réplicas a arrancar ao mesmo tempo geravam a
+    // série duas vezes. Nada na base impede duas instâncias à mesma hora.
+    sqlx::query("SELECT 1 FROM meetings WHERE id = $1 FOR UPDATE")
+        .bind(parent.id)
+        .execute(&mut *tx)
+        .await?;
+    // Só o que vem DEPOIS da última que já existe: gerar tudo outra vez
+    // duplicava a série em cada passagem, e trazia de volta a ocorrência que o
+    // anfitrião cancelou.
+    let last: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT max(starts_at) FROM meetings WHERE recurrence_parent_id = $1")
+            .bind(parent.id)
+            .fetch_one(&mut *tx)
+            .await?;
+    for starts_at in occurrences.into_iter().filter(|t| Some(*t) > last) {
+        let child_id: Uuid = sqlx::query_scalar(
             "INSERT INTO meetings (owner_id, title, description, kind, starts_at, duration_min, room_ref,
                                    recurrence_freq, recurrence_interval, recurrence_until, recurrence_count,
                                    recurrence_byday, recurrence_parent_id, org_id, room_code)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-             ON CONFLICT DO NOTHING
              RETURNING id",
         )
         .bind(parent.owner_id)
         .bind(&parent.title)
         .bind(&parent.description)
         .bind(&parent.kind)
-        .bind(ts)
+        .bind(starts_at)
         .bind(parent.duration_min)
         .bind(parent.room_ref)
         .bind(&parent.recurrence_freq)
@@ -1994,77 +1955,28 @@ pub async fn generate_instances(db: &sqlx::PgPool, parent: &Meeting, invitee_ids
         // Quem desempata a ocorrência que acabou é o `started_at`
         // (`on_room_emptied`).
         .bind(&parent.room_code)
-        .fetch_optional(db)
-        .await
-        .ok()
-        .flatten();
-
-        if let Some((child_id,)) = child_id {
-            for uid in invitee_ids {
-                let _ = sqlx::query(
-                    "INSERT INTO meeting_invitees (meeting_id, user_id) VALUES ($1, $2)
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(child_id)
-                .bind(uid)
-                .execute(db)
-                .await;
-            }
-        }
+        .fetch_one(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO meeting_invitees (meeting_id, user_id)
+             SELECT $1, u FROM unnest($2::uuid[]) u ON CONFLICT DO NOTHING",
+        )
+        .bind(child_id)
+        .bind(invitee_ids)
+        .execute(&mut *tx)
+        .await?;
     }
     // As ocorrências herdam as opções de sessão da reunião-mãe.
-    let _ = sqlx::query(
+    sqlx::query(
         "UPDATE meetings c SET format = p.format, waiting_room = p.waiting_room,
                 auto_record = p.auto_record, record_quality = p.record_quality
          FROM meetings p
          WHERE p.id = $1 AND c.recurrence_parent_id = p.id",
     )
     .bind(parent.id)
-    .execute(db)
-    .await;
-}
-
-fn next_occurrence(
-    from: DateTime<Utc>,
-    freq: &str,
-    interval: i64,
-    byday: &[&str],
-) -> DateTime<Utc> {
-    match freq {
-        "daily" => from + ChronoDuration::days(interval),
-        "monthly" => {
-            let y = from.year();
-            let m = from.month() as i64 + interval;
-            let (ny, nm) = ((y as i64 + (m - 1) / 12) as i32, ((m - 1) % 12 + 1) as u32);
-            let day = from.day().min(days_in_month(ny, nm));
-            from.with_year(ny)
-                .and_then(|d| d.with_month(nm))
-                .and_then(|d| d.with_day(day))
-                .unwrap_or(from)
-        }
-        "yearly" => from
-            .with_year(from.year() + interval as i32)
-            .unwrap_or(from),
-        "weekly" => {
-            // Avança dia a dia até encontrar o próximo dia permitido
-            let day_names = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"];
-            let mut next = from + ChronoDuration::days(1);
-            // Limite de 7*interval dias para não entrar em loop infinito
-            let max = 7 * interval + 1;
-            let mut tried = 0i64;
-            while tried < max {
-                let wd = next.weekday().number_from_monday() as usize - 1;
-                if byday.contains(&day_names[wd]) {
-                    return next;
-                }
-                next += ChronoDuration::days(1);
-                tried += 1;
-                // Quando completamos N semanas, só voltamos se passámos N semanas completas
-            }
-            next
-        }
-        _ => from + ChronoDuration::days(1),
-    }
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await
 }
 
 /// Cron diário: para cada reunião recorrente (pai) ainda ativa, garante que
@@ -2108,18 +2020,6 @@ pub async fn extend_recurrence_horizon(db: &sqlx::PgPool) {
 
         generate_instances(db, &parent, &invitees).await;
     }
-}
-
-fn days_in_month(year: i32, month: u32) -> u32 {
-    let next_month = if month == 12 {
-        NaiveDate::from_ymd_opt(year + 1, 1, 1)
-    } else {
-        NaiveDate::from_ymd_opt(year, month + 1, 1)
-    };
-    next_month
-        .and_then(|d| d.pred_opt())
-        .map(|d| d.day())
-        .unwrap_or(30)
 }
 
 // ─── Auto-ring de reuniões agendadas ─────────────────────────────────────────
