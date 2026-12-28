@@ -9,6 +9,7 @@ use axum::{
 };
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, Utc};
 use delonix_meet_application::agenda::AgendaService;
+use delonix_meet_application::meeting_minutes::MinutesWritingService;
 use delonix_meet_application::quarantine::QuarantineService;
 use delonix_meet_application::{
     meeting_invitation::MeetingInvitationService, meeting_reading::MeetingReadingService,
@@ -17,11 +18,13 @@ use delonix_meet_core::DomainError;
 use delonix_meet_domain::scheduling::calendar;
 pub(crate) use delonix_meet_domain::scheduling::calendar::Method as IcsMethod;
 use delonix_meet_domain::scheduling::invitation::{external_emails, InvitationNotices};
+use delonix_meet_domain::scheduling::minutes::Redactor;
 use delonix_meet_facade::agenda::Agenda;
 pub use delonix_meet_facade::agenda::MeetingItem;
 use delonix_meet_facade::meeting_invitation::{
     ExternalInviteeReq, ExternalInviteeResp, MeetingInvitations, RespondReq,
 };
+use delonix_meet_facade::meeting_minutes::{MinutesReq, MinutesWriting, MomSummaryState};
 use delonix_meet_facade::meeting_reading::{
     ExternalInvitee, InviteeResponse, MeetingMinutes, MeetingReading, RoomNotes,
 };
@@ -29,7 +32,7 @@ use delonix_meet_facade::quarantine::{Quarantine, QuarantineRow};
 use delonix_meet_facade::Caller;
 use delonix_meet_store::scheduling::{
     agenda::PgAgenda, invitation::PgInvitations, meeting_reading::PgMeetingReader,
-    quarantine::PgQuarantine,
+    minutes::PgMinutes, quarantine::PgQuarantine,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -1186,33 +1189,6 @@ pub async fn delete(
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct MinutesReq {
-    #[serde(default)]
-    pub minutes: String,
-    #[serde(default)]
-    pub transcript: String,
-    /// Se dado, associa/cria pela sala em vez do id da reunião.
-    #[serde(default)]
-    pub room_code: Option<String>,
-}
-
-/// O estado do resumo da acta pelo LLM, devolvido no `202` de
-/// `POST …/minutes/summary`: é a «operação a consultar» que a checklist da
-/// `delonix-meet-api` pede para trabalho assíncrono.
-#[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct MomSummaryState {
-    /// Quando o pedido entrou na fila.
-    pub queued_at: Option<chrono::DateTime<Utc>>,
-    /// Quantas tentativas já foram gastas (tecto de 3).
-    pub attempts: i32,
-    /// Quando a próxima tentativa pode correr. `null` = pronta já.
-    pub next_attempt_at: Option<chrono::DateTime<Utc>>,
-    /// Preenchido quando o resumo FICOU. É o que o Odoo lê para saber que a
-    /// ata é a versão final.
-    pub summarized_at: Option<chrono::DateTime<Utc>>,
-}
-
 /// Pede (ou repete) o resumo da acta pelo LLM local.
 ///
 /// PORQUE EXISTE (trabalho nº4): o resumo era um `tokio::spawn` com um só
@@ -1241,49 +1217,24 @@ pub async fn request_mom_summary(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<(StatusCode, Json<MomSummaryState>), ApiError> {
-    // A MESMA regra de acesso do `save_minutes`: dono ou convidado. A quem não
-    // chega dá-se `404` e não se confirma que a reunião existe.
-    // `(i32,)` e não `(i64,)`: o `length()` do Postgres devolve `integer`, e
-    // descodificá-lo como `bigint` falha no sqlx — o handler respondia `500`
-    // opaco em vez do `422`. O SQL é de runtime neste repo (zero macros
-    // `query!`), por isso o tipo errado só aparece a correr.
-    let transcript_len: Option<(i32,)> = sqlx::query_as(
-        "SELECT length(btrim(COALESCE(m.transcript, ''))) FROM meetings m
-         LEFT JOIN meeting_invitees i ON i.meeting_id = m.id AND i.user_id = $2
-         WHERE m.id = $1 AND (m.owner_id = $2 OR i.user_id IS NOT NULL)",
-    )
-    .bind(id)
-    .bind(auth.user_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some((len,)) = transcript_len else {
-        return Err(ApiError::NotFound);
-    };
-    if len < 80 {
-        return Err(delonix_meet_core::DomainError::precondition(
-            "mom.no_transcript",
-            "esta reunião não tem transcrição suficiente para valer um resumo",
-        )
-        .into());
+    let queued = writing(&state).request_summary(auth.user_id, id).await?;
+    Ok((StatusCode::ACCEPTED, Json(queued)))
+}
+
+struct Dlp;
+
+impl Redactor for Dlp {
+    fn redact(&self, text: &str) -> String {
+        crate::dlp::censor(text)
     }
-    let mut conn = state.db.acquire().await?;
-    crate::ai::enqueue_mom_summary(&mut conn, id).await?;
-    let (queued_at, attempts, next_attempt_at, summarized_at) = sqlx::query_as(
-        "SELECT mom_queued_at, mom_attempts, mom_next_attempt_at, minutes_ai_at
-           FROM meetings WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_one(&mut *conn)
-    .await?;
-    Ok((
-        StatusCode::ACCEPTED,
-        Json(MomSummaryState {
-            queued_at,
-            attempts,
-            next_attempt_at,
-            summarized_at,
-        }),
-    ))
+}
+
+fn writing(state: &AppState) -> MinutesWritingService<PgMeetingReader, PgMinutes, Dlp> {
+    MinutesWritingService {
+        reader: PgMeetingReader::new(state.db.clone()),
+        repository: PgMinutes::new(state.db.clone()),
+        redactor: Dlp,
+    }
 }
 
 fn reading(state: &AppState) -> MeetingReadingService<PgMeetingReader> {
@@ -1320,30 +1271,6 @@ pub async fn minutes(
     Ok(Json(reading(&state).minutes(auth.user_id, id).await?))
 }
 
-/// O que fazer a uma acta que chega quando já pode haver outra.
-#[derive(Debug, PartialEq, Eq)]
-enum Acta {
-    /// Traz mais da reunião do que a que havia: fica, e resume-se de novo.
-    Nova,
-    /// A mesma transcrição com outra acta: fica a acta, o resumo não se repete.
-    Corrigida,
-    /// Traz menos: fica a que havia.
-    ADeAntes,
-}
-
-/// Cada participante grava, ao sair, o que o SEU browser ouviu. Fica a mais
-/// longa: gravar sempre a última trocava a reunião inteira pelos dez minutos de
-/// quem entrou tarde.
-fn que_acta_fica(antes: &str, agora: &str) -> Acta {
-    if antes == agora {
-        Acta::Corrigida
-    } else if agora.chars().count() >= antes.chars().count() {
-        Acta::Nova
-    } else {
-        Acta::ADeAntes
-    }
-}
-
 /// Guarda as MoM (notas AI) numa reunião. Dono ou convidado podem guardar.
 #[utoipa::path(
     put, path = "/api/meetings/{meeting_id}/minutes", tag = "meetings",
@@ -1362,83 +1289,7 @@ pub async fn save_minutes(
     Path(id): Path<Uuid>,
     Json(req): Json<MinutesReq>,
 ) -> Result<StatusCode, ApiError> {
-    store_minutes(&state, auth.user_id, id, req).await
-}
-
-async fn store_minutes(
-    state: &AppState,
-    user_id: Uuid,
-    id: Uuid,
-    req: MinutesReq,
-) -> Result<StatusCode, ApiError> {
-    let allowed = {
-        let row: Option<(i32,)> = sqlx::query_as(
-            "SELECT 1 FROM meetings m
-             LEFT JOIN meeting_invitees i ON i.meeting_id = m.id AND i.user_id = $2
-             WHERE m.id = $1 AND (m.owner_id = $2 OR i.user_id IS NOT NULL)",
-        )
-        .bind(id)
-        .bind(user_id)
-        .fetch_optional(&state.db)
-        .await?;
-        row.is_some()
-    };
-    if !allowed {
-        return Err(ApiError::NotFound);
-    }
-    // DLP À ENTRADA (R231). O que o cliente acumula na sala e envia no fim
-    // nunca passava pelo filtro que a sinalização já aplica ao que é
-    // DIFUNDIDO: um cartão de crédito dito em voz alta ficava gravado, ia no
-    // prompt do resumo para o LLM, e saía no webhook `meeting.mom_ready`.
-    // Censurar aqui protege de uma vez todos os leitores a jusante.
-    let minutes = crate::dlp::censor(req.minutes.trim());
-    let transcript = crate::dlp::censor(req.transcript.trim());
-    // A ata e o PEDIDO do resumo numa transacção (trabalho nº4): antes, o
-    // resumo era um `tokio::spawn` sem estado — se o Ollama estivesse em baixo
-    // ou o pod reiniciasse, não havia coluna, nem varredor, nem rota, e o Odoo
-    // ficava a ver para sempre uma reunião sem ata final. Agora o pedido é uma
-    // linha na fila, e ou fica com a ata ou com nenhuma.
-    let mut tx = state.db.begin().await?;
-    let minutes: String = minutes.chars().take(200_000).collect();
-    let transcript: String = transcript.chars().take(200_000).collect();
-    let antes: String =
-        sqlx::query_scalar("SELECT transcript FROM meetings WHERE id = $1 FOR UPDATE")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-    match que_acta_fica(&antes, &transcript) {
-        // Quem sai a meio grava o que ouviu até ali; quem fica até ao fim ouviu
-        // mais. O resumo feito com a parte de um deixa de valer: apaga-se a
-        // marca, e larga-se a trava, para que uma geração a decorrer com o texto
-        // antigo seja descartada (`grava_ata_e_avisa` escreve só com a sua).
-        Acta::Nova => {
-            sqlx::query(
-                "UPDATE meetings SET minutes = $1, transcript = $2, minutes_ai_at = NULL,
-                        mom_running_at = NULL
-                  WHERE id = $3",
-            )
-            .bind(&minutes)
-            .bind(&transcript)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        }
-        // A mesma transcrição: alguém corrigiu a acta à mão.
-        Acta::Corrigida => {
-            sqlx::query("UPDATE meetings SET minutes = $1 WHERE id = $2")
-                .bind(&minutes)
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        Acta::ADeAntes => {
-            tracing::debug!(meeting_id = %id, "acta: já há uma com mais da reunião");
-            tx.commit().await?;
-            return Ok(StatusCode::NO_CONTENT);
-        }
-    }
-    crate::ai::enqueue_mom_summary(&mut tx, id).await?;
-    tx.commit().await?;
+    writing(&state).save(auth.user_id, id, req).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1463,37 +1314,12 @@ pub async fn save_minutes_by_room(
     Json(req): Json<MinutesReq>,
 ) -> Result<StatusCode, ApiError> {
     caller.ensure_code(&state, &code).await?;
-    // A AUTORIZAÇÃO VEM PRIMEIRO (R96). Antes, a consulta corria para toda a
-    // gente e a resposta dizia se a sala tinha reunião agendada — a quem
-    // apenas soubesse o código, e de outra organização. O código da sala é uma
-    // capability para VER metadados e PEDIR entrada; não é um passe para saber
-    // o que está agendado lá dentro.
-    //
-    // Encontrado pelo teste de isolamento: `POST` de outro inquilino devolvia
-    // `200 {"ok":false,"reason":"no meeting for room"}`. Nada era escrito — o
-    // delegado `save_minutes` autoriza —, mas o 200 e a razão já eram resposta
-    // a mais.
-    let meeting: Option<(Uuid,)> = sqlx::query_as(
-        // A ordem não é enfeite: numa SÉRIE as ocorrências partilham o código
-        // da sala (migração 0114), e sem ela a acta caía numa ocorrência à
-        // sorte — provavelmente a de daqui a três meses. A acta é da que está
-        // a decorrer, isto é, a última que arrancou.
-        "SELECT m.id FROM meetings m
-         LEFT JOIN meeting_invitees i ON i.meeting_id = m.id AND i.user_id = $2
-         WHERE m.room_code = $1 AND (m.owner_id = $2 OR i.user_id IS NOT NULL)
-         ORDER BY m.started_at DESC NULLS LAST, m.starts_at DESC LIMIT 1",
-    )
-    .bind(&code)
-    .bind(caller.user_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some((mid,)) = meeting else {
-        // Uma resposta só para os dois casos: «não há reunião» e «não é tua».
-        // Distingui-los é o que fazia a fuga — e um `404` é o que as outras
-        // rotas de recurso já devolvem (ver R95).
-        return Err(ApiError::NotFound);
-    };
-    store_minutes(&state, caller.user_id, mid, req).await
+    // Uma resposta só para «não há reunião» e «não é tua» (R96): o código da
+    // sala não é um passe para saber o que está agendado lá dentro.
+    writing(&state)
+        .save_for_room(caller.user_id, &code, req)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Ata e transcrição da reunião associada a uma sala — para o leitor da
