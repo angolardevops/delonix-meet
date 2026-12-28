@@ -468,7 +468,6 @@ pub async fn require_member_pub(
     require_member(state, org_id, user_id).await
 }
 
-/// Slugify exposto para o registo de organizações (auth.rs).
 /// Junta uma conta a uma organização dentro de uma transação já aberta. É o
 /// único `INSERT INTO org_members` fora dos handlers deste módulo — quem
 /// precisa de o fazer (o registo) chama isto em vez de escrever o SQL.
@@ -509,22 +508,7 @@ where
     .await
 }
 
-pub(crate) fn slugify(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for c in name.to_lowercase().chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
-        } else if !out.ends_with('-') {
-            out.push('-'); // colapsa runs de separadores num só hífen
-        }
-    }
-    let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() {
-        "org".into()
-    } else {
-        trimmed
-    }
-}
+pub(crate) use delonix_meet_domain::organization::slug::slugify;
 
 // ---------- organizations ----------
 
