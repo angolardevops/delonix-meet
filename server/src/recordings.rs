@@ -27,10 +27,12 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use delonix_meet_application::recording_notes::RecordingNotesService;
+use delonix_meet_application::recording_public_link::PublicRecordingService;
 use delonix_meet_application::recording_sharing::RecordingSharingService;
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::content::recording as rules;
 use delonix_meet_domain::content::recording_notes::{ensure_manager, RecordingAccess, Seen};
+use delonix_meet_domain::content::recording_public_link::{Grants, LinkGuard};
 use delonix_meet_domain::content::recording_sharing::{
     LinkPasswords, Person, Showable, ShowingGate,
 };
@@ -38,8 +40,11 @@ use delonix_meet_facade::recording_notes::{
     Chapter, ChapterPage, Comment, CommentPage, CreateChapterReq, CreateCommentReq, RecordingNotes,
     UpdateCommentReq,
 };
+use delonix_meet_facade::recording_public_link::PublicRecordings;
+pub use delonix_meet_facade::recording_public_link::{PublicShareAccessReq, PublicShareResp};
 pub use delonix_meet_facade::recording_sharing::{CreateLinkReq, ShareLink, ShareReq};
 use delonix_meet_store::content::recording_notes::{PgChapters, PgComments};
+use delonix_meet_store::content::recording_public_link::PgLinkedRecordings;
 use delonix_meet_store::content::recording_sharing::PgSharing;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
@@ -1531,106 +1536,6 @@ pub struct PublicShareContentQuery {
     pub grant: Option<String>,
 }
 
-/// A password de um link, no CORPO.
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct PublicShareAccessReq {
-    pub password: String,
-}
-
-/// Metadados de uma gravação partilhada por link público.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct PublicShareResp {
-    pub recording_id: Uuid,
-    pub filename: String,
-    pub size_bytes: i64,
-    pub created_at: DateTime<Utc>,
-    /// O caminho do conteúdo. Num link com password já leva o passe de
-    /// leitura (`?grant=…`), para o `<video>` e o download o usarem tal e qual.
-    pub download_url: String,
-    pub has_password: bool,
-}
-
-/// Quanto vale o passe de leitura de um link com password.
-const SHARE_GRANT_SECS: i64 = 3600;
-
-/// O passe de leitura: `<expira>.<hmac>`. Existe porque um `<video src>` não
-/// manda cabeçalhos nem corpo — alguma coisa tem de ir no URL — e essa coisa
-/// não pode ser a password, que é escolhida por uma pessoa, costuma repetir-se
-/// noutros sítios e ficava escrita nos logs de acesso de todos os proxies. O
-/// passe expira numa hora, só abre ESTE link, e deixa de valer quando a
-/// password do link muda (o hash dela entra no que se assina).
-fn share_grant(state: &AppState, token: &str, password_hash: &str, expires_at: i64) -> String {
-    let key =
-        delonix_meet_core::crypto::derive_key(&state.config.jwt_secret, "recording-share-grant");
-    let mac = delonix_meet_core::crypto::hmac_sha256(
-        key,
-        format!("{token}\n{password_hash}\n{expires_at}"),
-    );
-    let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
-    format!("{expires_at}.{hex}")
-}
-
-fn share_grant_is_valid(state: &AppState, token: &str, password_hash: &str, grant: &str) -> bool {
-    let Some((exp, _)) = grant.split_once('.') else {
-        return false;
-    };
-    let Ok(exp) = exp.parse::<i64>() else {
-        return false;
-    };
-    exp > Utc::now().timestamp()
-        && delonix_meet_core::crypto::ct_eq(
-            share_grant(state, token, password_hash, exp).as_bytes(),
-            grant.as_bytes(),
-        )
-}
-
-/// O link, se existir, não tiver expirado e a gravação tiver ficheiro:
-/// `(gravação, hash da password, nome, tamanho, criada em)`. Expirado ou sem
-/// ficheiro responde como inexistente.
-type ShareLinkRow = (Uuid, Option<String>, String, i64, DateTime<Utc>);
-
-/// A linha tal como vem da base, ainda com a validade por verificar.
-type ShareLinkDbRow = (
-    Uuid,
-    Option<String>,
-    Option<DateTime<Utc>>,
-    String,
-    i64,
-    DateTime<Utc>,
-    String,
-);
-
-async fn live_share_link(state: &AppState, token: &str) -> Result<ShareLinkRow, ApiError> {
-    let row: Option<ShareLinkDbRow> = sqlx::query_as(
-        r#"SELECT l.recording_id, l.password_hash, l.expires_at,
-                      r.filename, r.size_bytes, r.created_at, r.status
-               FROM recording_share_links l
-               JOIN recordings r ON r.id = l.recording_id
-               WHERE l.token = $1"#,
-    )
-    .bind(token)
-    .fetch_optional(&state.db)
-    .await?;
-    let (rec_id, password_hash, expires_at, filename, size_bytes, created_at, status) =
-        row.ok_or(ApiError::NotFound)?;
-    if expires_at.is_some_and(|exp| Utc::now() > exp) {
-        return Err(ApiError::NotFound);
-    }
-    // Um link já não se cria sem ficheiro, mas os que existiam antes dessa
-    // regra continuam na base. Sem isto respondiam `200` com `size_bytes: 0` e
-    // um `download_url` que dava `404` — e, sobre uma gravação ainda a compor,
-    // o conteúdo lia um ficheiro que o gravador ainda não deu por pronto. A
-    // quem abre um link não se diz o estado: não existe.
-    let facts = rules::ProcessingFacts {
-        status: &status,
-        ..Default::default()
-    };
-    if !facts.has_file() {
-        return Err(ApiError::NotFound);
-    }
-    Ok((rec_id, password_hash, filename, size_bytes, created_at))
-}
-
 /// Acesso público a uma gravação via token (sem autenticação).
 ///
 /// Link expirado responde como inexistente (404). Um link com password
@@ -1648,19 +1553,7 @@ pub async fn public_share(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
 ) -> Result<Json<PublicShareResp>, ApiError> {
-    let (rec_id, password_hash, filename, size_bytes, created_at) =
-        live_share_link(&state, &token).await?;
-    if password_hash.is_some() {
-        return Err(ApiError::Unauthorized);
-    }
-    Ok(Json(PublicShareResp {
-        recording_id: rec_id,
-        filename,
-        size_bytes,
-        created_at,
-        download_url: format!("/api/public/recordings/{token}/content"),
-        has_password: false,
-    }))
+    Ok(Json(public_links(&state).open(&token).await?))
 }
 
 /// Abre um link com password. A password vai no CORPO — nunca num URL, que
@@ -1684,37 +1577,9 @@ pub async fn public_share_access(
     Path(token): Path<String>,
     Json(req): Json<PublicShareAccessReq>,
 ) -> Result<Json<PublicShareResp>, ApiError> {
-    let (rec_id, password_hash, filename, size_bytes, created_at) =
-        live_share_link(&state, &token).await?;
-    let content = format!("/api/public/recordings/{token}/content");
-    let download_url = match password_hash.as_deref() {
-        None => content,
-        Some(hash) => {
-            // Antes não havia travão nenhum: a password de um link adivinhava-se
-            // ao ritmo que o Argon2 deixasse.
-            let key = format!("share:{token}");
-            if state.mfa_limiter.is_blocked(&key) {
-                return Err(ApiError::TooManyRequests);
-            }
-            // Um hash ilegível na base conta como password errada (falha fechado).
-            if !crate::auth::verify_password(&req.password, hash) {
-                if !state.mfa_limiter.check(&key) {
-                    return Err(ApiError::TooManyRequests);
-                }
-                return Err(ApiError::Unauthorized);
-            }
-            let exp = Utc::now().timestamp() + SHARE_GRANT_SECS;
-            format!("{content}?grant={}", share_grant(&state, &token, hash, exp))
-        }
-    };
-    Ok(Json(PublicShareResp {
-        recording_id: rec_id,
-        filename,
-        size_bytes,
-        created_at,
-        download_url,
-        has_password: password_hash.is_some(),
-    }))
+    let service = public_links(&state);
+    let opened = service.open_with_password(&token, &req.password).await?;
+    Ok(Json(opened))
 }
 
 /// Download via link público (sem autenticação — token é a credencial; num
@@ -1733,16 +1598,7 @@ pub async fn public_share_download(
     Path(token): Path<String>,
     Query(q): Query<PublicShareContentQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let (rec_id, password_hash, filename, _, _) = live_share_link(&state, &token).await?;
-    if let Some(hash) = password_hash.as_deref() {
-        let ok = q
-            .grant
-            .as_deref()
-            .is_some_and(|g| share_grant_is_valid(&state, &token, hash, g));
-        if !ok {
-            return Err(ApiError::Unauthorized);
-        }
-    }
+    let (rec_id, filename) = public_links(&state).readable(&token, q.grant).await?;
 
     let path = crate::recording_artifacts::composed_path(&state.config.recordings_dir, rec_id);
     let data = tokio::fs::read(&path)
@@ -1947,6 +1803,36 @@ fn sharing(
         repository: PgSharing::new(state.db.clone()),
         passwords: AccountHashing,
         audit: AuditTrail::new(state.db.clone()),
+    }
+}
+
+/// As tentativas contam no mesmo travão das contas, com chave própria: a
+/// palavra-passe de um link também se adivinha.
+struct SharedLinkGuard<'a>(&'a AppState);
+
+impl LinkGuard for SharedLinkGuard<'_> {
+    fn matches(&self, password: &str, hash: &str) -> bool {
+        crate::auth::verify_password(password, hash)
+    }
+    fn is_blocked(&self, token: &str) -> bool {
+        self.0.mfa_limiter.is_blocked(&format!("share:{token}"))
+    }
+    fn record_failure(&self, token: &str) -> bool {
+        self.0.mfa_limiter.check(&format!("share:{token}"))
+    }
+}
+
+fn public_links(
+    state: &AppState,
+) -> PublicRecordingService<PgLinkedRecordings, SharedLinkGuard<'_>> {
+    let secret = &state.config.jwt_secret;
+    PublicRecordingService {
+        recordings: PgLinkedRecordings::new(state.db.clone()),
+        guard: SharedLinkGuard(state),
+        grants: Grants::new(delonix_meet_core::crypto::derive_key(
+            secret,
+            "recording-share-grant",
+        )),
     }
 }
 

@@ -4,5 +4,6 @@
 
 pub mod live_page;
 pub mod recording_notes;
+pub mod recording_public_link;
 pub mod recording_sharing;
 pub mod tv_channel;
