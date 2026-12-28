@@ -203,7 +203,7 @@ pub enum LibraryResponse {
     Page(RecordingPage),
 }
 
-fn shelf(state: &AppState) -> PgShelf {
+pub(crate) fn shelf(state: &AppState) -> PgShelf {
     PgShelf::new(
         state.db.clone(),
         Membership {
@@ -279,20 +279,6 @@ async fn is_participant(state: &AppState, room_id: Uuid, user_id: Uuid) -> Resul
     Ok(row.is_some())
 }
 
-/// Sala por código, só para quem nela participou. Um código que não existe e
-/// uma sala onde não se esteve dão a mesma resposta.
-pub(crate) async fn participated_room(
-    state: &AppState,
-    code: &str,
-    user_id: Uuid,
-) -> Result<Room, ApiError> {
-    let room = room_by_code(state, code).await?;
-    if !is_participant(state, room.id, user_id).await? {
-        return Err(ApiError::NotFound);
-    }
-    Ok(room)
-}
-
 // ---------- a regra de acesso, escrita uma vez ----------
 //
 // E é mesmo uma só: os predicados SQL que aqui viviam
@@ -308,12 +294,9 @@ pub(crate) async fn participated_room(
 /// O que um pedido pode fazer a uma gravação.
 #[derive(Debug)]
 pub(crate) struct Access {
-    pub room_id: Uuid,
     pub status: String,
     pub duration_ms: Option<i64>,
     pub can_manage: bool,
-    /// Ligação directa com a gravação (não só «está publicada»).
-    pub direct_relation: bool,
 }
 
 impl Access {
@@ -326,39 +309,14 @@ impl Access {
         }
     }
 
-    /// Ler a transcrição e a lista de presentes exige ligação DIRECTA.
-    ///
-    /// Publicar a gravação abre a REPRODUÇÃO a toda a organização; não é
-    /// convite para um colega que nunca esteve na reunião ler a transcrição
-    /// (que pode ter nomes e decisões que ninguém reviu) nem saber quem
-    /// esteve lá. Quem chega por publicação recebe `403`, não `404`: já sabe
-    /// que a gravação existe, viu-a na biblioteca publicada.
-    pub fn require_direct_relation(&self, code: &'static str) -> Result<(), ApiError> {
-        if self.direct_relation {
-            return Ok(());
-        }
-        Err(DomainError::forbidden(code)
-            .with_message(
-                "a gravação está publicada para reprodução; \
-                 a transcrição e os presentes são de quem participou",
-            )
-            .into())
-    }
-
     /// Recusa (`409`) o que só faz sentido sobre uma gravação com ficheiro:
     /// `recording.processing` a compor, `recording.no_file` falhada. A mesma
     /// regra e os mesmos códigos de partilhar e do link público.
     pub fn require_file(&self) -> Result<(), ApiError> {
-        Ok(rules::require_file(self.processing_facts())?)
-    }
-
-    /// Só o `status`: é o que decide se há ficheiro. As marcas da transcrição
-    /// distinguem `ready` de `transcribing`, e os dois têm ficheiro.
-    fn processing_facts(&self) -> rules::ProcessingFacts<'_> {
-        rules::ProcessingFacts {
+        Ok(rules::require_file(rules::ProcessingFacts {
             status: &self.status,
             ..Default::default()
-        }
+        })?)
     }
 }
 
@@ -377,11 +335,9 @@ pub(crate) async fn access(state: &AppState, id: Uuid, viewer: Uuid) -> Result<A
     let row = seen_item(state, id, viewer).await?;
     let facts = row.facts();
     Ok(Access {
-        room_id: row.room_id,
         status: row.status,
         duration_ms: row.duration_ms,
         can_manage: facts.can_manage(),
-        direct_relation: facts.has_direct_relation(),
     })
 }
 
@@ -762,14 +718,6 @@ pub async fn details(
 ) -> Result<Json<RecordingItem>, ApiError> {
     let service = library_service(&state);
     Ok(Json(service.one(auth.user_id, id).await?))
-}
-
-pub(crate) async fn item_for(
-    state: &AppState,
-    id: Uuid,
-    viewer: Uuid,
-) -> Result<RecordingItem, ApiError> {
-    Ok(library_service(state).one(viewer, id).await?)
 }
 
 /// `?dl=1` pede o ficheiro para DESCARREGAR (attachment); sem isso, é para

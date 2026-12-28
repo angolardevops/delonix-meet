@@ -46,6 +46,7 @@ pub mod recording_captions;
 pub mod recording_library;
 pub mod recording_notes;
 pub mod recording_public_link;
+pub mod recording_reader;
 pub mod recording_sharing;
 pub mod registration;
 pub mod role;
