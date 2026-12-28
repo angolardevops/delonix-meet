@@ -496,7 +496,11 @@ const BULK_MAX: usize = 200;
 
 fn item_err(kind: &'static str, id: Uuid, e: ApiError) -> BulkItemResult {
     let (code, message) = match &e {
-        ApiError::Domain(d) => (d.code.to_string(), d.message.clone()),
+        // Uma avaria do domínio segue para o ramo de baixo: a mensagem dela é
+        // interna.
+        ApiError::Domain(d) if d.kind != delonix_meet_core::ErrorKind::Internal => {
+            (d.code.to_string(), d.message.clone())
+        }
         ApiError::NotFound => ("not_found".into(), "não encontrado".into()),
         ApiError::Forbidden => ("permission_denied".into(), "sem permissão".into()),
         ApiError::Conflict(m) => ("conflict".into(), m.clone()),
@@ -1698,6 +1702,18 @@ pub struct ApiDoc;
 mod tests {
     use super::*;
     use delonix_meet_domain::organization::invitation::{new_token, token_hash, CODE_ALPHABET};
+
+    #[test]
+    fn a_failure_never_shows_its_inner_message() {
+        let down = DomainError::internal("connection refused 10.0.0.1:5432");
+        let item = item_err("member", Uuid::nil(), down.into());
+        assert_eq!(item.code.as_deref(), Some("internal"));
+        assert_eq!(item.message.as_deref(), Some("erro interno"));
+        let refused = DomainError::precondition("seats.limit_reached", "sem lugares");
+        let item = item_err("member", Uuid::nil(), refused.into());
+        assert_eq!(item.code.as_deref(), Some("seats.limit_reached"));
+        assert_eq!(item.message.as_deref(), Some("sem lugares"));
+    }
 
     #[test]
     fn csv_line_split_handles_quotes_and_separators() {
