@@ -827,6 +827,23 @@ pub(crate) fn sql_active_member_with(viewer: &str, subject: &str) -> String {
     )
 }
 
+/// O limite de reuniões da organização e quantas têm por dono alguém que é, ou
+/// foi, membro dela.
+pub(crate) async fn meeting_quota(
+    db: &sqlx::PgPool,
+    org_id: Uuid,
+) -> Result<(Option<i32>, i64), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT o.max_meetings,
+                (SELECT COUNT(*) FROM meetings WHERE owner_id IN
+                     (SELECT user_id FROM org_members WHERE org_id = o.id))
+           FROM organizations o WHERE o.id = $1",
+    )
+    .bind(org_id)
+    .fetch_one(db)
+    .await
+}
+
 /// user_ids dos membros de um grupo (para iniciar chamada de grupo).
 /// Organizações a que um utilizador pertence (para disparar webhooks dos
 /// eventos das suas reuniões/gravações).

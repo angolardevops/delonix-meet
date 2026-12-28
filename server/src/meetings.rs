@@ -10,6 +10,7 @@ use axum::{
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use delonix_meet_application::agenda::AgendaService;
 use delonix_meet_application::availability::AvailabilityService;
+use delonix_meet_application::meeting_booking::MeetingBookingService;
 use delonix_meet_application::meeting_change::MeetingChangeService;
 use delonix_meet_application::meeting_minutes::MinutesWritingService;
 use delonix_meet_application::meeting_options::{self, MeetingOptionsService};
@@ -20,10 +21,12 @@ use delonix_meet_application::{
     meeting_invitation::MeetingInvitationService, meeting_reading::MeetingReadingService,
 };
 use delonix_meet_core::DomainError;
-use delonix_meet_domain::scheduling::availability::Slot;
 use delonix_meet_domain::scheduling::calendar;
 pub(crate) use delonix_meet_domain::scheduling::calendar::Method as IcsMethod;
-use delonix_meet_domain::scheduling::invitation::{external_emails, InvitationNotices};
+use delonix_meet_domain::scheduling::invitation::InvitationNotices;
+use delonix_meet_domain::scheduling::meeting_booking::{
+    HostRights, MeetingDesk, NewMeeting, Quota,
+};
 use delonix_meet_domain::scheduling::meeting_change::MeetingChangeNotices;
 use delonix_meet_domain::scheduling::meeting_start::{MeetingRooms, StartSignal};
 use delonix_meet_domain::scheduling::session_options::Options;
@@ -32,6 +35,7 @@ pub use delonix_meet_facade::agenda::MeetingItem;
 use delonix_meet_facade::availability::{
     Availability, ConflictCheckReq, Conflicts, ParticipantConflict, RoomConflict,
 };
+use delonix_meet_facade::meeting_booking::CreateMeetingReq;
 use delonix_meet_facade::meeting_change::{MeetingChanges, RescheduleMeetingReq};
 use delonix_meet_facade::meeting_invitation::{
     ExternalInviteeReq, ExternalInviteeResp, MeetingInvitations, RespondReq,
@@ -183,59 +187,6 @@ pub(crate) async fn patch_session_options(
     Ok(meeting_options::apply(&repository, meeting_id, patch).await?)
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateMeetingReq {
-    /// 1-140 caracteres (depois de `trim`).
-    pub title: String,
-    #[serde(default)]
-    pub description: String,
-    /// `video` (omissão) | `voice`.
-    #[serde(default = "default_kind")]
-    #[schema(default = "video")]
-    pub kind: String,
-    pub starts_at: DateTime<Utc>,
-    /// 5-1440 minutos.
-    #[serde(default = "default_duration")]
-    #[schema(default = 30)]
-    pub duration_min: i32,
-    #[serde(default)]
-    pub invitee_ids: Vec<Uuid>,
-    /// Endereços de email de convidados **sem conta aqui**. Cada um recebe o
-    /// seu convite com o `.ics`; entram pela porta de convidado (nome + sala de
-    /// espera), como manda a R290. Máximo 50 por reunião.
-    #[serde(default)]
-    pub external_emails: Vec<String>,
-    #[serde(default)]
-    pub room_ref: Option<Uuid>,
-    // Recorrência
-    pub recurrence_freq: Option<String>,
-    #[serde(default = "default_rrule_interval")]
-    #[schema(default = 1)]
-    pub recurrence_interval: i16,
-    pub recurrence_until: Option<NaiveDate>,
-    pub recurrence_count: Option<i16>,
-    /// Dias da semana para freq=weekly: "MON,WED,FRI"
-    pub recurrence_byday: Option<String>,
-    #[serde(flatten)]
-    pub options: SessionOptions,
-    /// Avisar os convidados por SMS ao agendar (sms_notify).
-    #[serde(default)]
-    pub sms_invite: bool,
-    /// Lembrete por SMS N minutos antes (5–1440). Nulo = sem lembrete.
-    #[serde(default)]
-    pub sms_reminder_min: Option<i32>,
-}
-
-fn default_kind() -> String {
-    "video".into()
-}
-fn default_duration() -> i32 {
-    30
-}
-fn default_rrule_interval() -> i16 {
-    1
-}
-
 // ---------- deteção de colisão ----------
 
 fn availability(state: &AppState) -> AvailabilityService<PgAvailability> {
@@ -332,221 +283,21 @@ pub async fn create(
     auth: AuthUser,
     Json(req): Json<CreateMeetingReq>,
 ) -> Result<Json<CreateMeetingResp>, ApiError> {
-    let title = req.title.trim();
-    if title.is_empty() || title.len() > 140 {
-        return Err(ApiError::BadRequest("title must be 1-140 chars".into()));
-    }
-    if !matches!(req.kind.as_str(), "video" | "voice") {
-        return Err(ApiError::BadRequest(
-            "kind must be 'video' or 'voice'".into(),
-        ));
-    }
-    if !(5..=1440).contains(&req.duration_min) {
-        return Err(ApiError::BadRequest("duration must be 5-1440 min".into()));
-    }
-    // Os endereços externos validam-se ANTES de escrever: um endereço mal
-    // formado no meio da lista não pode deixar meia reunião criada.
-    let externos = external_emails(&req.external_emails)?;
-    // `sessions.create` (ADR-0008 §1): o poder de criar, avaliado sobre o dono.
-    crate::org::require_session_create(&state, auth.user_id, None).await?;
-    meeting_options::validate(&req.options)?;
-    if let Some(min) = req.sms_reminder_min {
-        if !crate::sms_notify::REMINDER_MIN_RANGE.contains(&min) {
-            return Err(ApiError::BadRequest(
-                "sms_reminder_min tem de estar entre 5 e 1440".into(),
-            ));
-        }
-        // As instâncias de uma série nascem sem lembrete; aceitar o campo aqui
-        // era prometer um SMS por ocorrência e mandar só o primeiro.
-        if req.recurrence_freq.is_some() {
-            return Err(ApiError::Unprocessable(
-                "sms.reminder_recurring_unsupported: lembrete por SMS ainda não existe em reuniões recorrentes".into(),
-            ));
-        }
-    }
-    // Permissão ANTES de criar: pedir SMS sem poder enviá-los recusa o pedido.
-    let sms_org = if req.sms_invite || req.sms_reminder_min.is_some() {
-        Some(crate::sms_notify::authorize(&state, auth.user_id).await?)
-    } else {
-        None
+    let service = MeetingBookingService {
+        rights: Conferencing(state.clone()),
+        availability: availability(&state),
+        rooms: Conferencing(state.clone()),
+        desk: Conferencing(state),
     };
-
-    // Organização em cujo contexto a reunião nasce (migração 0104): a
-    // primeira organização ACTIVA do criador — mesma heurística que já
-    // servia só para a quota abaixo, agora também gravada em `meetings.org_id`
-    // (ver `meeting_in_org`/`v1_meetings`/`v1_meeting_notes`, que passam a
-    // confiar nesta coluna e não em pertença inferida). `None` só para uma
-    // conta sem organização nenhuma — a reunião nasce sem dono-de-org.
-    let creator_org_id = crate::org::orgs_of_user(&state, auth.user_id)
-        .await
-        .first()
-        .copied();
-
-    // Quota de reuniões da organização (agenda): conta as reuniões cujo dono é
-    // membro da org do criador. NULL => ilimitado.
-    if let Some(org_id) = creator_org_id {
-        let limit: Option<i32> =
-            sqlx::query_scalar("SELECT max_meetings FROM organizations WHERE id = $1")
-                .bind(org_id)
-                .fetch_one(&state.db)
-                .await?;
-        if let Some(max) = limit {
-            let count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM meetings WHERE owner_id IN
-                     (SELECT user_id FROM org_members WHERE org_id = $1)",
-            )
-            .bind(org_id)
-            .fetch_one(&state.db)
-            .await?;
-            if count >= max as i64 {
-                return Err(ApiError::Conflict(format!(
-                    "limite de reuniões da organização atingido ({max})"
-                )));
-            }
-        }
-    }
-
-    // Colisão de agenda (anfitrião + convidados) e de sala física, antes de criar.
-    let slot = Slot::new(
-        auth.user_id,
-        &req.invitee_ids,
-        req.starts_at,
-        req.duration_min,
-        req.room_ref,
-    );
-    let conflicts = availability(&state).for_booking(&slot).await?;
-
-    // A SALA NASCE AQUI, antes da transacção (migração 0114). Era criada só no
-    // `start`, e por isso uma reunião agendada não tinha link nenhum para
-    // partilhar: nem botão de copiar, nem URL no `.ics`, nem `join_url`
-    // utilizável na v1. Fica fora da transacção porque `insert_room` recebe a
-    // pool; o pior caso de a transacção abortar a seguir é uma sala vazia sem
-    // reunião, que não é alcançável por ninguém (o código nunca foi dado) e
-    // que nada no sistema confunde com uma sala a decorrer.
-    let room = criar_sala_da_reuniao(&state, auth.user_id, title, &req.options).await?;
-
-    // ANTES da transacção: as consultas do dono usam a pool.
-    let dono = dono_do_evento(&state, auth.user_id).await;
-    let mut tx = state.db.begin().await?;
-    let meeting: Meeting = sqlx::query_as(&format!(
-        "INSERT INTO meetings (owner_id, title, description, kind, starts_at, duration_min, room_ref,
-                               recurrence_freq, recurrence_interval, recurrence_until, recurrence_count, recurrence_byday,
-                               format, waiting_room, auto_record, record_quality, sms_reminder_min, org_id,
-                               room_code)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
-         RETURNING {MEETING_COLUMNS}"
-    ))
-    .bind(auth.user_id)
-    .bind(title)
-    .bind(req.description.trim().chars().take(4000).collect::<String>())
-    .bind(&req.kind)
-    .bind(req.starts_at)
-    .bind(req.duration_min)
-    .bind(req.room_ref)
-    .bind(&req.recurrence_freq)
-    .bind(req.recurrence_interval)
-    .bind(req.recurrence_until)
-    .bind(req.recurrence_count)
-    .bind(&req.recurrence_byday)
-    .bind(&req.options.format)
-    .bind(req.options.waiting_room)
-    .bind(req.options.auto_record)
-    .bind(&req.options.record_quality)
-    .bind(req.sms_reminder_min)
-    .bind(creator_org_id)
-    .bind(&room.code)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    for uid in req.invitee_ids.iter().filter(|u| **u != auth.user_id) {
-        sqlx::query(
-            "INSERT INTO meeting_invitees (meeting_id, user_id) VALUES ($1, $2)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(meeting.id)
-        .bind(uid)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    for email in &externos {
-        sqlx::query(
-            "INSERT INTO meeting_external_invitees (meeting_id, email, invited_by)
-             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-        )
-        .bind(meeting.id)
-        .bind(email)
-        .bind(auth.user_id)
-        .execute(&mut *tx)
-        .await?;
-    }
-
-    // A reunião, os convidados e o registo do `meeting.created`: uma
-    // transacção (trabalho nº3). Fecha a janela em que um SIGTERM apagava o
-    // aviso sem deixar rasto, E de passagem torna atómico o que já não era —
-    // a reunião e os seus convidados eram duas escritas soltas, e uma falha
-    // no meio deixava uma reunião sem as pessoas convidadas.
-    let fila = match dono {
-        Some(d) => {
-            let ctx = monta_meeting_webhook(d, &meeting, "meeting.created");
-            enqueue_meeting_webhook(&mut tx, ctx, "meeting.created").await?
-        }
-        None => Vec::new(),
-    };
-    tx.commit().await?;
-
-    // Depois do commit: HTTP para fora, notificações e as instâncias filhas não
-    // seguram locks. As recorrentes já eram escritas à parte (cada instância é
-    // uma linha própria) — ficam onde estavam em efeito, só mais abaixo.
-    // Uma falha não derruba o pedido: a passagem diária volta a tentar.
-    let series = PgSeries::new(state.db.clone());
-    if let Err(e) = recurrence::fill(&series, meeting.id, Utc::now()).await {
-        tracing::warn!(meeting_id = %meeting.id, error = %e, "série: ocorrências por gerar");
-    }
-    crate::webhooks::envia(&state, "meeting.created", fila).await;
-    crate::notifications::meeting_invited(&state, &meeting, auth.user_id, &req.invitee_ids).await;
-    // Os externos não passam pelo centro de notificações (não têm conta nem
-    // preferências): é um email directo, best-effort, com o `.ics` deste
-    // endereço. Depois do commit, como o resto do que sai para fora.
-    for email in &externos {
-        crate::meeting_invite_mail::send_best_effort(&state, &meeting, email).await;
-    }
-
-    let sms = match sms_org {
-        None => None,
-        Some(org_id) => {
-            let invite = if req.sms_invite {
-                let meeting_ref = crate::sms_notify::MeetingRef {
-                    id: meeting.id,
-                    owner_id: meeting.owner_id,
-                    title: &meeting.title,
-                    starts_at: meeting.starts_at,
-                };
-                Some(
-                    crate::sms_notify::queue_for_meeting(
-                        &state,
-                        org_id,
-                        &meeting_ref,
-                        &req.invitee_ids,
-                        crate::sms::Purpose::MeetingInvite,
-                    )
-                    .await?,
-                )
-            } else {
-                None
-            };
-            Some(crate::sms_notify::MeetingSmsReport {
-                invite,
-                reminder_min: req.sms_reminder_min,
-            })
-        }
-    };
-
+    let booked = service.book(auth.user_id, &req).await?;
     Ok(Json(CreateMeetingResp {
-        meeting,
+        meeting: booked.meeting,
         options: req.options,
-        conflicts,
-        sms,
+        conflicts: booked.conflicts,
+        sms: booked.sms.map(|s| crate::sms_notify::MeetingSmsReport {
+            invite: s.invite,
+            reminder_min: s.reminder_min,
+        }),
     }))
 }
 
@@ -1221,6 +972,103 @@ impl MeetingRooms for Conferencing {
         let room = criar_sala_da_reuniao(&self.0, host, title, &options).await;
         Ok(room.map_err(crate::sessions::to_domain)?.code)
     }
+}
+
+#[async_trait::async_trait]
+impl HostRights for Conferencing {
+    async fn ensure_may_create(&self, host: Uuid) -> Result<(), DomainError> {
+        let checked = crate::org::require_session_create(&self.0, host, None).await;
+        checked.map_err(crate::sessions::to_domain)
+    }
+
+    async fn sms_org(&self, host: Uuid) -> Result<Uuid, DomainError> {
+        let org = crate::sms_notify::authorize(&self.0, host).await;
+        org.map_err(crate::sessions::to_domain)
+    }
+
+    async fn home_org(&self, host: Uuid) -> Result<Option<Uuid>, DomainError> {
+        let orgs = crate::org::orgs_of_user(&self.0, host).await;
+        Ok(orgs.first().copied())
+    }
+
+    async fn quota(&self, org_id: Uuid) -> Result<Quota, DomainError> {
+        let found = crate::org::meeting_quota(&self.0.db, org_id).await;
+        let (limit, used) = found.map_err(DomainError::internal)?;
+        Ok(Quota { limit, used })
+    }
+}
+
+#[async_trait::async_trait]
+impl MeetingDesk for Conferencing {
+    type Pending = Vec<crate::webhooks::Enfileirada>;
+    type Meeting = Meeting;
+    type SmsDelivery = crate::sms_notify::Delivery;
+
+    async fn book(&self, new: &NewMeeting) -> Result<(Meeting, Self::Pending), DomainError> {
+        let booked = book_meeting(&self.0, new).await;
+        booked.map_err(crate::sessions::to_domain)
+    }
+
+    async fn fill_series(&self, meeting: &Meeting) {
+        let series = PgSeries::new(self.0.db.clone());
+        if let Err(e) = recurrence::fill(&series, meeting.id, Utc::now()).await {
+            tracing::warn!(meeting_id = %meeting.id, error = %e, "série: ocorrências por gerar");
+        }
+    }
+
+    async fn announce(&self, meeting: &Meeting, new: &NewMeeting, pending: Self::Pending) {
+        crate::webhooks::envia(&self.0, "meeting.created", pending).await;
+        crate::notifications::meeting_invited(&self.0, meeting, new.host, &new.invitees).await;
+        // Os externos não têm conta nem preferências: é um email directo, com o
+        // `.ics` deste endereço.
+        for email in &new.external_emails {
+            crate::meeting_invite_mail::send_best_effort(&self.0, meeting, email).await;
+        }
+    }
+
+    async fn invite_by_sms(
+        &self,
+        org_id: Uuid,
+        meeting: &Meeting,
+        invitees: &[Uuid],
+    ) -> Result<Self::SmsDelivery, DomainError> {
+        let meeting = crate::sms_notify::MeetingRef {
+            id: meeting.id,
+            owner_id: meeting.owner_id,
+            title: &meeting.title,
+            starts_at: meeting.starts_at,
+        };
+        let purpose = crate::sms::Purpose::MeetingInvite;
+        let sent =
+            crate::sms_notify::queue_for_meeting(&self.0, org_id, &meeting, invitees, purpose)
+                .await;
+        sent.map_err(crate::sessions::to_domain)
+    }
+}
+
+async fn book_meeting(
+    state: &Arc<AppState>,
+    new: &NewMeeting,
+) -> Result<(Meeting, Vec<crate::webhooks::Enfileirada>), ApiError> {
+    // ANTES da transacção: as consultas do dono usam a pool.
+    let dono = dono_do_evento(state, new.host).await;
+    let mut tx = state.db.begin().await?;
+    let id = delonix_meet_store::scheduling::meeting_booking::insert(&mut tx, new).await?;
+    let meeting: Meeting = sqlx::query_as(&format!(
+        "SELECT {MEETING_COLUMNS} FROM meetings WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let fila = match dono {
+        Some(d) => {
+            let ctx = monta_meeting_webhook(d, &meeting, "meeting.created");
+            enqueue_meeting_webhook(&mut tx, ctx, "meeting.created").await?
+        }
+        None => Vec::new(),
+    };
+    tx.commit().await?;
+    Ok((meeting, fila))
 }
 
 #[async_trait::async_trait]

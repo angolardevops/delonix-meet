@@ -79,6 +79,7 @@ pub(crate) fn to_domain(e: ApiError) -> DomainError {
             DomainError::forbidden("permission_denied").with_message("forbidden")
         }
         ApiError::Conflict(m) => DomainError::conflict("conflict", m),
+        ApiError::Unprocessable(m) => DomainError::precondition("failed_precondition", m),
         other => DomainError::internal(format!("{other:?}")),
     }
 }
