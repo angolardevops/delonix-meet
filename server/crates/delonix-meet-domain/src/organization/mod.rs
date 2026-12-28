@@ -13,6 +13,7 @@ pub mod profile;
 pub mod provisioning;
 pub mod seats;
 pub mod slug;
+pub mod stats;
 pub mod storage_quota;
 pub mod tenant;
 

@@ -18,11 +18,13 @@ use delonix_meet_application::{
     profile::OrganizationService,
     role_assignment::AssignmentGuard,
     sso_settings::SsoSettingsService,
+    stats::StatsService,
     structure::StructureService,
 };
 use delonix_meet_domain::identity::registration::{upgrade_to_company, OrgKind, UpgradeRequest};
 use delonix_meet_domain::organization::member::{Member, MemberRepository, NewMember};
 use delonix_meet_domain::organization::profile;
+use delonix_meet_domain::organization::stats::{Overview, Period, Quality, StatsRepository};
 use delonix_meet_facade::domain_proof::{DomainProof, DomainVerificationStatus};
 pub use delonix_meet_facade::member::Employee;
 use delonix_meet_facade::member::{AddEmployeeReq, AddEmployeeResp, Members, UpdateEmployeeReq};
@@ -31,6 +33,7 @@ use delonix_meet_facade::profile::{
     UpgradeOrgReq,
 };
 use delonix_meet_facade::sso_settings::{SsoConfigPublic, SsoConfigReq, SsoSettings};
+use delonix_meet_facade::stats::{OrgStats, Organizer, Stats, WeekBucket};
 use delonix_meet_facade::structure::{
     Branch, CreateBranchReq, CreateGroupReq, CreateMeetingRoomReq, Group, MeetingRoom, Structure,
 };
@@ -719,57 +722,10 @@ pub async fn list_meeting_rooms(
 
 // ---------- Estatísticas da organização (consola admin) ----------
 
-#[derive(Debug, Serialize, utoipa::ToSchema, sqlx::FromRow)]
-pub struct WeekBucket {
-    pub week_start: DateTime<Utc>,
-    pub count: i64,
-    pub minutes: i64,
-}
-
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-pub struct OrgStats {
-    pub meetings_30d: i64,
-    pub meeting_minutes_30d: i64,
-    pub active_users_30d: i64,
-    pub members_total: i64,
-    pub recordings_total: i64,
-    pub recordings_bytes: i64,
-    pub video_30d: i64,
-    pub voice_30d: i64,
-    pub avg_duration_min: i64,
-    pub top_organizers: Vec<Organizer>,
-    pub meetings_per_week: Vec<WeekBucket>,
-    /// Qualidade das chamadas (amostras QoS dos clientes, últimos 30 dias).
-    pub quality_samples_30d: i64,
-    pub avg_rtt_ms: Option<i64>,
-    pub avg_loss_pct: f64,
-    /// % de amostras boas (perda < 2%) e fracas (perda > 5%).
-    pub pct_good: i64,
-    pub pct_poor: i64,
-    /// Delonix Call Quality Score médio (0–100) das amostras que o trazem.
-    /// `None` enquanto não houver clientes com a versão que o reporta — e
-    /// `None` diz isso mesmo, ao contrário de um `0` que pareceria «péssimo».
-    pub avg_score: Option<i64>,
-    /// % de amostras com pontuação abaixo de 60 («fraca» ou pior).
-    pub pct_low_score: Option<i64>,
-    /// % de amostras em que a media passou por TURN relay. Sobe = custo de
-    /// banda no relay e latência acrescida; é a métrica de factura.
-    pub pct_turn_relay: Option<i64>,
-    /// % de amostras em que o encoder estava travado por CPU. É a única forma
-    /// portável de ver que o problema era a MÁQUINA do cliente, não a rede —
-    /// sem isto, um portátil velho conta como «rede má» e enviesa o
-    /// diagnóstico da plataforma inteira.
-    pub pct_cpu_limited: Option<i64>,
-    /// Período homólogo anterior (30–60 dias atrás) para os deltas dos KPIs.
-    pub meetings_prev_30d: i64,
-    pub meeting_minutes_prev_30d: i64,
-    pub active_users_prev_30d: i64,
-}
-
-#[derive(Debug, Serialize, utoipa::ToSchema, sqlx::FromRow)]
-pub struct Organizer {
-    pub username: String,
-    pub count: i64,
+fn stats(state: &AppState) -> StatsService<PgStats> {
+    StatsService {
+        repository: PgStats(state.db.clone()),
+    }
 }
 
 /// KPIs agregados da organização: reuniões e minutos dos últimos 30 dias,
@@ -793,183 +749,8 @@ pub async fn org_stats(
 ) -> Result<Json<OrgStats>, ApiError> {
     // Least-privilege: KPIs da org (volume, leaderboard nominal) só para admins.
     require_admin(&state, org_id, auth.user_id).await?;
-
-    const ORG_MEETING: &str =
-        "(EXISTS (SELECT 1 FROM org_members om WHERE om.org_id = $1 AND om.user_id = m.owner_id)
-         OR EXISTS (SELECT 1 FROM meeting_invitees mi
-                    JOIN org_members om2 ON om2.user_id = mi.user_id AND om2.org_id = $1
-                    WHERE mi.meeting_id = m.id))";
-
-    let (meetings_30d, meeting_minutes_30d, video_30d, voice_30d): (i64, i64, i64, i64) =
-        sqlx::query_as(&format!(
-            "SELECT COUNT(*), COALESCE(SUM(m.duration_min), 0)::bigint,
-                    COUNT(*) FILTER (WHERE m.kind = 'video'),
-                    COUNT(*) FILTER (WHERE m.kind = 'voice')
-             FROM meetings m
-             WHERE m.starts_at >= now() - interval '30 days' AND m.starts_at <= now() AND {ORG_MEETING}"
-        ))
-        .bind(org_id)
-        .fetch_one(&state.db)
-        .await?;
-    let (meetings_prev_30d, meeting_minutes_prev_30d): (i64, i64) = sqlx::query_as(&format!(
-        "SELECT COUNT(*), COALESCE(SUM(m.duration_min), 0)::bigint
-         FROM meetings m
-         WHERE m.starts_at >= now() - interval '60 days'
-           AND m.starts_at < now() - interval '30 days' AND {ORG_MEETING}"
-    ))
-    .bind(org_id)
-    .fetch_one(&state.db)
-    .await?;
-
-    let avg_duration_min = if meetings_30d > 0 {
-        meeting_minutes_30d / meetings_30d
-    } else {
-        0
-    };
-
-    let top_organizers: Vec<Organizer> = sqlx::query_as(&format!(
-        "SELECT u.username, COUNT(*) AS count FROM meetings m
-         JOIN users u ON u.id = m.owner_id
-         WHERE m.starts_at >= now() - interval '30 days' AND m.starts_at <= now() AND {ORG_MEETING}
-         GROUP BY u.username ORDER BY count DESC, u.username LIMIT 5"
-    ))
-    .bind(org_id)
-    .fetch_all(&state.db)
-    .await?;
-
-    let (active_users_30d,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(DISTINCT u) FROM (
-             SELECT m.owner_id AS u FROM meetings m
-             WHERE m.starts_at >= now() - interval '30 days'
-           UNION
-             SELECT mi.user_id FROM meeting_invitees mi
-             JOIN meetings m ON m.id = mi.meeting_id
-             WHERE m.starts_at >= now() - interval '30 days'
-         ) act
-         JOIN org_members om ON om.user_id = act.u AND om.org_id = $1",
-    )
-    .bind(org_id)
-    .fetch_one(&state.db)
-    .await?;
-
-    let (active_users_prev_30d,): (i64,) = sqlx::query_as(
-        "SELECT COUNT(DISTINCT u) FROM (
-             SELECT m.owner_id AS u FROM meetings m
-             WHERE m.starts_at >= now() - interval '60 days' AND m.starts_at < now() - interval '30 days'
-           UNION
-             SELECT mi.user_id FROM meeting_invitees mi
-             JOIN meetings m ON m.id = mi.meeting_id
-             WHERE m.starts_at >= now() - interval '60 days' AND m.starts_at < now() - interval '30 days'
-         ) act
-         JOIN org_members om ON om.user_id = act.u AND om.org_id = $1",
-    )
-    .bind(org_id)
-    .fetch_one(&state.db)
-    .await?;
-
-    let (members_total,): (i64,) =
-        sqlx::query_as("SELECT COUNT(*) FROM org_members WHERE org_id = $1")
-            .bind(org_id)
-            .fetch_one(&state.db)
-            .await?;
-
-    let (recordings_total, recordings_bytes): (i64, i64) = sqlx::query_as(&format!(
-        "SELECT COUNT(*), COALESCE(SUM(r.size_bytes), 0)::bigint FROM recordings r WHERE {}",
-        recording_uploader_in_org_sql("$1", "r.uploader_id")
-    ))
-    .bind(org_id)
-    .fetch_one(&state.db)
-    .await?;
-
-    let meetings_per_week: Vec<WeekBucket> = sqlx::query_as(&format!(
-        "SELECT date_trunc('week', m.starts_at) AS week_start, COUNT(*) AS count,
-                COALESCE(SUM(m.duration_min), 0)::bigint AS minutes
-         FROM meetings m
-         WHERE m.starts_at >= date_trunc('week', now()) - interval '7 weeks'
-           AND m.starts_at < date_trunc('week', now()) + interval '1 week'
-           AND {ORG_MEETING}
-         GROUP BY 1 ORDER BY 1",
-    ))
-    .bind(org_id)
-    .fetch_all(&state.db)
-    .await?;
-
-    // Qualidade das chamadas: agregado das amostras QoS dos membros da org
-    // (rooms não têm org_id — o scoping é pelo utilizador que reporta).
-    // As percentagens novas dividem pelo número de amostras que TRAZEM o campo
-    // (`COUNT(q.score)`), não pelo total. Dividir pelo total misturaria clientes
-    // antigos — que não reportam — com clientes bons, e a percentagem de
-    // problemas apareceria artificialmente baixa à medida que a versão nova
-    // fosse sendo adoptada. `NULLIF(...,0)` devolve NULL enquanto não houver
-    // nenhuma amostra com o campo, e NULL lê-se «ainda não sei», que é a
-    // verdade — ao contrário de um zero.
-    #[allow(clippy::type_complexity)]
-    let (
-        quality_samples_30d,
-        avg_rtt_ms,
-        avg_loss_pct,
-        pct_good,
-        pct_poor,
-        avg_score,
-        pct_low_score,
-        pct_turn_relay,
-        pct_cpu_limited,
-    ): (
-        i64,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-        Option<f64>,
-    ) = sqlx::query_as(
-        "SELECT COUNT(*),
-                AVG(q.rtt_ms)::float8,
-                AVG(q.loss_pct)::float8,
-                (100.0 * COUNT(*) FILTER (WHERE q.loss_pct < 2.0) / NULLIF(COUNT(*), 0))::float8,
-                (100.0 * COUNT(*) FILTER (WHERE q.loss_pct > 5.0) / NULLIF(COUNT(*), 0))::float8,
-                AVG(q.score)::float8,
-                (100.0 * COUNT(*) FILTER (WHERE q.score < 60)
-                    / NULLIF(COUNT(q.score), 0))::float8,
-                (100.0 * COUNT(*) FILTER (WHERE q.turn_relay)
-                    / NULLIF(COUNT(q.turn_relay), 0))::float8,
-                (100.0 * COUNT(*) FILTER (WHERE q.limited_by = 'cpu')
-                    / NULLIF(COUNT(q.limited_by), 0))::float8
-         FROM call_quality_samples q
-         JOIN org_members om ON om.user_id = q.user_id AND om.org_id = $1
-         WHERE q.created_at > now() - interval '30 days'",
-    )
-    .bind(org_id)
-    .fetch_one(&state.db)
-    .await?;
-
-    Ok(Json(OrgStats {
-        meetings_30d,
-        meeting_minutes_30d,
-        active_users_30d,
-        members_total,
-        recordings_total,
-        recordings_bytes,
-        video_30d,
-        voice_30d,
-        avg_duration_min,
-        top_organizers,
-        meetings_per_week,
-        quality_samples_30d,
-        avg_rtt_ms: avg_rtt_ms.map(|v| v.round() as i64),
-        avg_loss_pct: (avg_loss_pct.unwrap_or(0.0) * 10.0).round() / 10.0,
-        pct_good: pct_good.unwrap_or(0.0).round() as i64,
-        pct_poor: pct_poor.unwrap_or(0.0).round() as i64,
-        avg_score: avg_score.map(|v| v.round() as i64),
-        pct_low_score: pct_low_score.map(|v| v.round() as i64),
-        pct_turn_relay: pct_turn_relay.map(|v| v.round() as i64),
-        pct_cpu_limited: pct_cpu_limited.map(|v| v.round() as i64),
-        meetings_prev_30d,
-        meeting_minutes_prev_30d,
-        active_users_prev_30d,
-    }))
+    let caller = Caller::verified(auth.user_id, org_id);
+    Ok(Json(stats(&state).overview(&caller).await?))
 }
 
 /// A gravação carregada por `uploader` conta para a organização `org`: quem a
@@ -3023,6 +2804,188 @@ impl profile::ProfileRepository for PgProfiles {
         .await
         .map_err(DomainError::internal)?;
         Ok(())
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct QualityRow {
+    samples: i64,
+    rtt_ms: Option<f64>,
+    loss_pct: Option<f64>,
+    good_pct: Option<f64>,
+    poor_pct: Option<f64>,
+    score: Option<f64>,
+    low_score_pct: Option<f64>,
+    turn_relay_pct: Option<f64>,
+    cpu_limited_pct: Option<f64>,
+}
+
+/// As estatísticas contam pela pertença, por isso lêem-se daqui.
+struct PgStats(sqlx::PgPool);
+
+impl PgStats {
+    async fn load(&self, org_id: Uuid) -> sqlx::Result<Overview> {
+        const ORG_MEETING: &str =
+        "(EXISTS (SELECT 1 FROM org_members om WHERE om.org_id = $1 AND om.user_id = m.owner_id)
+         OR EXISTS (SELECT 1 FROM meeting_invitees mi
+                    JOIN org_members om2 ON om2.user_id = mi.user_id AND om2.org_id = $1
+                    WHERE mi.meeting_id = m.id))";
+
+        let (meetings_30d, meeting_minutes_30d, video_30d, voice_30d): (i64, i64, i64, i64) =
+        sqlx::query_as(&format!(
+            "SELECT COUNT(*), COALESCE(SUM(m.duration_min), 0)::bigint,
+                    COUNT(*) FILTER (WHERE m.kind = 'video'),
+                    COUNT(*) FILTER (WHERE m.kind = 'voice')
+             FROM meetings m
+             WHERE m.starts_at >= now() - interval '30 days' AND m.starts_at <= now() AND {ORG_MEETING}"
+        ))
+        .bind(org_id)
+        .fetch_one(&self.0)
+        .await?;
+        let (meetings_prev_30d, meeting_minutes_prev_30d): (i64, i64) = sqlx::query_as(&format!(
+            "SELECT COUNT(*), COALESCE(SUM(m.duration_min), 0)::bigint
+         FROM meetings m
+         WHERE m.starts_at >= now() - interval '60 days'
+           AND m.starts_at < now() - interval '30 days' AND {ORG_MEETING}"
+        ))
+        .bind(org_id)
+        .fetch_one(&self.0)
+        .await?;
+
+        let top_organizers: Vec<(String, i64)> = sqlx::query_as(&format!(
+            "SELECT u.username, COUNT(*) AS count FROM meetings m
+         JOIN users u ON u.id = m.owner_id
+         WHERE m.starts_at >= now() - interval '30 days' AND m.starts_at <= now() AND {ORG_MEETING}
+         GROUP BY u.username ORDER BY count DESC, u.username LIMIT 5"
+        ))
+        .bind(org_id)
+        .fetch_all(&self.0)
+        .await?;
+
+        let (active_users_30d,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(DISTINCT u) FROM (
+             SELECT m.owner_id AS u FROM meetings m
+             WHERE m.starts_at >= now() - interval '30 days'
+           UNION
+             SELECT mi.user_id FROM meeting_invitees mi
+             JOIN meetings m ON m.id = mi.meeting_id
+             WHERE m.starts_at >= now() - interval '30 days'
+         ) act
+         JOIN org_members om ON om.user_id = act.u AND om.org_id = $1",
+        )
+        .bind(org_id)
+        .fetch_one(&self.0)
+        .await?;
+
+        let (active_users_prev_30d,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(DISTINCT u) FROM (
+             SELECT m.owner_id AS u FROM meetings m
+             WHERE m.starts_at >= now() - interval '60 days' AND m.starts_at < now() - interval '30 days'
+           UNION
+             SELECT mi.user_id FROM meeting_invitees mi
+             JOIN meetings m ON m.id = mi.meeting_id
+             WHERE m.starts_at >= now() - interval '60 days' AND m.starts_at < now() - interval '30 days'
+         ) act
+         JOIN org_members om ON om.user_id = act.u AND om.org_id = $1",
+    )
+    .bind(org_id)
+    .fetch_one(&self.0)
+    .await?;
+
+        let (members_total,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM org_members WHERE org_id = $1")
+                .bind(org_id)
+                .fetch_one(&self.0)
+                .await?;
+
+        let (recordings_total, recordings_bytes): (i64, i64) = sqlx::query_as(&format!(
+            "SELECT COUNT(*), COALESCE(SUM(r.size_bytes), 0)::bigint FROM recordings r WHERE {}",
+            recording_uploader_in_org_sql("$1", "r.uploader_id")
+        ))
+        .bind(org_id)
+        .fetch_one(&self.0)
+        .await?;
+
+        let meetings_per_week: Vec<(DateTime<Utc>, i64, i64)> = sqlx::query_as(&format!(
+            "SELECT date_trunc('week', m.starts_at) AS week_start, COUNT(*) AS count,
+                COALESCE(SUM(m.duration_min), 0)::bigint AS minutes
+         FROM meetings m
+         WHERE m.starts_at >= date_trunc('week', now()) - interval '7 weeks'
+           AND m.starts_at < date_trunc('week', now()) + interval '1 week'
+           AND {ORG_MEETING}
+         GROUP BY 1 ORDER BY 1",
+        ))
+        .bind(org_id)
+        .fetch_all(&self.0)
+        .await?;
+
+        // Qualidade das chamadas: agregado das amostras QoS dos membros da org
+        // (rooms não têm org_id — o scoping é pelo utilizador que reporta).
+        // As percentagens novas dividem pelo número de amostras que TRAZEM o campo
+        // (`COUNT(q.score)`), não pelo total. Dividir pelo total misturaria clientes
+        // antigos — que não reportam — com clientes bons, e a percentagem de
+        // problemas apareceria artificialmente baixa à medida que a versão nova
+        // fosse sendo adoptada. `NULLIF(...,0)` devolve NULL enquanto não houver
+        // nenhuma amostra com o campo, e NULL lê-se «ainda não sei», que é a
+        // verdade — ao contrário de um zero.
+        let quality: QualityRow = sqlx::query_as(
+        "SELECT COUNT(*) AS samples,
+                AVG(q.rtt_ms)::float8 AS rtt_ms,
+                AVG(q.loss_pct)::float8 AS loss_pct,
+                (100.0 * COUNT(*) FILTER (WHERE q.loss_pct < 2.0) / NULLIF(COUNT(*), 0))::float8 AS good_pct,
+                (100.0 * COUNT(*) FILTER (WHERE q.loss_pct > 5.0) / NULLIF(COUNT(*), 0))::float8 AS poor_pct,
+                AVG(q.score)::float8 AS score,
+                (100.0 * COUNT(*) FILTER (WHERE q.score < 60)
+                    / NULLIF(COUNT(q.score), 0))::float8 AS low_score_pct,
+                (100.0 * COUNT(*) FILTER (WHERE q.turn_relay)
+                    / NULLIF(COUNT(q.turn_relay), 0))::float8 AS turn_relay_pct,
+                (100.0 * COUNT(*) FILTER (WHERE q.limited_by = 'cpu')
+                    / NULLIF(COUNT(q.limited_by), 0))::float8 AS cpu_limited_pct
+         FROM call_quality_samples q
+         JOIN org_members om ON om.user_id = q.user_id AND om.org_id = $1
+         WHERE q.created_at > now() - interval '30 days'",
+    )
+    .bind(org_id)
+    .fetch_one(&self.0)
+    .await?;
+
+        Ok(Overview {
+            current: Period {
+                meetings: meetings_30d,
+                minutes: meeting_minutes_30d,
+                active_users: active_users_30d,
+            },
+            previous: Period {
+                meetings: meetings_prev_30d,
+                minutes: meeting_minutes_prev_30d,
+                active_users: active_users_prev_30d,
+            },
+            video: video_30d,
+            voice: voice_30d,
+            members: members_total,
+            recordings: recordings_total,
+            recordings_bytes,
+            top_organizers,
+            weeks: meetings_per_week,
+            quality: Quality {
+                samples: quality.samples,
+                rtt_ms: quality.rtt_ms,
+                loss_pct: quality.loss_pct,
+                good_pct: quality.good_pct,
+                poor_pct: quality.poor_pct,
+                score: quality.score,
+                low_score_pct: quality.low_score_pct,
+                turn_relay_pct: quality.turn_relay_pct,
+                cpu_limited_pct: quality.cpu_limited_pct,
+            },
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl StatsRepository for PgStats {
+    async fn overview(&self, org_id: Uuid) -> Result<Overview, DomainError> {
+        self.load(org_id).await.map_err(DomainError::internal)
     }
 }
 
