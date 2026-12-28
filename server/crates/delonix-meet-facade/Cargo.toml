@@ -13,6 +13,7 @@ delonix-meet-core = { path = "../delonix-meet-core" }
 # Só o núcleo do framework: sem IO, sem transporte e sem camada de dados.
 seiva-core = "=0.7.0"
 serde.workspace = true
+serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 # O esquema OpenAPI dos DTOs. Mesma versão do monólito, para haver UMA cópia do

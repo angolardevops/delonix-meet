@@ -6,8 +6,8 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use delonix_meet_application::mfa::MfaService;
-use delonix_meet_domain::identity::factors::Factors;
-use delonix_meet_domain::identity::mfa::{AttemptGuard, MfaPolicy, MfaRepository, RepositoryError};
+use delonix_meet_domain::identity::factors::{FactorSource, Factors};
+use delonix_meet_domain::identity::mfa::{AttemptGuard, MfaPolicy, RepositoryError};
 use delonix_meet_facade::mfa::{CodigoReq, CodigosRecuperacao, EstadoMfa, Inscricao, Mfa};
 use delonix_meet_store::identity::mfa::PgMfa;
 
@@ -31,7 +31,7 @@ impl AttemptGuard for Limiter<'_> {
 }
 
 /// A regra vive em `org.rs` e não se copia.
-struct OrgPolicy<'a>(&'a AppState);
+pub(crate) struct OrgPolicy<'a>(pub &'a AppState);
 
 #[async_trait::async_trait]
 impl MfaPolicy for OrgPolicy<'_> {
@@ -169,6 +169,11 @@ pub async fn regenerar_codigos(
         .regenerate_backup_codes(auth.user_id)
         .await?;
     Ok(Json(codes))
+}
+
+/// O estado do TOTP, para o resumo «Segurança».
+pub(crate) async fn status(state: &AppState, user_id: Uuid) -> Result<EstadoMfa, ApiError> {
+    Ok(service(state).status(user_id).await?)
 }
 
 /// Está o TOTP activo nesta conta? (quem pede um CÓDIGO pergunta isto; o

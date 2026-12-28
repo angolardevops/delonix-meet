@@ -228,6 +228,23 @@ where
     .unwrap_or(false))
 }
 
+/// O estado da palavra-passe, para o resumo «Segurança».
+pub(crate) async fn password_status(
+    state: &AppState,
+    user_id: Uuid,
+) -> Result<PasswordStatus, ApiError> {
+    let managed_by_odoo = is_odoo_managed(state, user_id).await?;
+    let changed_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT password_changed_at FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(&state.db)
+            .await?;
+    Ok(PasswordStatus {
+        managed_by_odoo,
+        changed_at: if managed_by_odoo { None } else { changed_at },
+    })
+}
+
 /// Alteração do perfil. Campo omisso = não muda. Um campo desconhecido é
 /// `422`; um campo só de leitura (`legal_name`, `email`, `department`) é `409`.
 #[derive(Debug, Deserialize, Default, utoipa::ToSchema)]

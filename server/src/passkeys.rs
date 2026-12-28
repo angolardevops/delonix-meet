@@ -18,7 +18,7 @@
 //! que a pessoa continua activa no ERP; entrar só com a chave contornava isso.
 //!
 //! O estado de cada cerimónia vive na base (`webauthn_ceremonies`), é consumido
-//! UMA vez e expira em [`CEREMONY_TTL_SECS`]: um desafio reutilizável seria um
+//! UMA vez e expira ao fim de cinco minutos: um desafio reutilizável seria um
 //! replay, e guardá-lo em memória partia com duas réplicas.
 
 use axum::{
@@ -28,22 +28,26 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use delonix_meet_core::{DomainError, ErrorKind};
-use delonix_meet_domain::identity::factors::{self, Factor};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
 use webauthn_rs::prelude::{
-    Passkey, PasskeyAuthentication, PasskeyRegistration, PublicKeyCredential,
-    RegisterPublicKeyCredential, Webauthn, WebauthnBuilder,
+    Passkey, PublicKeyCredential, RegisterPublicKeyCredential, Webauthn, WebauthnBuilder,
 };
 
-use crate::{auth::AuthUser, error::ApiError, AppState};
+use delonix_meet_application::passkeys::PasskeyService;
+use delonix_meet_domain::identity::passkeys::{
+    AccountLabel, Authenticator, AuthenticatorError, Challenge, StoredCredential,
+};
+use delonix_meet_facade::passkeys::{
+    FinishRegistrationReq, PasskeyInfo, PasskeyList, Passkeys, WebauthnOptions,
+};
+use delonix_meet_store::identity::{mfa::PgMfa, passkeys::PgPasskeys};
 
-pub const CEREMONY_TTL_SECS: i64 = 5 * 60;
-pub const NAME_MAX: usize = 60;
-/// Tecto de chaves por conta (a lista vai inteira no desafio de login).
-pub const MAX_PASSKEYS: i64 = 20;
+use crate::mfa::OrgPolicy;
+use crate::seiva_ports::AuditTrail;
+use crate::{auth::AuthUser, error::ApiError, AppState};
 
 /// Constrói o `Webauthn` a partir da configuração. `None` sem RP ID e origem —
 /// e aí as rotas respondem `passkeys.not_configured` em vez de inventar.
@@ -66,135 +70,131 @@ pub fn build(config: &crate::config::Config) -> Option<Arc<Webauthn>> {
     }
 }
 
-fn webauthn(state: &AppState) -> Result<&Webauthn, ApiError> {
-    state.webauthn.as_deref().ok_or_else(|| {
-        DomainError::new(
-            ErrorKind::Unavailable,
-            "passkeys.not_configured",
-            "as chaves de acesso não estão configuradas nesta instalação (WEBAUTHN_RP_ID / WEBAUTHN_RP_ORIGIN)",
-        )
-        .into()
-    })
+/// O porto [`Authenticator`] sobre a `webauthn-rs`.
+struct WebauthnRs(Arc<Webauthn>);
+
+fn broken(e: impl std::fmt::Display) -> AuthenticatorError {
+    AuthenticatorError::Broken(e.to_string())
 }
 
-fn webauthn_error(code: &'static str, e: impl std::fmt::Display) -> ApiError {
-    tracing::info!(error = %e, code, "WebAuthn recusado");
-    DomainError::new(
-        ErrorKind::Unauthenticated,
-        code,
-        "a chave de acesso não foi aceite",
-    )
-    .into()
+fn refused(e: impl std::fmt::Display) -> AuthenticatorError {
+    tracing::info!(error = %e, "WebAuthn recusado");
+    AuthenticatorError::Refused(e.to_string())
 }
 
-// ---------------------------------------------------------------------------
-//  Factores e cerimónias
-// ---------------------------------------------------------------------------
-
-pub(crate) async fn count(db: &sqlx::PgPool, user_id: Uuid) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT COUNT(*) FROM user_passkeys WHERE user_id = $1")
-        .bind(user_id)
-        .fetch_one(db)
-        .await
+fn malformed(e: impl std::fmt::Display) -> AuthenticatorError {
+    tracing::info!(error = %e, "WebAuthn ilegível");
+    AuthenticatorError::Malformed(e.to_string())
 }
 
-async fn load_passkeys(db: &sqlx::PgPool, user_id: Uuid) -> Result<Vec<(Uuid, Passkey)>, ApiError> {
-    let rows: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
-        "SELECT id, credential FROM user_passkeys WHERE user_id = $1 ORDER BY created_at",
-    )
-    .bind(user_id)
-    .fetch_all(db)
-    .await?;
-    rows.into_iter()
-        .map(|(id, v)| {
-            serde_json::from_value::<Passkey>(v)
-                .map(|p| (id, p))
-                .map_err(ApiError::internal)
+fn parse(stored: &[StoredCredential]) -> Result<Vec<(Uuid, Passkey)>, AuthenticatorError> {
+    stored
+        .iter()
+        .map(|c| {
+            serde_json::from_value(c.credential.clone())
+                .map(|p| (c.id, p))
+                .map_err(broken)
         })
         .collect()
 }
 
-async fn save_ceremony(
-    state: &AppState,
-    user_id: Uuid,
-    kind: &str,
-    ceremony_state: serde_json::Value,
-) -> Result<(Uuid, DateTime<Utc>), ApiError> {
-    Ok(sqlx::query_as(
-        "INSERT INTO webauthn_ceremonies (user_id, kind, state, expires_at)
-         VALUES ($1, $2, $3, now() + make_interval(secs => $4))
-         RETURNING id, expires_at",
-    )
-    .bind(user_id)
-    .bind(kind)
-    .bind(ceremony_state)
-    .bind(CEREMONY_TTL_SECS as f64)
-    .fetch_one(&state.db)
-    .await?)
-}
-
-/// Consome a cerimónia (uma vez só). Uma cerimónia de outra pessoa, de outro
-/// tipo ou vencida é o mesmo que inexistente.
-async fn take_ceremony(
-    state: &AppState,
-    id: Uuid,
-    user_id: Uuid,
-    kind: &str,
-) -> Result<serde_json::Value, ApiError> {
-    sqlx::query_scalar(
-        "DELETE FROM webauthn_ceremonies
-          WHERE id = $1 AND user_id = $2 AND kind = $3 AND expires_at > now()
-          RETURNING state",
-    )
-    .bind(id)
-    .bind(user_id)
-    .bind(kind)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| {
-        DomainError::not_found("passkeys.ceremony_not_found")
-            .with_message("a cerimónia não existe, já foi usada ou expirou: comece de novo")
-            .into()
+fn challenge(
+    options: impl Serialize,
+    state: impl Serialize,
+) -> Result<Challenge, AuthenticatorError> {
+    Ok(Challenge {
+        options: serde_json::to_value(options).map_err(broken)?,
+        state: serde_json::to_value(state).map_err(broken)?,
     })
 }
 
-// ---------------------------------------------------------------------------
-//  Tipos
-// ---------------------------------------------------------------------------
+impl Authenticator for WebauthnRs {
+    fn start_registration(
+        &self,
+        user_id: Uuid,
+        account: &AccountLabel,
+        existing: &[StoredCredential],
+    ) -> Result<Challenge, AuthenticatorError> {
+        let exclude = parse(existing)?
+            .iter()
+            .map(|(_, p)| p.cred_id().clone())
+            .collect();
+        let (options, state) = self
+            .0
+            .start_passkey_registration(user_id, &account.email, &account.name, Some(exclude))
+            .map_err(broken)?;
+        challenge(options, state)
+    }
 
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct PasskeyInfo {
-    pub id: Uuid,
-    pub name: String,
-    pub created_at: DateTime<Utc>,
-    pub last_used_at: Option<DateTime<Utc>>,
+    fn verify_registration(
+        &self,
+        state: Value,
+        response: Value,
+    ) -> Result<(String, Value), AuthenticatorError> {
+        let state = serde_json::from_value(state).map_err(broken)?;
+        let response: RegisterPublicKeyCredential =
+            serde_json::from_value(response).map_err(malformed)?;
+        let passkey = self
+            .0
+            .finish_passkey_registration(&response, &state)
+            .map_err(refused)?;
+        let credential_id = serde_json::to_value(passkey.cred_id())
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .ok_or_else(|| broken("credential id"))?;
+        Ok((
+            credential_id,
+            serde_json::to_value(&passkey).map_err(broken)?,
+        ))
+    }
+
+    fn start_authentication(
+        &self,
+        existing: &[StoredCredential],
+    ) -> Result<Challenge, AuthenticatorError> {
+        let passkeys: Vec<Passkey> = parse(existing)?.into_iter().map(|(_, p)| p).collect();
+        let (options, state) = self
+            .0
+            .start_passkey_authentication(&passkeys)
+            .map_err(broken)?;
+        challenge(options, state)
+    }
+
+    fn verify_authentication(
+        &self,
+        state: Value,
+        response: Value,
+        existing: &[StoredCredential],
+    ) -> Result<Vec<StoredCredential>, AuthenticatorError> {
+        let state = serde_json::from_value(state).map_err(broken)?;
+        let response: PublicKeyCredential = serde_json::from_value(response).map_err(malformed)?;
+        let result = self
+            .0
+            .finish_passkey_authentication(&response, &state)
+            .map_err(refused)?;
+        parse(existing)?
+            .into_iter()
+            .filter(|(_, p)| p.cred_id() == result.cred_id())
+            .map(|(id, mut p)| {
+                p.update_credential(&result);
+                serde_json::to_value(&p)
+                    .map(|credential| StoredCredential { id, credential })
+                    .map_err(broken)
+            })
+            .collect()
+    }
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct PasskeyList {
-    pub items: Vec<PasskeyInfo>,
-}
+type Service<'a> = PasskeyService<PgPasskeys, PgMfa, WebauthnRs, OrgPolicy<'a>, AuditTrail>;
 
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct WebauthnOptions {
-    /// Id da cerimónia, a devolver no passo seguinte.
-    pub ceremony_id: Uuid,
-    /// `CredentialCreationOptions` / `CredentialRequestOptions` para
-    /// `navigator.credentials.create/get` (campos binários em base64url).
-    #[schema(value_type = Object)]
-    pub options: serde_json::Value,
-    pub expires_at: DateTime<Utc>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct FinishRegistrationReq {
-    pub ceremony_id: Uuid,
-    /// Nome para a pessoa reconhecer a chave (1–60).
-    pub name: String,
-    /// O `PublicKeyCredential` devolvido por `navigator.credentials.create`.
-    #[schema(value_type = Object)]
-    pub credential: serde_json::Value,
+fn service(state: &AppState) -> Service<'_> {
+    PasskeyService {
+        repository: PgPasskeys::new(state.db.clone()),
+        factors: PgMfa::new(state.db.clone()),
+        authenticator: state.webauthn.clone().map(WebauthnRs),
+        policy: OrgPolicy(state),
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -284,28 +284,9 @@ pub async fn security(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<SecurityOverview>, ApiError> {
-    let (enabled_at, pending_row): (Option<DateTime<Utc>>, bool) =
-        sqlx::query_as::<_, (Option<DateTime<Utc>>,)>(
-            "SELECT enabled_at FROM user_mfa WHERE user_id = $1",
-        )
-        .bind(auth.user_id)
-        .fetch_optional(&state.db)
-        .await?
-        .map(|(e,)| (e, true))
-        .unwrap_or((None, false));
-    let backup_codes_left: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM user_mfa_backup_codes WHERE user_id = $1 AND used_at IS NULL",
-    )
-    .bind(auth.user_id)
-    .fetch_one(&state.db)
-    .await?;
-    let passkeys = count(&state.db, auth.user_id).await?;
-    let odoo = crate::account::is_odoo_managed(&state, auth.user_id).await?;
-    let changed_at: Option<DateTime<Utc>> =
-        sqlx::query_scalar("SELECT password_changed_at FROM users WHERE id = $1")
-            .bind(auth.user_id)
-            .fetch_one(&state.db)
-            .await?;
+    let totp = crate::mfa::status(&state, auth.user_id).await?;
+    let factors = crate::mfa::factors(&state.db, auth.user_id).await?;
+    let password = crate::account::password_status(&state, auth.user_id).await?;
     let reauth_until = auth.reauthenticated_at.and_then(|t| {
         let until = t + chrono::Duration::seconds(
             delonix_meet_domain::identity::session::REAUTH_WINDOW_SECS,
@@ -313,19 +294,16 @@ pub async fn security(
         (until > Utc::now()).then_some(until)
     });
     Ok(Json(SecurityOverview {
-        two_factor_enabled: enabled_at.is_some() || passkeys > 0,
+        two_factor_enabled: factors.any(),
         required_by_organization: crate::org::any_org_requires_mfa(&state, auth.user_id).await?,
-        password: crate::account::PasswordStatus {
-            managed_by_odoo: odoo,
-            changed_at: if odoo { None } else { changed_at },
-        },
+        password,
         totp: TotpStatus {
-            enabled: enabled_at.is_some(),
-            pending: pending_row && enabled_at.is_none(),
-            backup_codes_left,
+            enabled: totp.enabled,
+            pending: totp.pending,
+            backup_codes_left: totp.backup_codes_left,
         },
         passkeys: PasskeysStatus {
-            count: passkeys,
+            count: factors.passkeys,
             availability: if state.webauthn.is_some() {
                 "available"
             } else {
@@ -350,15 +328,7 @@ pub async fn list(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<PasskeyList>, ApiError> {
-    let items = sqlx::query_as(
-        "SELECT id, name, created_at, last_used_at FROM user_passkeys
-          WHERE user_id = $1 ORDER BY created_at, id LIMIT $2",
-    )
-    .bind(auth.user_id)
-    .bind(MAX_PASSKEYS)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(PasskeyList { items }))
+    Ok(Json(service(&state).list(auth.user_id).await?))
 }
 
 /// Uma chave de acesso minha.
@@ -377,15 +347,7 @@ pub async fn get_one(
     auth: AuthUser,
     Path(passkey_id): Path<Uuid>,
 ) -> Result<Json<PasskeyInfo>, ApiError> {
-    sqlx::query_as(
-        "SELECT id, name, created_at, last_used_at FROM user_passkeys WHERE id = $1 AND user_id = $2",
-    )
-    .bind(passkey_id)
-    .bind(auth.user_id)
-    .fetch_optional(&state.db)
-    .await?
-    .map(Json)
-    .ok_or_else(|| DomainError::not_found("passkeys.not_found").into())
+    Ok(Json(service(&state).get(auth.user_id, passkey_id).await?))
 }
 
 /// Método personalizado: começa o registo de uma chave de acesso. Devolve as
@@ -405,37 +367,10 @@ pub async fn begin_registration(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<WebauthnOptions>, ApiError> {
-    let wa = webauthn(&state)?;
+    let service = service(&state);
+    service.ready().await?;
     crate::sessions::require_recent(&auth)?;
-    let existing = load_passkeys(&state.db, auth.user_id).await?;
-    if existing.len() as i64 >= MAX_PASSKEYS {
-        return Err(DomainError::conflict(
-            "passkeys.limit_reached",
-            format!("no máximo {MAX_PASSKEYS} chaves de acesso por conta"),
-        )
-        .into());
-    }
-    let (email, name): (String, String) =
-        sqlx::query_as("SELECT email, COALESCE(display_name, username) FROM users WHERE id = $1")
-            .bind(auth.user_id)
-            .fetch_one(&state.db)
-            .await?;
-    let exclude = existing.iter().map(|(_, p)| p.cred_id().clone()).collect();
-    let (ccr, reg) = wa
-        .start_passkey_registration(auth.user_id, &email, &name, Some(exclude))
-        .map_err(ApiError::internal)?;
-    let (ceremony_id, expires_at) = save_ceremony(
-        &state,
-        auth.user_id,
-        "registration",
-        serde_json::to_value(&reg).map_err(ApiError::internal)?,
-    )
-    .await?;
-    Ok(Json(WebauthnOptions {
-        ceremony_id,
-        options: serde_json::to_value(&ccr).map_err(ApiError::internal)?,
-        expires_at,
-    }))
+    Ok(Json(service.begin_registration(auth.user_id).await?))
 }
 
 /// Conclui o registo com a resposta do autenticador. A cerimónia é consumida
@@ -459,56 +394,10 @@ pub async fn finish_registration(
     auth: AuthUser,
     Json(req): Json<FinishRegistrationReq>,
 ) -> Result<Response, ApiError> {
-    let wa = webauthn(&state)?;
+    let service = service(&state);
+    service.ready().await?;
     crate::sessions::require_recent(&auth)?;
-    let name = req.name.trim();
-    if name.is_empty() || name.chars().count() > NAME_MAX || name.chars().any(|c| c.is_control()) {
-        return Err(DomainError::invalid(
-            "passkeys.invalid_name",
-            format!("o nome da chave tem de ter 1-{NAME_MAX} caracteres"),
-        )
-        .into());
-    }
-    let reg_state: PasskeyRegistration = serde_json::from_value(
-        take_ceremony(&state, req.ceremony_id, auth.user_id, "registration").await?,
-    )
-    .map_err(ApiError::internal)?;
-    let credential: RegisterPublicKeyCredential = serde_json::from_value(req.credential)
-        .map_err(|e| webauthn_error("passkeys.registration_failed", e))?;
-    let passkey = wa
-        .finish_passkey_registration(&credential, &reg_state)
-        .map_err(|e| webauthn_error("passkeys.registration_failed", e))?;
-    let credential_id = serde_json::to_value(passkey.cred_id())
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .ok_or_else(|| ApiError::internal("credential id"))?;
-    let info: PasskeyInfo = sqlx::query_as(
-        "INSERT INTO user_passkeys (user_id, credential_id, credential, name)
-         VALUES ($1, $2, $3, $4)
-         RETURNING id, name, created_at, last_used_at",
-    )
-    .bind(auth.user_id)
-    .bind(&credential_id)
-    .bind(serde_json::to_value(&passkey).map_err(ApiError::internal)?)
-    .bind(name)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| match &e {
-        sqlx::Error::Database(db) if db.is_unique_violation() => DomainError::conflict(
-            "passkeys.already_registered",
-            "esta chave de acesso já está registada",
-        )
-        .into(),
-        _ => ApiError::from(e),
-    })?;
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "security.passkey_added",
-        &info.id.to_string(),
-    )
-    .await;
+    let info = service.finish_registration(auth.user_id, req).await?;
     Ok((
         StatusCode::CREATED,
         [(
@@ -540,39 +429,7 @@ pub async fn delete(
     Path(passkey_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     crate::sessions::require_recent(&auth)?;
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM user_passkeys WHERE id = $1 AND user_id = $2)",
-    )
-    .bind(passkey_id)
-    .bind(auth.user_id)
-    .fetch_one(&state.db)
-    .await?;
-    if !exists {
-        return Err(DomainError::not_found("passkeys.not_found").into());
-    }
-    // Com uma só chave, remover ESTA é remover o factor «chave de acesso»;
-    // com duas ou mais, o factor continua.
-    let current = crate::mfa::factors(&state.db, auth.user_id).await?;
-    if current.passkeys == 1 {
-        factors::check_removal(
-            crate::org::any_org_requires_mfa(&state, auth.user_id).await?,
-            current,
-            Factor::Passkey,
-        )?;
-    }
-    sqlx::query("DELETE FROM user_passkeys WHERE id = $1 AND user_id = $2")
-        .bind(passkey_id)
-        .bind(auth.user_id)
-        .execute(&state.db)
-        .await?;
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "security.passkey_removed",
-        &passkey_id.to_string(),
-    )
-    .await;
+    service(&state).delete(auth.user_id, passkey_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -603,35 +460,10 @@ pub async fn login_options(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PasskeyChallengeReq>,
 ) -> Result<Json<WebauthnOptions>, ApiError> {
-    let wa = webauthn(&state)?;
+    let service = service(&state);
+    service.ready().await?;
     let user_id = challenge_user(&state, &req.mfa_token)?;
-    let creds: Vec<Passkey> = load_passkeys(&state.db, user_id)
-        .await?
-        .into_iter()
-        .map(|(_, p)| p)
-        .collect();
-    if creds.is_empty() {
-        return Err(DomainError::precondition(
-            "passkeys.none_registered",
-            "esta conta não tem chaves de acesso: use o código do autenticador",
-        )
-        .into());
-    }
-    let (rcr, auth_state) = wa
-        .start_passkey_authentication(&creds)
-        .map_err(ApiError::internal)?;
-    let (ceremony_id, expires_at) = save_ceremony(
-        &state,
-        user_id,
-        "authentication",
-        serde_json::to_value(&auth_state).map_err(ApiError::internal)?,
-    )
-    .await?;
-    Ok(Json(WebauthnOptions {
-        ceremony_id,
-        options: serde_json::to_value(&rcr).map_err(ApiError::internal)?,
-        expires_at,
-    }))
+    Ok(Json(service.begin_authentication(user_id).await?))
 }
 
 /// Passo 2: verifica a asserção e abre a sessão. O refresh token vai no
@@ -654,40 +486,16 @@ pub async fn login(
     Json(req): Json<PasskeyLoginReq>,
 ) -> Result<Response, ApiError> {
     let ip = crate::rate_limit::client_ip(&headers, addr.ip(), state.config.trusted_proxy_hops);
-    let wa = webauthn(&state)?;
+    let service = service(&state);
+    service.ready().await?;
     let user_id = challenge_user(&state, &req.mfa_token)?;
     // O mesmo travão por conta do código TOTP.
     if !state.login_limiter.check(&format!("mfa:{user_id}")) {
         return Err(ApiError::TooManyRequests);
     }
-    let auth_state: PasskeyAuthentication = serde_json::from_value(
-        take_ceremony(&state, req.ceremony_id, user_id, "authentication").await?,
-    )
-    .map_err(ApiError::internal)?;
-    let fail = |e: &dyn std::fmt::Display| webauthn_error("passkeys.authentication_failed", e);
-    let credential: PublicKeyCredential =
-        serde_json::from_value(req.credential).map_err(|e| fail(&e))?;
-    let result = match wa.finish_passkey_authentication(&credential, &auth_state) {
-        Ok(r) => r,
-        Err(e) => {
-            crate::audit::log(&state.db, None, user_id, "auth.passkey_failed", "").await;
-            return Err(fail(&e));
-        }
-    };
-    // Contador e «usada por último» da chave que respondeu.
-    for (id, mut pk) in load_passkeys(&state.db, user_id).await? {
-        if pk.cred_id() == result.cred_id() {
-            pk.update_credential(&result);
-            sqlx::query(
-                "UPDATE user_passkeys SET credential = $3, last_used_at = now() WHERE id = $1 AND user_id = $2",
-            )
-            .bind(id)
-            .bind(user_id)
-            .bind(serde_json::to_value(&pk).map_err(ApiError::internal)?)
-            .execute(&state.db)
-            .await?;
-        }
-    }
+    service
+        .authenticate(user_id, req.ceremony_id, req.credential)
+        .await?;
     let user = crate::users::fetch_public(&state.db, user_id).await?;
     crate::audit::log(&state.db, None, user.id, "auth.login_passkey", &user.email).await;
     let session =

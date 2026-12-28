@@ -17,7 +17,6 @@ use sha1::Sha1;
 use uuid::Uuid;
 
 pub use super::api_key::RepositoryError;
-use super::factors::Factors;
 
 type HmacSha1 = Hmac<Sha1>;
 
@@ -217,7 +216,6 @@ pub struct BackupCode {
 #[async_trait]
 pub trait MfaRepository: Send + Sync {
     async fn enrollment(&self, user_id: Uuid) -> Result<Option<Enrollment>, RepositoryError>;
-    async fn factors(&self, user_id: Uuid) -> Result<Factors, RepositoryError>;
     async fn account_email(&self, user_id: Uuid) -> Result<Option<String>, RepositoryError>;
     /// Grava um segredo por confirmar, no lugar do que houver.
     async fn enroll(&self, user_id: Uuid, secret: &str) -> Result<(), RepositoryError>;
