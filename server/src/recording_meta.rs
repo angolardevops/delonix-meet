@@ -292,21 +292,6 @@ pub async fn transcript(
     Ok(Json(service(&state).transcript(auth.user_id, id).await?))
 }
 
-/// Valida o instante de um comentário/capítulo contra a duração medida.
-pub(crate) fn check_t_ms(t_ms: i64, duration_ms: Option<i64>) -> Result<(), ApiError> {
-    if t_ms < 0 {
-        return Err(ApiError::BadRequest("t_ms must be >= 0".into()));
-    }
-    if let Some(d) = duration_ms {
-        if t_ms > d {
-            return Err(ApiError::BadRequest(format!(
-                "t_ms ({t_ms}) passa do fim da gravação ({d} ms)"
-            )));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,14 +305,6 @@ mod tests {
         let muitas: Vec<String> = (0..21).map(|i| format!("t{i}")).collect();
         assert!(normalize_tags(&muitas).is_err());
         assert!(normalize_tags(&["a,b".into()]).is_err());
-    }
-
-    #[test]
-    fn instante_depois_do_fim_e_recusado() {
-        assert!(check_t_ms(1000, Some(2000)).is_ok());
-        assert!(check_t_ms(3000, Some(2000)).is_err());
-        assert!(check_t_ms(-1, None).is_err());
-        assert!(check_t_ms(99_999_999, None).is_ok());
     }
 }
 

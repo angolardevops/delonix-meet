@@ -37629,6 +37629,16 @@
             },
             "description": ""
           },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Já existe um capítulo nesse instante."
+          },
           "422": {
             "content": {
               "application/json": {

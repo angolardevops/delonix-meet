@@ -981,6 +981,11 @@ async fn chapters_crud_bounds_and_access(db: sqlx::PgPool) {
     let (st, one) = app.get(&location, Some(&f.carla.token)).await;
     assert_eq!(st, 200);
     assert_eq!(one["title"], "Orçamento");
+    // Um instante ocupado é engano de quem pede: dava um erro interno.
+    let again = json!({"t_ms": 300_000, "title": "Outra vez"});
+    let (st, taken) = app.post(&base, Some(&f.a.token), again).await;
+    assert_eq!(st, 409, "{taken}");
+    assert_eq!(taken["code"], "conflict");
 
     // Limites.
     for (body, code) in [

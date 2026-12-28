@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use delonix_meet_core::DomainError;
+use delonix_meet_domain::content::recording_chapters::{taken_instant, ChapterEditing};
 use delonix_meet_domain::content::{
     recording::MAX_CHAPTERS,
     recording_notes::{
@@ -47,6 +48,60 @@ impl PgChapters {
     #[must_use]
     pub fn new(db: PgPool) -> Self {
         Self { db }
+    }
+}
+
+/// Dois capítulos no mesmo instante é engano de quem pede, não avaria.
+fn taken_or_internal(e: sqlx::Error) -> DomainError {
+    match &e {
+        sqlx::Error::Database(db) if db.is_unique_violation() => taken_instant(),
+        _ => DomainError::internal(e),
+    }
+}
+
+#[async_trait]
+impl ChapterEditing for PgChapters {
+    async fn all(&self, recording_id: Uuid) -> Result<Vec<Chapter>, DomainError> {
+        let rows: Vec<ChapterRow> = sqlx::query_as(&format!(
+            "SELECT {CHAPTER_COLUMNS} FROM recording_chapters WHERE recording_id = $1 ORDER BY t_ms"
+        ))
+        .bind(recording_id)
+        .fetch_all(&self.db)
+        .await
+        .map_err(DomainError::internal)?;
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    async fn correct(
+        &self,
+        recording_id: Uuid,
+        id: Uuid,
+        t_ms: Option<i64>,
+        title: Option<&str>,
+    ) -> Result<Option<Chapter>, DomainError> {
+        // `manual` só quando algo mudou de facto: um PATCH sem campos (resave da
+        // UI, retry) não pode converter em silêncio um capítulo automático,
+        // tirando-o para sempre da geração futura (R232).
+        let row: Option<ChapterRow> = sqlx::query_as(&format!(
+            "UPDATE recording_chapters SET t_ms = COALESCE($3, t_ms), title = COALESCE($4, title),
+                    source = CASE WHEN $3 IS NOT NULL OR $4 IS NOT NULL
+                                  THEN 'manual' ELSE source END
+              WHERE recording_id = $1 AND id = $2 RETURNING {CHAPTER_COLUMNS}"
+        ))
+        .bind(recording_id)
+        .bind(id)
+        .bind(t_ms)
+        .bind(title)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(taken_or_internal)?;
+        Ok(row.map(Into::into))
+    }
+
+    async fn exists(&self, recording_id: Uuid, id: Uuid) -> Result<bool, DomainError> {
+        Ok(ChapterRepository::find(self, recording_id, id)
+            .await?
+            .is_some())
     }
 }
 
@@ -108,7 +163,7 @@ impl ChapterRepository for PgChapters {
         .bind(MAX_CHAPTERS)
         .fetch_optional(&self.db)
         .await
-        .map_err(DomainError::internal)?;
+        .map_err(taken_or_internal)?;
         Ok(row.map(Into::into))
     }
 
