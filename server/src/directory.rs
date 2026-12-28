@@ -23,7 +23,7 @@ use axum::{
 use chrono::{DateTime, Duration, Utc};
 use delonix_meet_application::{
     department::DepartmentService, directory::DirectoryService, entry_rules::EntryRulesService,
-    invitation::InvitationService,
+    invitation::InvitationService, tenant::TenantService,
 };
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::identity::authorization::{
@@ -44,9 +44,14 @@ use delonix_meet_facade::entry_rules::{AttendanceLog, EntryRules, EntryRulesAdmi
 use delonix_meet_facade::invitation::{
     Invitation, InvitationPage, InvitationQuery, InvitationWithToken, Invitations,
 };
+use delonix_meet_facade::tenant::{
+    ConcurrencyLimit, ConcurrencyLimitReq, OperatorOrgPage, OperatorOrgSummary, OperatorQuotasReq,
+    SeatLimitReq, Tenants,
+};
 use delonix_meet_facade::Caller;
 use delonix_meet_store::organization::{
     department::PgDepartments, entry_rules::PgEntryRules, invitation::PgInvitations,
+    tenant::PgTenants,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -1401,12 +1406,6 @@ pub async fn import_users(
 //  Departamentos
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize)]
-struct NameCursor {
-    name: String,
-    id: Uuid,
-}
-
 fn departments(
     state: &AppState,
 ) -> DepartmentService<PgDepartments<crate::org::DepartmentMembership>, AuditTrail> {
@@ -1667,22 +1666,11 @@ pub async fn release_seats(
     }))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct SeatLimitReq {
-    /// `null` = sem tecto.
-    pub max_seats: Option<i64>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct ConcurrencyLimitReq {
-    /// Participantes concorrentes que a organização pode ter em cada nó de
-    /// media. `null` = o valor por omissão do nó (`ORG_MAX_PARTICIPANTS`).
-    pub max_concurrent_participants: Option<i32>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct ConcurrencyLimit {
-    pub max_concurrent_participants: Option<i32>,
+fn tenants(state: &AppState) -> TenantService<PgTenants, AuditTrail> {
+    TenantService {
+        repository: PgTenants::new(state.db.clone(), crate::org::active_member_count_sql),
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
 /// Tecto de participantes concorrentes de uma organização, por nó — só o
@@ -1706,32 +1694,10 @@ pub async fn operator_set_concurrency(
     Json(req): Json<ConcurrencyLimitReq>,
 ) -> Result<Json<ConcurrencyLimit>, ApiError> {
     crate::storage::require_platform_admin(&state, auth.user_id)?;
-    if req.max_concurrent_participants.is_some_and(|n| n <= 0) {
-        return Err(ApiError::BadRequest(
-            "max_concurrent_participants tem de ser maior que zero (ou null)".into(),
-        ));
-    }
-    let n = sqlx::query("UPDATE organizations SET max_concurrent_participants = $2 WHERE id = $1")
-        .bind(org_id)
-        .bind(req.max_concurrent_participants)
-        .execute(&state.db)
-        .await?
-        .rows_affected();
-    if n == 0 {
-        return Err(ApiError::NotFound);
-    }
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "org.concurrency_limit_set",
-        &serde_json::json!({"max_concurrent_participants": req.max_concurrent_participants})
-            .to_string(),
-    )
-    .await;
-    Ok(Json(ConcurrencyLimit {
-        max_concurrent_participants: req.max_concurrent_participants,
-    }))
+    let limit = tenants(&state)
+        .set_concurrency(auth.user_id, org_id, req)
+        .await?;
+    Ok(Json(limit))
 }
 
 /// Tecto de lugares de uma organização — só o operador da plataforma.
@@ -1752,72 +1718,15 @@ pub async fn operator_set_seats(
     Json(req): Json<SeatLimitReq>,
 ) -> Result<Json<crate::org::SeatSummary>, ApiError> {
     crate::storage::require_platform_admin(&state, auth.user_id)?;
-    let limit = delonix_meet_domain::organization::seats::validate_limit(req.max_seats)?;
-    let n = sqlx::query("UPDATE organizations SET max_seats = $2 WHERE id = $1")
-        .bind(org_id)
-        .bind(limit)
-        .execute(&state.db)
-        .await?
-        .rows_affected();
-    if n == 0 {
-        return Err(ApiError::NotFound);
-    }
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "org.seat_limit_set",
-        &serde_json::json!({"max_seats": limit}).to_string(),
-    )
-    .await;
+    tenants(&state)
+        .set_seat_limit(auth.user_id, org_id, req)
+        .await?;
     Ok(Json(crate::org::seat_summary(&state, org_id, 60).await?))
 }
 
 // ---------------------------------------------------------------------------
 //  Operador: listagem e quotas por organização (backoffice)
 // ---------------------------------------------------------------------------
-
-/// A mesma selecção de colunas da listagem e do detalhe de operador — uma só
-/// fonte, chamada pelas três rotas em vez de copiada. A contagem de membros
-/// vem de `org::active_member_count_sql` (regra 1: pertença decide-se em
-/// `org.rs`, não se escreve `org_members` à mão aqui).
-fn operator_org_select() -> String {
-    let member_count = crate::org::active_member_count_sql("o.id");
-    format!(
-        "SELECT o.id, o.name, o.slug, o.domain, o.created_at,
-                {member_count} AS member_count,
-                o.max_groups, o.max_rooms, o.max_meetings, o.max_storage_bytes,
-                o.max_seats, o.max_concurrent_participants
-           FROM organizations o"
-    )
-}
-
-/// Uma organização vista pelo operador: identidade + os seis tectos de plano.
-/// Sem uso agregado (lugares ocupados, bytes ocupados) — isso é só o
-/// detalhe (`OperatorOrgDetail`).
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct OperatorOrgSummary {
-    pub id: Uuid,
-    pub name: String,
-    pub slug: String,
-    pub domain: String,
-    pub created_at: DateTime<Utc>,
-    /// Membros activos (sem convites pendentes nem arquivados).
-    pub member_count: i64,
-    pub max_groups: Option<i32>,
-    pub max_rooms: Option<i32>,
-    pub max_meetings: Option<i32>,
-    pub max_storage_bytes: Option<i64>,
-    pub max_seats: Option<i64>,
-    pub max_concurrent_participants: Option<i32>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct OperatorOrgPage {
-    pub items: Vec<OperatorOrgSummary>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
 
 /// Detalhe de uma organização para o operador: os tectos de plano MAIS o uso
 /// real (lugares ocupados, bytes ocupados).
@@ -1826,17 +1735,6 @@ pub struct OperatorOrgDetail {
     pub org: OperatorOrgSummary,
     pub seats: crate::org::SeatSummary,
     pub storage: crate::usage::OrgStorageUsage,
-}
-
-/// Uma organização pelo `id`, nas colunas de `operator_org_select()` — usado
-/// pelo detalhe e pela resposta de `operator_set_quotas` (que devolve o
-/// recurso actualizado, como os irmãos `seats`/`concurrency`).
-async fn load_operator_org(state: &AppState, org_id: Uuid) -> Result<OperatorOrgSummary, ApiError> {
-    sqlx::query_as(&format!("{} WHERE o.id = $1", operator_org_select()))
-        .bind(org_id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(ApiError::NotFound)
 }
 
 /// Organizações da plataforma, paginadas por nome — só o operador. Sem uso
@@ -1859,29 +1757,7 @@ pub async fn list_operator_organizations(
         page_size: q.page_size,
         page_token: q.page_token,
     };
-    let size = page.size();
-    let cursor: Option<NameCursor> = page.cursor()?;
-    let select = operator_org_select();
-    let rows: Vec<OperatorOrgSummary> = sqlx::query_as(&format!(
-        "{select}
-          WHERE ($1::text IS NULL OR (lower(o.name), o.id) > ($1, $2))
-          ORDER BY lower(o.name), o.id LIMIT $3"
-    ))
-    .bind(cursor.as_ref().map(|c| c.name.clone()))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let p = delonix_meet_core::page::Page::from_overfetch(rows, size, |o: &OperatorOrgSummary| {
-        NameCursor {
-            name: o.name.to_lowercase(),
-            id: o.id,
-        }
-    });
-    Ok(Json(OperatorOrgPage {
-        items: p.items,
-        next_page_token: p.next_page_token,
-    }))
+    Ok(Json(tenants(&state).list(page).await?))
 }
 
 /// Detalhe de uma organização, com uso real — só o operador. As rotas do
@@ -1903,32 +1779,12 @@ pub async fn get_operator_organization(
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<OperatorOrgDetail>, ApiError> {
     crate::storage::require_platform_admin(&state, auth.user_id)?;
-    let org = load_operator_org(&state, org_id).await?;
+    let org = tenants(&state).get(org_id).await?;
     Ok(Json(OperatorOrgDetail {
         seats: crate::org::seat_summary(&state, org_id, 60).await?,
         storage: crate::usage::org_storage_usage_for(&state, org_id).await?,
         org,
     }))
-}
-
-/// Corpo de `PUT /api/operator/v1/organizations/{org_id}/quotas`.
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct OperatorQuotasReq {
-    /// `null`/negativo = ilimitado.
-    #[serde(default)]
-    pub max_groups: Option<i32>,
-    /// `null`/negativo = ilimitado.
-    #[serde(default)]
-    pub max_rooms: Option<i32>,
-    /// `null`/negativo = ilimitado.
-    #[serde(default)]
-    pub max_meetings: Option<i32>,
-    /// `'freeswitch' | 'provider'`. Omisso ou fora do enum mantém o actual.
-    #[serde(default)]
-    pub voice_media_backend: Option<String>,
-    /// `'shared' | 'dedicated'`. Omisso ou fora do enum mantém o actual.
-    #[serde(default)]
-    pub voice_did_model: Option<String>,
 }
 
 /// Quotas de plano de uma organização — só o operador da plataforma. PUT
@@ -1953,49 +1809,10 @@ pub async fn operator_set_quotas(
     Json(req): Json<OperatorQuotasReq>,
 ) -> Result<Json<OperatorOrgSummary>, ApiError> {
     crate::storage::require_platform_admin(&state, auth.user_id)?;
-    // Quotas: None/negativo => ilimitado (NULL) — mesma regra de `org::update_settings`.
-    let norm = |v: Option<i32>| v.filter(|n| *n >= 0);
-    // Dial-in PSTN: valida os enums (None/inválido => mantém o actual via COALESCE).
-    let backend = req
-        .voice_media_backend
-        .as_deref()
-        .and_then(|b| matches!(b, "freeswitch" | "provider").then(|| b.to_string()));
-    let did_model = req
-        .voice_did_model
-        .as_deref()
-        .and_then(|m| matches!(m, "shared" | "dedicated").then(|| m.to_string()));
-    let n = sqlx::query(
-        "UPDATE organizations SET max_groups = $2, max_rooms = $3, max_meetings = $4,
-             voice_media_backend = COALESCE($5, voice_media_backend),
-             voice_did_model = COALESCE($6, voice_did_model)
-         WHERE id = $1",
-    )
-    .bind(org_id)
-    .bind(norm(req.max_groups))
-    .bind(norm(req.max_rooms))
-    .bind(norm(req.max_meetings))
-    .bind(&backend)
-    .bind(&did_model)
-    .execute(&state.db)
-    .await?
-    .rows_affected();
-    if n == 0 {
-        return Err(ApiError::NotFound);
-    }
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "org.quotas_set",
-        &serde_json::json!({
-            "max_groups": norm(req.max_groups), "max_rooms": norm(req.max_rooms),
-            "max_meetings": norm(req.max_meetings),
-            "voice_media_backend": backend, "voice_did_model": did_model,
-        })
-        .to_string(),
-    )
-    .await;
-    Ok(Json(load_operator_org(&state, org_id).await?))
+    let org = tenants(&state)
+        .set_quotas(auth.user_id, org_id, req)
+        .await?;
+    Ok(Json(org))
 }
 
 // ---------------------------------------------------------------------------
