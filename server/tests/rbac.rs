@@ -736,6 +736,84 @@ async fn department_scoped_role(db: sqlx::PgPool) {
     assert_eq!(st, 403, "simular exige admin.manage_roles");
 }
 
+/// Quem só gere um departamento não leva um convite pendente para fora dele,
+/// nem em massa nem por importação; quem gere a organização pode.
+#[sqlx::test(migrations = "./migrations")]
+async fn department_manager_keeps_invitations_in_the_department(db: sqlx::PgPool) {
+    let app = TestApp::spawn(db).await;
+    let owner = app.new_org("convites.ao").await;
+    let org = owner.org().to_string();
+    let mut departments = Vec::new();
+    for name in ["Vendas", "Financas"] {
+        let url = format!("/api/orgs/{org}/departments");
+        let (_, d) = app
+            .post(&url, Some(&owner.token), json!({"name": name}))
+            .await;
+        departments.push(d["id"].as_str().unwrap().to_string());
+    }
+    let (own, other) = (&departments[0], &departments[1]);
+    let manager = app.add_member(&owner, "gestora", "member").await;
+    let bulk = format!("/api/orgs/{org}/users/bulk-actions");
+    let (st, b) = app
+        .post(
+            &bulk,
+            Some(&owner.token),
+            json!({"action": "change_department", "user_ids": [manager.user_id], "department_id": own}),
+        )
+        .await;
+    assert_eq!((st, b["succeeded"].as_u64()), (200, Some(1)), "{b}");
+    let role = create_role(
+        &app,
+        &owner,
+        json!({"name": "Gestão de vendas",
+        "scope": {"kind": "department", "department_id": own},
+        "capabilities": {"admin.manage_accounts": "allow"}}),
+    )
+    .await;
+    assert_eq!(assign(&app, &owner, &manager, &role).await.0, 200);
+
+    let imports = format!("/api/orgs/{org}/users/imports");
+    let csv = |department: &str| json!({"csv": format!("email;role;department\nnovo@convites.ao;;{department}\n")});
+    let (st, b) = app.post(&imports, Some(&owner.token), csv("Vendas")).await;
+    assert_eq!((st, b["invited"].as_u64()), (200, Some(1)), "{b}");
+    let invitation: String = sqlx::query_scalar(
+        "SELECT id::text FROM org_invitations WHERE org_id = $1::uuid AND email = 'novo@convites.ao'",
+    )
+    .bind(&org)
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    let department = || async {
+        let id: Option<String> = sqlx::query_scalar(
+            "SELECT department_id::text FROM org_invitations WHERE id = $1::uuid",
+        )
+        .bind(&invitation)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+        id
+    };
+    let change = |to: Option<&String>| json!({"action": "change_department", "invitation_ids": [invitation], "department_id": to});
+
+    for to in [Some(other), None] {
+        let (st, b) = app.post(&bulk, Some(&manager.token), change(to)).await;
+        assert_eq!(st, 200, "{b}");
+        assert_eq!(b["results"][0]["code"], "authz.missing_capability", "{b}");
+    }
+    for name in ["Financas", ""] {
+        let (st, b) = app.post(&imports, Some(&manager.token), csv(name)).await;
+        assert_eq!(st, 200, "{b}");
+        assert_eq!(b["lines"][0]["code"], "authz.missing_capability", "{b}");
+    }
+    assert_eq!(department().await.as_ref(), Some(own));
+
+    let (st, b) = app
+        .post(&bulk, Some(&owner.token), change(Some(other)))
+        .await;
+    assert_eq!((st, b["succeeded"].as_u64()), (200, Some(1)), "{b}");
+    assert_eq!(department().await.as_ref(), Some(other));
+}
+
 /// A tabela materializada (o que a imposição lê) é igual à policy chamada
 /// directamente (a simulação), para todas as capacidades de papéis herdados.
 #[sqlx::test(migrations = "./migrations")]
