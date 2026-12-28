@@ -1700,7 +1700,7 @@
         "type": "object"
       },
       "Conflicts": {
-        "description": "Sobreposições encontradas. As de participantes só avisam; as de sala\nfísica bloqueiam a criação.",
+        "description": "Sobreposições encontradas. As de participantes só avisam; as de sala\nfísica bloqueiam a criação. Só as de colegas e de salas das organizações de\nquem pergunta.",
         "properties": {
           "participants": {
             "items": {
@@ -7454,6 +7454,7 @@
             "type": "string"
           },
           "meeting_title": {
+            "description": "Vazio quando quem pergunta não participa na reunião.",
             "type": "string"
           },
           "starts_at": {
@@ -10187,6 +10188,7 @@
             "type": "string"
           },
           "meeting_title": {
+            "description": "Vazio quando quem pergunta não participa na reunião.",
             "type": "string"
           },
           "starts_at": {

@@ -3897,6 +3897,16 @@ pub(crate) fn sql_active_colleague_of_viewer(other: &'static str) -> String {
     .concat()
 }
 
+/// «Quem pede é membro ACTIVO de `org`».
+pub(crate) fn sql_viewer_active_in(org: &'static str) -> String {
+    [
+        "EXISTS (SELECT 1 FROM org_members va WHERE va.user_id = viewer.id AND va.org_id = ",
+        org,
+        " AND va.archived_at IS NULL)",
+    ]
+    .concat()
+}
+
 /// «Quem pede saiu da organização de `owner` e não ficou noutra dele» —
 /// `AccessFacts::departed` em SQL (o sujeito não se filtra, quem pede sim).
 pub(crate) fn sql_viewer_departed_from(owner: &'static str) -> String {
