@@ -280,6 +280,19 @@ mod tests {
     }
 
     #[test]
+    fn filters_and_orders() {
+        let names = "inactive_90_days,inactive_60_days,active,origin_code";
+        let f = DirectoryFilter::parse("  Ana  emissão ", names).unwrap();
+        assert_eq!(f.inactive_days, Some(60));
+        assert_eq!(f.terms, ["ana", "emissão"]);
+        assert_eq!(f.statuses, ["active"]);
+        assert_eq!(f.origins, ["code"]);
+        assert!(DirectoryFilter::parse("", "nope").is_err());
+        assert!(DirectoryOrder::parse("-last_access_at").is_ok());
+        assert!(DirectoryOrder::parse("email").is_err());
+    }
+
+    #[test]
     fn a_department_manager_never_leaves_their_department() {
         let (own, other) = (Uuid::new_v4(), Uuid::new_v4());
         let mut f = DirectoryFilter::default();

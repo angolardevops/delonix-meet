@@ -314,6 +314,14 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_search_domain_is_refused_until_there_is_an_engine() {
+        let mut cmd = pages_of(10, None, "");
+        cmd.query.filter = Some("[]".into());
+        let refused = service(&[]).list(&caller(), cmd).await.err().unwrap();
+        assert_eq!(refused.code, "search.filter_unsupported");
+    }
+
+    #[tokio::test]
     async fn groups_say_how_to_open_them() {
         let mut cmd = pages_of(10, None, "");
         cmd.query.group_by = Some("department".into());

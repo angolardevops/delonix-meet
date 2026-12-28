@@ -2742,35 +2742,6 @@ mod tests {
         assert!(code.bytes().all(|b| CODE_ALPHABET.contains(&b)));
         assert!(new_token("link").starts_with("dlxi_"));
     }
-
-    #[test]
-    fn filters_and_orders() {
-        let q = |filters: &str| UsersQuery {
-            q: Some("  Ana  emissão ".into()),
-            filters: Some(filters.into()),
-            filter: None,
-            group_by: None,
-            order_by: None,
-            department_id: None,
-            role_id: None,
-            page_size: None,
-            page_token: None,
-        };
-        let f = build_filter(&q("inactive_90_days,inactive_60_days,active,origin_code")).unwrap();
-        assert_eq!(f.inactive_days, Some(60));
-        assert_eq!(f.terms, vec!["ana", "emissão"]);
-        assert_eq!(f.statuses, vec!["active"]);
-        assert_eq!(f.origins, vec!["code"]);
-        assert!(build_filter(&q("nope")).is_err());
-        let mut with_domain = q("");
-        with_domain.filter = Some("[]".into());
-        match build_filter(&with_domain) {
-            Err(ApiError::Domain(e)) => assert_eq!(e.code, "search.filter_unsupported"),
-            _ => panic!("filter devia ser recusado"),
-        }
-        assert!(order_of(Some("-last_access_at")).is_ok());
-        assert!(order_of(Some("email")).is_err());
-    }
 }
 // ---------------------------------------------------------------------------
 //  Reposição de password emitida por um administrador
