@@ -6,6 +6,7 @@ pub mod live_output;
 pub mod live_page;
 pub mod recording;
 pub mod recording_notes;
+pub mod recording_sharing;
 pub mod search;
 pub mod stream_destination;
 pub mod transcription;
