@@ -1154,7 +1154,6 @@ pub struct ApiDoc;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use delonix_meet_domain::organization::invitation::{new_token, token_hash, CODE_ALPHABET};
 
     #[test]
