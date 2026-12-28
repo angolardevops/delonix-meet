@@ -31,8 +31,8 @@ Passar o Delonix Meet para o **Seiva** (backend) e o **dxjs** (frontend), sem pa
 | B0 ✅ | piloto `tv_channel` nas cinco camadas | — |
 | B1 ✅ | subida de 0.2.3 para 0.7.0; as camadas de dentro só conhecem o `seiva-core` | — |
 | B2 ✅ | emissão com link próprio: contexto novo. Sem `UnitOfWork`: cada operação é uma só instrução SQL | — |
-| B3 | `identity`, um PR por tema: chaves de API ✅, prova de email e reposição da palavra-passe ✅, MFA ✅, passkeys ✅, sessões ✅, entrada ✅ (tokens, login, registo, SSO) | — |
-| B4 | `organization`: pertença, papéis, directório, SCIM | — |
+| B3 ✅ | `identity`, um PR por tema: chaves de API ✅, prova de email e reposição da palavra-passe ✅, MFA ✅, passkeys ✅, sessões ✅, entrada ✅ (tokens, login, registo, SSO) | — |
+| B4 ✅ | `organization`: directório, convites, lugares, SCIM, papéis, pertença e dados da organização. O SQL da pertença continua só em `org.rs`, atrás de portos | — |
 | B5 | `scheduling`, depois `content` | — |
 | B6 | filas, webhooks e objectos sobre `seiva::jobs`, `webhooks` e `storage` | — |
 | B7 | plano de controlo de `conferencing` e `telephony` | — |
