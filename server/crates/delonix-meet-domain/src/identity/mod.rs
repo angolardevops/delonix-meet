@@ -3,9 +3,11 @@
 pub mod api_key;
 pub mod authorization;
 pub mod data_export;
+pub mod email_proof;
 pub mod factors;
 pub mod join_preferences;
 pub mod oauth;
+pub mod password_recovery;
 pub mod profile;
 pub mod registration;
 pub mod session;
