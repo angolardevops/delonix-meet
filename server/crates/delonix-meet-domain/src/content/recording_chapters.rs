@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use delonix_meet_core::DomainError;
+use delonix_meet_core::{jobs::Retry, DomainError};
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -286,6 +286,30 @@ pub trait GenerationRepository: Send + Sync {
         recording_id: Uuid,
         chapters: &[(i64, String)],
     ) -> Result<usize, DomainError>;
+}
+
+/// Três tentativas, 5 e 20 minutos entre elas.
+///
+/// Mais longo do que o das exportações porque ninguém está à espera disto: os
+/// capítulos são uma comodidade que aparece depois da transcrição, e um modelo
+/// local que estourou o prazo tem mais chance de responder daqui a vinte
+/// minutos do que daqui a trinta segundos.
+pub const RETRY: Retry = Retry {
+    max_attempts: 3,
+    delays: &[300, 1200],
+    jitter: 0.2,
+};
+
+/// As gravações transcritas que ainda não têm capítulos.
+#[async_trait]
+pub trait ChapterQueue: Send + Sync {
+    /// Leva as próximas. Conta já uma tentativa a cada uma.
+    async fn claim(&self) -> Result<Vec<Uuid>, DomainError>;
+    /// Devolve a tentativa contada, quando a falha não é desta gravação.
+    async fn give_back(&self, recording_id: Uuid) -> Result<(), DomainError>;
+    /// Adia pela política [`RETRY`]. Sem isto um erro repetia-se a cada volta e
+    /// atrasava as que vinham atrás.
+    async fn postpone(&self, recording_id: Uuid) -> Result<(), DomainError>;
 }
 
 /// O LLM local.

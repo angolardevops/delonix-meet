@@ -5,7 +5,8 @@ use delonix_meet_domain::{
     content::{
         recording_captions::{ensure_manager, no_timed_transcript},
         recording_chapters::{
-            self as rules, ChapterEditing, ChapterWriter, Generation, GenerationRepository, Outcome,
+            self as rules, ChapterEditing, ChapterQueue, ChapterWriter, Generation,
+            GenerationRepository, Outcome,
         },
         recording_notes::{ensure_seen, Chapter, RecordingAccess, Seen},
         recording_reader::{ReaderRepository, Segment},
@@ -100,6 +101,62 @@ where
         }
         let saved = self.generations.replace_automatic(recording_id, &chapters);
         Ok(Outcome::Generated(saved.await?))
+    }
+}
+
+impl<G, C, E, R, W> RecordingChaptersService<G, C, E, R, W>
+where
+    G: RecordingAccess,
+    C: ChapterEditing,
+    E: GenerationRepository,
+    R: ReaderRepository,
+    W: ChapterWriter,
+{
+    /// Uma volta da fila: gera os capítulos das gravações que ainda não os têm.
+    pub async fn sweep(&self, queue: &impl ChapterQueue) -> Result<(), DomainError> {
+        if !self.writer.is_available() {
+            return Ok(());
+        }
+        let mut down = false;
+        for id in queue.claim().await? {
+            // Com o modelo em baixo não se tenta mais nada nesta volta, mas
+            // TODAS as levadas recuperam a tentativa: sem isso, uma avaria do
+            // modelo queimava as três e elas nunca mais tinham capítulos.
+            if down {
+                give_back(queue, id).await;
+                continue;
+            }
+            match self.run(id, None).await {
+                Ok(Outcome::Generated(n)) => {
+                    tracing::info!(recording = %id, chapters = n, "capítulos automáticos gerados")
+                }
+                Ok(Outcome::LlmUnavailable) => {
+                    down = true;
+                    give_back(queue, id).await;
+                    tracing::warn!(recording = %id, "capítulos: LLM sem resposta — fica para a próxima volta")
+                }
+                // A fila já a exclui para sempre. A tentativa fica gasta.
+                Ok(Outcome::BadResponse) => {
+                    tracing::warn!(recording = %id, "capítulos: resposta do modelo sem capítulos utilizáveis")
+                }
+                // Nada foi tentado.
+                Ok(Outcome::NoTranscript | Outcome::AlreadyRunning) => give_back(queue, id).await,
+                Err(e) => {
+                    tracing::warn!(recording = %id, error = %e.message, "capítulos: falhou");
+                    // Não se cala: sem o adiamento, isto volta a cada 5 minutos.
+                    if let Err(e) = queue.postpone(id).await {
+                        tracing::error!(recording = %id, error = %e.message, "capítulos: o adiamento falhou");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn give_back(queue: &impl ChapterQueue, id: Uuid) {
+    if let Err(e) = queue.give_back(id).await {
+        tracing::warn!(recording = %id, error = %e.message, "capítulos: a tentativa não foi devolvida");
     }
 }
 
@@ -425,5 +482,60 @@ mod tests {
             assert_eq!(made.err().map(|e| e.code.to_string()).as_deref(), refused);
             assert_eq!(*s.generations.written.lock().unwrap(), written);
         }
+    }
+
+    /// Duas gravações na fila; o que se fez a cada uma.
+    #[derive(Default)]
+    struct Line(Mutex<Vec<String>>);
+
+    #[async_trait::async_trait]
+    impl ChapterQueue for Line {
+        async fn claim(&self) -> Result<Vec<Uuid>, DomainError> {
+            Ok(vec![Uuid::from_u128(1), Uuid::from_u128(2)])
+        }
+        async fn give_back(&self, id: Uuid) -> Result<(), DomainError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("back {}", id.as_u128()));
+            Ok(())
+        }
+        async fn postpone(&self, id: Uuid) -> Result<(), DomainError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("later {}", id.as_u128()));
+            Ok(())
+        }
+    }
+
+    /// Configurado, mas não responde. Conta as perguntas.
+    #[derive(Default)]
+    struct Down(Mutex<usize>);
+
+    #[async_trait::async_trait]
+    impl ChapterWriter for &Down {
+        fn is_available(&self) -> bool {
+            true
+        }
+        async fn answer(&self, _: String) -> Option<String> {
+            *self.0.lock().unwrap() += 1;
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn a_model_that_is_down_costs_no_recording_an_attempt() {
+        let (line, model) = (Line::default(), Down::default());
+        let service = RecordingChaptersService {
+            access: Door,
+            chapters: OneChapter,
+            generations: Log::default(),
+            transcripts: Said(true),
+            writer: &model,
+        };
+        service.sweep(&line).await.unwrap();
+        assert_eq!(*line.0.lock().unwrap(), ["back 1", "back 2"]);
+        assert_eq!(*model.0.lock().unwrap(), 1, "não insiste nesta volta");
     }
 }

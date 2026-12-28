@@ -2531,7 +2531,7 @@ pub async fn run() {
             async move {
                 let a = dial_outs::finish_stale_all(&db).await?;
                 let b = telephony_service::finish_stale_all(&db).await?;
-                Ok((a + b) as usize)
+                Ok::<_, sqlx::Error>((a + b) as usize)
             }
         });
     }
@@ -2553,7 +2553,7 @@ pub async fn run() {
             let db = db.clone();
             async move {
                 let (reagendadas, apagadas) = mail::sweep(&db).await?;
-                Ok((reagendadas + apagadas) as usize)
+                Ok::<_, sqlx::Error>((reagendadas + apagadas) as usize)
             }
         });
     }
