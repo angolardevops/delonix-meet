@@ -9,7 +9,7 @@ use axum::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
 use delonix_meet_application::agenda::AgendaService;
-use delonix_meet_application::availability::{ensure_room_is_free, AvailabilityService};
+use delonix_meet_application::availability::AvailabilityService;
 use delonix_meet_application::meeting_change::MeetingChangeService;
 use delonix_meet_application::meeting_minutes::MinutesWritingService;
 use delonix_meet_application::meeting_options::{self, MeetingOptionsService};
@@ -46,10 +46,16 @@ use delonix_meet_facade::meeting_start::{MeetingStart, StartResp};
 use delonix_meet_facade::quarantine::{Quarantine, QuarantineRow};
 use delonix_meet_facade::Caller;
 use delonix_meet_store::scheduling::{
-    agenda::PgAgenda, availability::PgAvailability, invitation::PgInvitations,
-    meeting_change::PgMeetingChanges, meeting_reading::PgMeetingReader,
-    meeting_start::PgScheduledMeetings, minutes::PgMinutes, quarantine::PgQuarantine,
-    recurrence::PgSeries, session_options::PgSessionOptions,
+    agenda::PgAgenda,
+    availability::{Membership, PgAvailability},
+    invitation::PgInvitations,
+    meeting_change::PgMeetingChanges,
+    meeting_reading::PgMeetingReader,
+    meeting_start::PgScheduledMeetings,
+    minutes::PgMinutes,
+    quarantine::PgQuarantine,
+    recurrence::PgSeries,
+    session_options::PgSessionOptions,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -234,7 +240,13 @@ fn default_rrule_interval() -> i16 {
 
 fn availability(state: &AppState) -> AvailabilityService<PgAvailability> {
     AvailabilityService {
-        reader: PgAvailability::new(state.db.clone()),
+        reader: PgAvailability::new(
+            state.db.clone(),
+            Membership {
+                colleague: crate::org::sql_active_colleague_of_viewer,
+                in_org: crate::org::sql_viewer_active_in,
+            },
+        ),
     }
 }
 
@@ -402,8 +414,7 @@ pub async fn create(
         req.duration_min,
         req.room_ref,
     );
-    let conflicts = availability(&state).conflicts(&slot).await?;
-    ensure_room_is_free(&conflicts)?;
+    let conflicts = availability(&state).for_booking(&slot).await?;
 
     // A SALA NASCE AQUI, antes da transacção (migração 0114). Era criada só no
     // `start`, e por isso uma reunião agendada não tinha link nenhum para

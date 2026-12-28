@@ -15,6 +15,7 @@ pub struct ParticipantConflict {
     pub user_id: Uuid,
     pub username: String,
     pub meeting_id: Uuid,
+    /// Vazio quando quem pergunta não participa na reunião.
     pub meeting_title: String,
     pub starts_at: DateTime<Utc>,
 }
@@ -22,12 +23,14 @@ pub struct ParticipantConflict {
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct RoomConflict {
     pub meeting_id: Uuid,
+    /// Vazio quando quem pergunta não participa na reunião.
     pub meeting_title: String,
     pub starts_at: DateTime<Utc>,
 }
 
 /// Sobreposições encontradas. As de participantes só avisam; as de sala
-/// física bloqueiam a criação.
+/// física bloqueiam a criação. Só as de colegas e de salas das organizações de
+/// quem pergunta.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct Conflicts {
     pub participants: Vec<ParticipantConflict>,

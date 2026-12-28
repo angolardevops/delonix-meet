@@ -1405,3 +1405,68 @@ async fn quarantine_sweeper_runs_and_stops_on_cancel(db: sqlx::PgPool) {
         .expect("a tarefa não parou com o cancelamento")
         .unwrap();
 }
+
+/// A pré-verificação não é uma janela para a agenda alheia: de outra
+/// organização não diz nada, e de um colega diz que está ocupado, não com quê.
+#[sqlx::test(migrations = "./migrations")]
+async fn conflicts_never_show_other_organisations_nor_foreign_titles(db: sqlx::PgPool) {
+    let app = TestApp::spawn(db).await;
+    let a = app.new_org("alfa.test").await;
+    let c = app.add_member(&a, "carla", "member").await;
+    let b = app.new_org("beta.test").await;
+    let (st, room) = app
+        .post(
+            &format!("/api/orgs/{}/meeting-rooms", a.org()),
+            Some(&a.token),
+            json!({"name": "Sala Grande"}),
+        )
+        .await;
+    assert!(st == 200 || st == 201, "{room}");
+    let slot = json!({"title": "Fusão secreta", "starts_at": in_hours(3), "duration_min": 60,
+                      "room_ref": room["id"]});
+    let (st, m) = app
+        .post("/api/meetings", Some(&a.token), slot.clone())
+        .await;
+    assert_eq!(st, 200, "{m}");
+    let ask = json!({"starts_at": in_hours(3), "duration_min": 30,
+                     "invitee_ids": [a.user_id, c.user_id], "room_ref": room["id"]});
+    let check = "/api/meetings/check-conflicts";
+
+    // De outra organização: nem pessoas, nem sala.
+    let (st, body) = app.post(check, Some(&b.token), ask.clone()).await;
+    assert_eq!((st, &body), (200, &json!({"participants": [], "room": []})));
+
+    // Um colega que não participa: ocupado, sem o título.
+    let (st, body) = app.post(check, Some(&c.token), ask.clone()).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["participants"][0]["user_id"], json!(a.user_id));
+    assert_eq!(body["participants"][0]["meeting_title"], "");
+    assert_eq!(body["room"][0]["meeting_title"], "");
+
+    // Quem participa continua a ver com quê.
+    let (_, body) = app.post(check, Some(&a.token), ask.clone()).await;
+    assert_eq!(body["participants"][0]["meeting_title"], "Fusão secreta");
+    assert_eq!(body["room"][0]["meeting_title"], "Fusão secreta");
+
+    // Criar por cima: a sala continua a bloquear, e a recusa não diz o título.
+    for who in [&b, &c] {
+        let mut mine = slot.clone();
+        mine["title"] = json!("Outra");
+        let (st, body) = app.post("/api/meetings", Some(&who.token), mine).await;
+        assert_eq!(st, 409, "{body}");
+        assert!(!body.to_string().contains("Fusão"), "{body}");
+    }
+    let mine = json!({"title": "Outra", "starts_at": in_hours(3), "invitee_ids": [a.user_id]});
+    let (st, body) = app.post("/api/meetings", Some(&b.token), mine).await;
+    assert_eq!(st, 200, "{body}");
+    assert_eq!(body["conflicts"]["participants"], json!([]));
+
+    // Quem saiu da organização deixa de ver a agenda dela.
+    sqlx::query("UPDATE org_members SET archived_at = now() WHERE user_id = $1::uuid")
+        .bind(&c.user_id)
+        .execute(&app.db)
+        .await
+        .unwrap();
+    let (st, body) = app.post(check, Some(&c.token), ask).await;
+    assert_eq!((st, body), (200, json!({"participants": [], "room": []})));
+}
