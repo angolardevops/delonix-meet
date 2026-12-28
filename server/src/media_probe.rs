@@ -13,7 +13,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -25,15 +25,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Largura da miniatura (a altura segue a proporção).
 const THUMB_WIDTH: u32 = 480;
 
-#[derive(Debug, Default, Clone, PartialEq, Serialize)]
-pub struct MediaInfo {
-    pub duration_ms: Option<i64>,
-    pub width: Option<i32>,
-    pub height: Option<i32>,
-    pub fps: Option<f32>,
-    pub video_codec: Option<String>,
-    pub audio_codec: Option<String>,
-}
+pub use delonix_meet_domain::content::recording_upload::MediaInfo;
 
 #[derive(Deserialize)]
 struct ProbeOut {

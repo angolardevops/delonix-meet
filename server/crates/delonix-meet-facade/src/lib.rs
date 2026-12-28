@@ -53,6 +53,7 @@ pub mod recording_notes;
 pub mod recording_public_link;
 pub mod recording_reader;
 pub mod recording_sharing;
+pub mod recording_upload;
 pub mod registration;
 pub mod role;
 pub mod role_conflict;

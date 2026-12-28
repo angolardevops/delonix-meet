@@ -855,7 +855,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(recordings::list)
                 .post(recordings::upload)
                 // Só o upload de gravações pode ser grande.
-                .layer(DefaultBodyLimit::max(recordings::MAX_RECORDING_BYTES)),
+                .layer(DefaultBodyLimit::max(delonix_meet_domain::content::recording_upload::MAX_BYTES)),
         )
         // /api/ice-servers devolve credenciais TURN de curta duração —
         // rate-limit só por IP, para uma conta não esgotar o relay do coturn.

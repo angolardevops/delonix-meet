@@ -31,6 +31,7 @@ use delonix_meet_application::recording_library::{self, RecordingLibraryService}
 use delonix_meet_application::recording_notes::RecordingNotesService;
 use delonix_meet_application::recording_public_link::PublicRecordingService;
 use delonix_meet_application::recording_sharing::RecordingSharingService;
+use delonix_meet_application::recording_upload::RecordingUploadService;
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::content::recording as rules;
 use delonix_meet_domain::content::recording_library::{Entry, Shelf};
@@ -39,6 +40,8 @@ use delonix_meet_domain::content::recording_public_link::{Grants, LinkGuard};
 use delonix_meet_domain::content::recording_sharing::{
     LinkPasswords, Person, Showable, ShowingGate,
 };
+use delonix_meet_domain::content::recording_upload::{MediaInfo, NewRecording, Ready, UploadDesk};
+use delonix_meet_domain::integration::webhooks::{Attempt, Event};
 use delonix_meet_facade::recording_files::RecordingFiles;
 pub use delonix_meet_facade::recording_files::{TrackItem, TracksResp};
 use delonix_meet_facade::recording_library::RecordingLibrary;
@@ -50,11 +53,15 @@ use delonix_meet_facade::recording_notes::{
 use delonix_meet_facade::recording_public_link::PublicRecordings;
 pub use delonix_meet_facade::recording_public_link::{PublicShareAccessReq, PublicShareResp};
 pub use delonix_meet_facade::recording_sharing::{CreateLinkReq, ShareLink, ShareReq};
+pub use delonix_meet_facade::recording_upload::Recording;
+use delonix_meet_facade::recording_upload::{RecordingUpload, UploadMeta, UploadResp};
 use delonix_meet_store::content::recording_files::PgTracks;
 use delonix_meet_store::content::recording_library::{Membership, PgShelf};
 use delonix_meet_store::content::recording_notes::{PgChapters, PgComments};
 use delonix_meet_store::content::recording_public_link::PgLinkedRecordings;
 use delonix_meet_store::content::recording_sharing::PgSharing;
+use delonix_meet_store::content::recording_upload::{self, PgUploadRooms};
+use delonix_meet_store::integration::webhooks::enqueue_all;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -62,27 +69,10 @@ use uuid::Uuid;
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    media_probe::MediaInfo,
-    rooms::Room,
     seiva_ports::{AuditTrail, Dlp},
     users::UserPublic,
     AppState,
 };
-
-pub const MAX_RECORDING_BYTES: usize = 512 * 1024 * 1024;
-
-/// Tipos de sessão de uma gravação (coluna `recordings.kind`, migração 0053).
-pub const RECORDING_KINDS: &[&str] = &["meeting", "training", "broadcast", "hybrid"];
-
-/// Formato da sala → tipo de sessão da gravação. `normal` é uma reunião.
-pub(crate) fn kind_from_room_format(format: &str) -> &'static str {
-    match format {
-        "training" => "training",
-        "broadcast" => "broadcast",
-        "hybrid" => "hybrid",
-        _ => "meeting",
-    }
-}
 
 /// Ficheiro webm em bruto (só para o spec).
 #[derive(utoipa::ToSchema)]
@@ -146,20 +136,6 @@ pub struct WebmBytes(Vec<u8>);
     ))
 )]
 pub struct ApiDoc;
-
-/// A gravação acabada de carregar (`POST /api/rooms/{room_code}/recordings`);
-/// a resposta do upload junta-lhe `kind`, `status`, a media medida e
-/// `has_thumbnail`. As LEITURAS — a biblioteca, o recurso e a lista da sala —
-/// devolvem `RecordingLibraryItem`.
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct Recording {
-    pub id: Uuid,
-    pub room_id: Uuid,
-    pub uploader_id: Uuid,
-    pub filename: String,
-    pub size_bytes: i64,
-    pub created_at: DateTime<Utc>,
-}
 
 /// Um item da biblioteca com o acréscimo de pesquisa. Só documentação — a
 /// resposta é `search::SearchItem<RecordingItem>`, que achata o item e junta
@@ -262,27 +238,6 @@ pub(crate) async fn owned_item(
         .into())
 }
 
-async fn room_by_code(state: &AppState, code: &str) -> Result<Room, ApiError> {
-    let room: Room = sqlx::query_as(&format!(
-        "SELECT {} FROM rooms WHERE code = $1",
-        crate::rooms::ROOM_COLUMNS
-    ))
-    .bind(code.to_lowercase())
-    .fetch_one(&state.db)
-    .await?;
-    Ok(room)
-}
-
-async fn is_participant(state: &AppState, room_id: Uuid, user_id: Uuid) -> Result<bool, ApiError> {
-    let row: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM room_participants WHERE room_id = $1 AND user_id = $2")
-            .bind(room_id)
-            .bind(user_id)
-            .fetch_optional(&state.db)
-            .await?;
-    Ok(row.is_some())
-}
-
 // ---------- a regra de acesso, escrita uma vez ----------
 //
 // Uma gravação tem UMA regra de acesso: `Entry::facts`, por
@@ -292,84 +247,73 @@ async fn is_participant(state: &AppState, room_id: Uuid, user_id: Uuid) -> Resul
 // lhe respondia `404` (R304). Só a BIBLIOTECA tem predicados próprios, porque
 // pagina, e `library_scopes_agree_with_access_facts` prova-os contra o domínio.
 
-// ---------- recording.ready ----------
+// ---------- envio ----------
 
-/// Uma gravação que ficou pronta, para o `recording.ready`.
-pub(crate) struct ReadyRecording<'a> {
-    pub id: Uuid,
-    pub uploader: Uuid,
-    pub filename: &'a str,
-    pub size: i64,
-    pub room_code: &'a str,
-    pub kind: &'a str,
-    pub media: &'a MediaInfo,
-    /// `server` (gravador do servidor) | `upload`.
-    pub source: &'static str,
+struct Uploads(Arc<AppState>);
+
+impl Uploads {
+    async fn insert(&self, new: &NewRecording) -> Result<DateTime<Utc>, sqlx::Error> {
+        let mut tx = self.0.db.begin().await?;
+        let created_at = recording_upload::insert(&mut tx, new).await?;
+        let dir = &self.0.config.recordings_dir;
+        crate::recording_artifacts::register_canonical(&mut tx, dir, new.id).await?;
+        tx.commit().await?;
+        Ok(created_at)
+    }
+
+    async fn write(&self, id: Uuid, content: &[u8]) -> std::io::Result<()> {
+        let dir = &self.0.config.recordings_dir;
+        tokio::fs::create_dir_all(dir).await?;
+        tokio::fs::write(crate::recording_artifacts::composed_path(dir, id), content).await
+    }
+
+    async fn queue(&self, orgs: &[Uuid], event: &Event) -> Result<Vec<Attempt>, sqlx::Error> {
+        let mut tx = self.0.db.begin().await?;
+        let queued = enqueue_all(&mut tx, orgs, event).await?;
+        tx.commit().await?;
+        Ok(queued)
+    }
 }
 
-/// Dispara `recording.ready` para as organizações de quem gravou/carregou.
-/// Uma só função para o gravador do servidor e para o upload.
-/// **Registra** as entregas do `recording.ready` na transacção de quem chama
-/// (trabalho nº3). Devolve o que há a enviar depois do commit; `envia` manda.
-///
-/// Era um `fire` disparado numa tarefa à parte, com uma janela entre o
-/// `COMMIT` que marcou a gravação `ready` e o `INSERT` da entrega em que um
-/// SIGTERM apagava o aviso sem deixar rasto.
-/// `orgs` vem de FORA: a consulta usa a pool, e pedir uma segunda ligação com
-/// uma transacção na mão é a armadilha que a `delonix-meet-backend` avisa pelo
-/// nome. Quem chama lê-as antes do `begin`.
-pub(crate) async fn enqueue_recording_ready(
-    orgs: Vec<Uuid>,
-    conn: &mut sqlx::PgConnection,
-    r: ReadyRecording<'_>,
-) -> Result<Vec<crate::webhooks::Attempt>, sqlx::Error> {
-    let ReadyRecording {
-        id: rec_id,
-        uploader,
-        filename,
-        size,
-        room_code,
-        kind,
-        media,
-        source,
-    } = r;
-    if orgs.is_empty() {
-        return Ok(Vec::new());
+#[async_trait::async_trait]
+impl UploadDesk for Uploads {
+    async fn ensure_quota(&self, uploader: Uuid, bytes: i64) -> Result<(), DomainError> {
+        let checked = crate::usage::enforce_recording_quota(&self.0, uploader, bytes).await;
+        checked.map_err(crate::sessions::to_domain)
     }
-    let _ = uploader;
-    let mb = size / (1024 * 1024);
-    let text = format!("Nova gravação disponível: «{filename}» ({mb} MB)");
-    let payload = serde_json::json!({
-        "recording_id": rec_id,
-        "filename": filename,
-        "size_bytes": size,
-        "room_code": room_code,
-        "kind": kind,
-        "source": source,
-        "duration_ms": media.duration_ms,
-        "width": media.width,
-        "height": media.height,
-        "fps": media.fps,
-        "video_codec": media.video_codec,
-        "audio_codec": media.audio_codec,
-    });
-    let mut fila = Vec::new();
-    for org_id in orgs {
-        fila.extend(
-            crate::webhooks::enqueue(
-                &mut *conn,
-                org_id,
-                &crate::webhooks::Event {
-                    name: "recording.ready",
-                    title: "Delonix Meet".into(),
-                    text: text.clone(),
-                    payload: payload.clone(),
-                },
-            )
-            .await?,
-        );
+
+    async fn register(&self, new: &NewRecording) -> Result<DateTime<Utc>, DomainError> {
+        self.insert(new).await.map_err(DomainError::internal)
     }
-    Ok(fila)
+
+    async fn store(&self, id: Uuid, content: &[u8]) -> Result<(), DomainError> {
+        let written = self.write(id, content).await;
+        written.map_err(DomainError::internal)
+    }
+
+    async fn discard(&self, id: Uuid) -> Result<(), DomainError> {
+        let gone = recording_upload::discard(&self.0.db, id).await;
+        gone.map_err(DomainError::internal)
+    }
+
+    async fn measure(&self, id: Uuid) -> (MediaInfo, bool) {
+        let dir = &self.0.config.recordings_dir;
+        let path = crate::recording_artifacts::composed_path(dir, id);
+        let media = crate::media_probe::probe_and_store(&self.0, id, &path).await;
+        let thumbnail = crate::media_probe::thumbnail_path(dir, id);
+        (media, thumbnail.exists())
+    }
+
+    /// Registado depois do commit da gravação, porque leva o que o `ffprobe`
+    /// mediu: um processo que morra no meio perde este aviso.
+    async fn announce(&self, uploader: Uuid, ready: &Ready<'_>) {
+        // ANTES da transacção: a consulta das organizações usa a pool.
+        let orgs = crate::org::orgs_of_user(&self.0, uploader).await;
+        match self.queue(&orgs, &ready.event()).await {
+            Ok(queued) => crate::webhooks::envia(&self.0, queued).await,
+            Err(e) => tracing::warn!(error = %e, "upload: o registo das entregas falhou"),
+        }
+    }
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -382,18 +326,6 @@ pub struct UploadQuery {
     /// Sem ele, herda o formato da sala.
     #[serde(default)]
     pub kind: Option<String>,
-}
-
-/// Resposta do upload: a gravação e o que o servidor mediu no ficheiro.
-#[derive(Debug, Serialize)]
-pub struct UploadResp {
-    #[serde(flatten)]
-    pub recording: Recording,
-    pub kind: String,
-    pub status: String,
-    #[serde(flatten)]
-    pub media: MediaInfo,
-    pub has_thumbnail: bool,
 }
 
 /// Carrega uma gravação da sala. O corpo é o ficheiro **em bruto** (não
@@ -421,137 +353,16 @@ pub async fn upload(
     Query(q): Query<UploadQuery>,
     body: Bytes,
 ) -> Result<Json<UploadResp>, ApiError> {
-    if body.is_empty() {
-        return Err(ApiError::BadRequest("empty recording".into()));
-    }
-    if body.len() > MAX_RECORDING_BYTES {
-        return Err(ApiError::BadRequest("recording too large".into()));
-    }
-    let room = room_by_code(&state, &code).await?;
-    // Só quem participou na sala pode carregar gravações dela.
-    if !is_participant(&state, room.id, auth.user_id).await? {
-        return Err(DomainError::forbidden("room.not_participant")
-            .with_message("só quem participou na sala")
-            .into());
-    }
-    // Quota de armazenamento (G3): antes de escrever a linha ou o ficheiro.
-    crate::usage::enforce_recording_quota(&state, auth.user_id, body.len() as i64).await?;
-    let kind = match q.kind.as_deref() {
-        None | Some("") => kind_from_room_format(&room.format),
-        Some(k) => RECORDING_KINDS
-            .iter()
-            .copied()
-            .find(|x| *x == k)
-            .ok_or_else(|| {
-                ApiError::BadRequest("kind must be meeting, training, broadcast or hybrid".into())
-            })?,
+    let service = RecordingUploadService {
+        rooms: PgUploadRooms::new(state.db.clone()),
+        desk: Uploads(state),
     };
-
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S");
-    let display = q
-        .name
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| format!("{}-{stamp}.webm", room.code));
-
-    // O id nasce AQUI e não do `DEFAULT` da coluna: os nomes dos ficheiros
-    // derivados são função dele, e o registo de artefactos escreve-se na mesma
-    // transacção que a linha — a linha antes do ficheiro, sempre
-    // (`recording_artifacts`, migração 0126).
-    let rec_id = Uuid::new_v4();
-    let mut tx = state.db.begin().await?;
-    let rec: Recording = sqlx::query_as(
-        "INSERT INTO recordings (id, room_id, uploader_id, filename, size_bytes, kind)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         RETURNING id, room_id, uploader_id, filename, size_bytes, created_at",
-    )
-    .bind(rec_id)
-    .bind(room.id)
-    .bind(auth.user_id)
-    .bind(&display)
-    .bind(body.len() as i64)
-    .bind(kind)
-    .fetch_one(&mut *tx)
-    .await?;
-    crate::recording_artifacts::register_canonical(&mut tx, &state.config.recordings_dir, rec_id)
-        .await?;
-    tx.commit().await?;
-
-    let dir = &state.config.recordings_dir;
-    tokio::fs::create_dir_all(dir)
-        .await
-        .map_err(ApiError::internal)?;
-    let path = crate::recording_artifacts::composed_path(dir, rec.id);
-    tokio::fs::write(&path, &body)
-        .await
-        .map_err(ApiError::internal)?;
-
-    // Mede antes de responder: quem carrega recebe já a duração e a resolução,
-    // e o `recording.ready` sai com elas. Cada passo tem tecto de tempo.
-    let media = crate::media_probe::probe_and_store(&state, rec.id, &path).await;
-    let has_thumbnail =
-        crate::media_probe::thumbnail_path(&state.config.recordings_dir, rec.id).exists();
-    tracing::info!(room = %room.code, id = %rec.id, size = body.len(), "recording stored");
-    // O UPLOAD é o caso em que uma transacção NÃO fecha a janela, e vale dizer
-    // porquê em vez de a fingir fechada: a linha da gravação já foi commitada
-    // `ready` lá atrás (antes de o ficheiro ser escrito e medido), e o payload
-    // do `recording.ready` precisa do `media`, que só se sabe depois do
-    // `ffprobe`. Embrulhar só o registo das entregas move a janela, não a
-    // elimina.
-    //
-    // O que a fecharia: inserir a gravação em `processing`, e passá-la a
-    // `ready` na MESMA transacção do registo das entregas, depois de medida —
-    // o que também corrigiria a linha ser anunciada pronta antes de o ficheiro
-    // estar validado. É uma mudança ao contrato desta rota (o `status` que a
-    // resposta devolve) e não entra neste trabalho.
-    //
-    // Entretanto: a transacção aqui garante que as entregas das várias
-    // organizações do dono nascem todas ou nenhuma, e a rede de segurança
-    // (varredor + `retry_due`) vale como para as outras.
-    let orgs = crate::org::orgs_of_user(&state, auth.user_id).await;
-    let fila = match state.db.begin().await {
-        Ok(mut tx) => {
-            let r = enqueue_recording_ready(
-                orgs,
-                &mut tx,
-                ReadyRecording {
-                    id: rec.id,
-                    uploader: auth.user_id,
-                    filename: &rec.filename,
-                    size: rec.size_bytes,
-                    room_code: &room.code,
-                    kind,
-                    media: &media,
-                    source: "upload",
-                },
-            )
-            .await;
-            match r {
-                Ok(f) => match tx.commit().await {
-                    Ok(()) => f,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "upload: o registo das entregas não ficou");
-                        Vec::new()
-                    }
-                },
-                Err(e) => {
-                    tracing::warn!(error = %e, "upload: o registo das entregas falhou");
-                    Vec::new()
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "upload: sem transacção para registar as entregas");
-            Vec::new()
-        }
+    let meta = UploadMeta {
+        name: q.name,
+        kind: q.kind,
     };
-    crate::webhooks::envia(&state, fila).await;
-    Ok(Json(UploadResp {
-        recording: rec,
-        kind: kind.to_string(),
-        status: "ready".into(),
-        media,
-        has_thumbnail,
-    }))
+    let stored = service.upload(auth.user_id, &code, meta, &body).await?;
+    Ok(Json(stored))
 }
 
 /// Gravações de uma sala específica (painel dentro da reunião).
