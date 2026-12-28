@@ -8,6 +8,7 @@ pub mod recording;
 pub mod recording_captions;
 pub mod recording_chapters;
 pub mod recording_clips;
+pub mod recording_files;
 pub mod recording_library;
 pub mod recording_notes;
 pub mod recording_public_link;

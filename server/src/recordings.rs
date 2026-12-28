@@ -26,6 +26,7 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
+use delonix_meet_application::recording_files::RecordingFilesService;
 use delonix_meet_application::recording_library::{self, RecordingLibraryService};
 use delonix_meet_application::recording_notes::RecordingNotesService;
 use delonix_meet_application::recording_public_link::PublicRecordingService;
@@ -38,6 +39,8 @@ use delonix_meet_domain::content::recording_public_link::{Grants, LinkGuard};
 use delonix_meet_domain::content::recording_sharing::{
     LinkPasswords, Person, Showable, ShowingGate,
 };
+use delonix_meet_facade::recording_files::RecordingFiles;
+pub use delonix_meet_facade::recording_files::{TrackItem, TracksResp};
 use delonix_meet_facade::recording_library::RecordingLibrary;
 pub use delonix_meet_facade::recording_library::{RecordingItem, UpdateRecordingReq};
 use delonix_meet_facade::recording_notes::{
@@ -47,6 +50,7 @@ use delonix_meet_facade::recording_notes::{
 use delonix_meet_facade::recording_public_link::PublicRecordings;
 pub use delonix_meet_facade::recording_public_link::{PublicShareAccessReq, PublicShareResp};
 pub use delonix_meet_facade::recording_sharing::{CreateLinkReq, ShareLink, ShareReq};
+use delonix_meet_store::content::recording_files::PgTracks;
 use delonix_meet_store::content::recording_library::{Membership, PgShelf};
 use delonix_meet_store::content::recording_notes::{PgChapters, PgComments};
 use delonix_meet_store::content::recording_public_link::PgLinkedRecordings;
@@ -713,40 +717,9 @@ pub async fn download(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    // Quem não chega à gravação recebe o 404 de «não existe» ANTES de qualquer
-    // outra resposta: o `400` de gravação falhada levava o motivo da falha a
-    // utilizadores de outra organização.
-    let rec = seen_item(&state, id, auth.user_id).await?;
-    // A compor: ainda não há ficheiro, e não é uma falha. Sem este ramo a
-    // resposta era «esta gravação falhou», dita a quem acabou de a parar.
-    if rules::file_status(rec.processing_facts()) == rules::FileStatus::Processing {
-        return Err(rules::processing_conflict().into());
-    }
-    // Uma gravação falhada não tem ficheiro. Sem esta guarda, o pedido descia
-    // até ao `File::open` e voltava um 500 opaco — quando a resposta honesta é
-    // dizer que não há nada para descarregar, e porquê.
-    if rec.status != "ready" {
-        return Err(ApiError::BadRequest(rec.failure_reason.unwrap_or_else(
-            || "Esta gravação falhou e não tem ficheiro.".into(),
-        )));
-    }
-
-    let facts = rec.facts();
     let as_download = q.dl.unwrap_or(0) == 1;
-    // Ficheiro para guardar: exige a permissão de download (RBAC).
-    // Reprodução inline: basta ter acesso à gravação.
-    let allowed = if as_download {
-        facts.can_download()
-    } else {
-        facts.can_view()
-    };
-    if !allowed {
-        // Chega a ela (`seen_item`) mas não tem esta permissão.
-        return Err(DomainError::forbidden("recording.download_forbidden")
-            .with_message("só o dono ou um administrador da organização descarrega o ficheiro")
-            .into());
-    }
-
+    let service = files(&state);
+    let rec = service.composed(auth.user_id, id, as_download).await?;
     let path = crate::recording_artifacts::composed_path(&state.config.recordings_dir, rec.id);
     let disposition = if as_download {
         format!("attachment; filename=\"{}\"", rec.filename.replace('"', ""))
@@ -1548,45 +1521,10 @@ pub(crate) async fn library_items_by_ids(
 // «não existe» antes de qualquer outra resposta (`seen_item`), e descarregar
 // exige a permissão de download como o ficheiro inteiro.
 
-/// Uma pista por fonte, como vai para o ecrã.
-#[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct TrackItem {
-    pub id: Uuid,
-    pub kind: String,
-    pub size_bytes: i64,
-    pub starts_at_ms: i64,
-    /// O número da câmara no estúdio (1–16), quando se soube resolver.
-    pub source_number: Option<i32>,
-    pub source_label: Option<String>,
-    /// Quem publicou. Fica sempre, mesmo quando o nome não se resolveu — é o
-    /// que torna uma pista sem etiqueta recuperável mais tarde.
-    pub publisher_id: Uuid,
-}
-
-#[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct TracksResp {
-    pub items: Vec<TrackItem>,
-}
-
-/// A linha de `recording_tracks` como o `query_as` a devolve. Tem nome próprio
-/// porque a tupla de sete tinha de ser escrita à mão no sítio da consulta E no
-/// fecho que a desmontava: o clippy chamava-lhe «very complex type» e tinha
-/// razão — a ordem das colunas ficava repetida duas vezes, e trocar duas do
-/// mesmo tipo (`source_label` e `kind`, ambas `String`) compilava.
-type TrackRow = (Uuid, String, i64, i64, Option<i32>, Option<String>, Uuid);
-
-impl From<TrackRow> for TrackItem {
-    fn from(r: TrackRow) -> Self {
-        let (id, kind, size_bytes, starts_at_ms, source_number, source_label, publisher_id) = r;
-        Self {
-            id,
-            kind,
-            size_bytes,
-            starts_at_ms,
-            source_number,
-            source_label,
-            publisher_id,
-        }
+fn files(state: &AppState) -> RecordingFilesService<PgShelf, PgTracks> {
+    RecordingFilesService {
+        shelf: shelf(state),
+        tracks: PgTracks(state.db.clone()),
     }
 }
 
@@ -1607,23 +1545,7 @@ pub async fn tracks(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<TracksResp>, ApiError> {
-    let rec = seen_item(&state, id, auth.user_id).await?;
-    if !rec.facts().can_view() {
-        return Err(DomainError::forbidden("recording.view_forbidden")
-            .with_message("sem acesso a esta gravação")
-            .into());
-    }
-    let rows: Vec<TrackRow> = sqlx::query_as(
-        "SELECT id, kind, size_bytes, starts_at_ms, source_number, source_label, publisher_id
-         FROM recording_tracks WHERE recording_id = $1
-         ORDER BY source_number NULLS LAST, starts_at_ms, filename",
-    )
-    .bind(id)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(TracksResp {
-        items: rows.into_iter().map(TrackItem::from).collect(),
-    }))
+    Ok(Json(files(&state).tracks(auth.user_id, id).await?))
 }
 
 /// `GET /api/recordings/{recording_id}/tracks/{track_id}/content`
@@ -1657,35 +1579,13 @@ pub async fn track_content(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let rec = seen_item(&state, id, auth.user_id).await?;
-    // Uma pista é um FICHEIRO: levar um ficheiro exige a mesma permissão que
-    // levar a gravação composta. Sem isto, a gravação ISO era a porta de
-    // serviço para quem só pode ver.
-    if !rec.facts().can_download() {
-        return Err(DomainError::forbidden("recording.download_forbidden")
-            .with_message("só o dono ou um administrador da organização descarrega os ficheiros")
-            .into());
-    }
-    // O `recording_id` entra na consulta: sem ele, um id de pista de OUTRA
-    // gravação (a que esta pessoa não chega) era servido por aqui.
-    let row: Option<(String, String)> = sqlx::query_as(
-        "SELECT filename, kind FROM recording_tracks WHERE id = $1 AND recording_id = $2",
-    )
-    .bind(track_id)
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some((filename, kind)) = row else {
-        return Err(ApiError::NotFound);
-    };
+    let track = files(&state).track(auth.user_id, id, track_id).await?;
     // A pasta dos segmentos é a da gravação, e o nome vem da base SEM barras
     // (a migração recusa-as) — não há aqui caminho que o pedido controle.
-    let path = crate::recorder::iso_dir(&state.config.recordings_dir, rec.id).join(&filename);
-    let tipo = if kind.ends_with("audio") {
-        "audio/ogg"
-    } else {
-        "application/octet-stream"
-    };
-    let disposition = format!("attachment; filename=\"{}\"", filename.replace('"', ""));
-    serve_file_range_as(&path, tipo, &disposition, range.as_deref()).await
+    let path = crate::recorder::iso_dir(&state.config.recordings_dir, id).join(&track.filename);
+    let disposition = format!(
+        "attachment; filename=\"{}\"",
+        track.filename.replace('"', "")
+    );
+    serve_file_range_as(&path, track.content_type(), &disposition, range.as_deref()).await
 }

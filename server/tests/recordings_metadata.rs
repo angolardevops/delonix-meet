@@ -76,6 +76,31 @@ fn items(v: &Value) -> &Vec<Value> {
         .unwrap_or_else(|| panic!("sem items: {v}"))
 }
 
+/// Gerir uma gravação não é tê-la visto: quem administra a organização sem ter
+/// estado na reunião leva o ficheiro, mas não o reproduz nem lhe vê as pistas.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_admin_who_was_not_there_does_not_play_it(db: sqlx::PgPool) {
+    let f = fixture(db).await;
+    let base = format!("/api/recordings/{}", f.rec);
+    for (path, code) in [
+        ("content", "recording.download_forbidden"),
+        ("tracks", "recording.view_forbidden"),
+    ] {
+        let url = format!("{base}/{path}");
+        let (st, e) = f.app.get(&url, Some(&f.eva.token)).await;
+        assert_eq!((st, e["code"].as_str()), (403, Some(code)), "{path}: {e}");
+        for stranger in [&f.duarte, &f.b] {
+            let (st, _) = f.app.get(&url, Some(&stranger.token)).await;
+            assert_eq!(st, 404, "{path}");
+        }
+    }
+    let (st, tracks) = f
+        .app
+        .get(&format!("{base}/tracks"), Some(&f.carla.token))
+        .await;
+    assert_eq!((st, items(&tracks).len()), (200, 0));
+}
+
 // ---------------------------------------------------------------------------
 //  G4 — metadados e estado
 // ---------------------------------------------------------------------------
