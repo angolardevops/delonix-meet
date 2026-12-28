@@ -461,6 +461,7 @@ pub async fn v1_join_bot_room(
             lobby: None,
             wr: None,
             guest: false,
+            embed: false,
             sid: None, // um bot não tem sessão de pessoa
         },
     )?;
@@ -560,6 +561,8 @@ pub struct V1MeetingSummary {
     pub created_at: chrono::DateTime<chrono::Utc>,
     /// Presente ⇒ a ata AI já foi gerada.
     pub minutes_ai_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Quando a sala ficou vazia; `null` enquanto a reunião decorre.
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Opções de sessão (R184): `meeting|training|broadcast|hybrid`.
     pub format: String,
     pub waiting_room: bool,
@@ -605,6 +608,7 @@ pub async fn v1_meetings(
         room_code: Option<String>,
         created_at: chrono::DateTime<chrono::Utc>,
         minutes_ai_at: Option<chrono::DateTime<chrono::Utc>>,
+        ended_at: Option<chrono::DateTime<chrono::Utc>>,
         format: String,
         waiting_room: bool,
         auto_record: bool,
@@ -617,7 +621,7 @@ pub async fn v1_meetings(
     // organização atribuída pelo backfill, e mesmo aí exige pertença ACTIVA.
     let rows: Vec<Row> = sqlx::query_as(
         "SELECT m.id, m.title, m.description, m.kind, m.starts_at, m.duration_min,
-                m.room_code, m.created_at, m.minutes_ai_at,
+                m.room_code, m.created_at, m.minutes_ai_at, m.ended_at,
                 m.format, m.waiting_room, m.auto_record, m.record_quality
          FROM meetings m
          WHERE (
@@ -647,6 +651,7 @@ pub async fn v1_meetings(
             room_code: r.room_code,
             created_at: r.created_at,
             minutes_ai_at: r.minutes_ai_at,
+            ended_at: r.ended_at,
             format: r.format,
             waiting_room: r.waiting_room,
             auto_record: r.auto_record,
@@ -666,6 +671,9 @@ pub struct V1MeetingNotes {
     /// Transcrição bruta.
     pub transcript: String,
     pub minutes_ai_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Quando a sala ficou vazia. `null`: a reunião ainda decorre, ou é de
+    /// antes de isto se guardar.
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// `GET /api/v1/meetings/{id}/minutes` — ata (MoM) + transcrição (ata bruta).
@@ -688,17 +696,20 @@ pub async fn v1_meeting_notes(
     Path(id): Path<Uuid>,
 ) -> Result<Json<V1MeetingNotes>, ApiError> {
     key.require(Scope::MeetingsRead)?;
-    let row: Option<(
-        String,
-        String,
-        String,
-        Option<chrono::DateTime<chrono::Utc>>,
-    )> = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        title: String,
+        minutes: String,
+        transcript: String,
+        minutes_ai_at: Option<chrono::DateTime<chrono::Utc>>,
+        ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    }
+    let row: Option<Row> = sqlx::query_as(
         // `m.org_id` (migração 0104) é a fonte da verdade — mesma correcção
         // de `meetings_v1::meeting_in_org` e de `v1_meetings` acima; o `OR`
         // com `org_id IS NULL` é só defesa em profundidade para a reunião
         // legada sem organização atribuída, e exige pertença ACTIVA mesmo aí.
-        "SELECT m.title, m.minutes, m.transcript, m.minutes_ai_at
+        "SELECT m.title, m.minutes, m.transcript, m.minutes_ai_at, m.ended_at
              FROM meetings m
              WHERE m.id = $1
                AND (
@@ -713,15 +724,14 @@ pub async fn v1_meeting_notes(
     .bind(key.org_id)
     .fetch_optional(&state.db)
     .await?;
-    let Some((title, minutes, transcript, minutes_ai_at)) = row else {
-        return Err(ApiError::NotFound);
-    };
+    let r = row.ok_or(ApiError::NotFound)?;
     Ok(Json(V1MeetingNotes {
         id,
-        title,
-        minutes,
-        transcript,
-        minutes_ai_at,
+        title: r.title,
+        minutes: r.minutes,
+        transcript: r.transcript,
+        minutes_ai_at: r.minutes_ai_at,
+        ended_at: r.ended_at,
     }))
 }
 
@@ -1288,6 +1298,7 @@ mod tests {
                     room_code: None,
                     created_at: t0,
                     minutes_ai_at: Some(t0),
+                    ended_at: Some(t0),
                     format: "meeting".into(),
                     waiting_room: true,
                     auto_record: false,
@@ -1298,7 +1309,7 @@ mod tests {
             serde_json::json!({"meetings": [{
                 "id": id, "title": "t", "description": "d", "kind": "video",
                 "starts_at": t0, "duration_min": 30, "room_code": null,
-                "created_at": t0, "minutes_ai_at": t0,
+                "created_at": t0, "minutes_ai_at": t0, "ended_at": t0,
                 "format": "meeting", "waiting_room": true, "auto_record": false,
                 "record_quality": "1080p",
             }]})
@@ -1310,9 +1321,10 @@ mod tests {
                 minutes: "m".into(),
                 transcript: "x".into(),
                 minutes_ai_at: None,
+                ended_at: None,
             })
             .unwrap(),
-            serde_json::json!({"id": id, "title": "t", "minutes": "m", "transcript": "x", "minutes_ai_at": null})
+            serde_json::json!({"id": id, "title": "t", "minutes": "m", "transcript": "x", "minutes_ai_at": null, "ended_at": null})
         );
         assert_eq!(
             serde_json::to_value(V1Org {

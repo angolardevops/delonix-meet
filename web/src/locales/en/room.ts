@@ -1,4 +1,8 @@
 export default {
+  embebida: {
+    saiu: 'You left the meeting.',
+    semAcesso: 'You no longer have access to this meeting.',
+  },
   agendada: {
     hoje: 'Today',
     faltamDias_one: 'Starts in {{count}} day',
@@ -144,6 +148,12 @@ export default {
     virarParaFrente: 'Switch to the front camera',
     rotuloVirar: 'Flip',
     rotuloMao: 'Hand',
+    rotuloPartilhar: 'Share',
+    rotuloReagir: 'React',
+    reagir: 'React or raise hand',
+    rotuloParar: 'Stop',
+    rotuloQuadro: 'Board',
+    rotuloPessoas: 'People',
     rotuloMais: 'More',
     rotuloSair: 'Leave',
     mudarDispositivos: 'Change audio and video device',

@@ -10,7 +10,7 @@ use axum::{extract::State, Json};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, AppState};
+use crate::{error::ApiError, AppState};
 
 #[derive(Deserialize)]
 struct GenResponse {
@@ -136,6 +136,10 @@ pub(crate) async fn ollama_generate(
 /// campo `system` do `/api/generate` e `prompt` leva só o conteúdo. É a
 /// fronteira estrutural que uma string única interpolada não dá (OWASP LLM01,
 /// R270) — reduz o risco de injecção de prompt, não o elimina.
+///
+/// É também a ÚNICA porta para o modelo, e por isso a máscara dos dados pessoais
+/// está aqui e não só em quem a chama: os capítulos e o Estúdio montavam o seu
+/// próprio prompt e mandavam a transcrição sem passar por ela.
 pub(crate) async fn ollama_generate_with_system(
     client: &reqwest::Client,
     base_url: Option<&str>,
@@ -149,6 +153,7 @@ pub(crate) async fn ollama_generate_with_system(
         .map(|b| b.trim_end_matches('/'))
         .filter(|b| !b.is_empty())
         .ok_or(LlmError::NotConfigured)?;
+    let prompt = crate::dlp::censor_for_model(prompt);
     let mut body = serde_json::json!({
         "model": model,
         "prompt": prompt,
@@ -353,7 +358,7 @@ pub fn supports_target(target: &str) -> bool {
 /// A instrução vai em `system` e a legenda em `user`, dentro de `<fala>`
 /// (R270): o texto chega directo do cliente e é dado, não instrução.
 pub(crate) fn caption_prompt(text: &str, lang: &str) -> LlmPrompt {
-    let safe = strip_fence_tags(&crate::dlp::censor(text));
+    let safe = strip_fence_tags(&crate::dlp::censor_for_model(text));
     LlmPrompt {
         system: format!(
             "Translate the spoken caption inside <fala> tags to {lang}. Output ONLY the \
@@ -448,7 +453,7 @@ pub(crate) fn minutes_prompt(title: &str, transcript: &str, janela_chars: usize)
     // última porta antes de o texto sair do processo para o LLM. Censurar duas
     // vezes é barato; censurar zero vezes foi o que deixou um cartão de crédito
     // chegar ao Ollama.
-    let transcript = strip_fence_tags(&crate::dlp::censor(transcript));
+    let transcript = strip_fence_tags(&crate::dlp::censor_for_model(transcript));
     let window: String = if transcript.chars().count() > janela_chars {
         transcript
             .chars()
@@ -894,7 +899,7 @@ pub struct ApiDoc;
 )]
 pub async fn translate_caption(
     State(state): State<Arc<AppState>>,
-    _auth: AuthUser,
+    _caller: crate::entry::RoomCaller,
     Json(req): Json<TranslateReq>,
 ) -> Result<Json<TranslateResp>, ApiError> {
     if state.config.ollama_url.is_none() {

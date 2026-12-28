@@ -997,6 +997,7 @@ pub async fn redeem(
             wr: Some(false),
             // Uma fonte de estúdio não é um convidado sem conta.
             guest: false,
+            embed: false,
             sid: None, // uma fonte não tem sessão de pessoa
         },
     )?;

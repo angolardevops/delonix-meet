@@ -49,20 +49,25 @@ const srv = createServer((q, r) => {
 }).listen(0)
 const PORTA = srv.address().port
 const URL = `http://127.0.0.1:${PORTA}/bar-responsivo.html`
-const LARGURAS = [320, 375, 414, 768, 1024, 1440]
+const LARGURAS = [320, 375, 414, 768, 1000, 1024, 1080, 1280, 1440, 1600]
 // As acções sem as quais uma reunião não se opera.
 const NUCLEARES = ['Sair da chamada', 'Desligar microfone', 'Desligar câmara']
 
 const b = await chromium.launch()
 let mau = 0
-for (const w of LARGURAS) {
+for (const [w, estado] of LARGURAS.flatMap((l) => [[l, ''], [l, '?cheia']])) {
   const p = await b.newPage({ viewport: { width: w, height: 812 } })
-  await p.goto(URL, { waitUntil: 'load' })
+  await p.goto(URL + estado, { waitUntil: 'load' })
   await p.waitForSelector('.rm-controls .rm-ctrl--hangup')
   const r = await p.evaluate((nucleares) => {
     const out = { vw: innerWidth, itens: [], overflow: 0 }
     const bar = document.querySelector('.rm-controls')
     out.overflow = Math.max(0, bar.scrollWidth - innerWidth)
+    // A ocupação («14 na sala · 2 em espera») nunca fica por baixo do «Sair».
+    const sair = document.querySelector('.rm-ctrl--hangup').getBoundingClientRect()
+    out.tapado = [...document.querySelectorAll('.rm-controls__side *')]
+      .map((el) => el.getBoundingClientRect())
+      .some((q) => q.width > 0 && q.left < sair.right && q.bottom > sair.top)
     for (const label of nucleares) {
       const el = document.querySelector(`[aria-label="${label}"]`)
       if (!el) { out.itens.push({ label, erro: 'ausente' }); continue }
@@ -78,10 +83,11 @@ for (const w of LARGURAS) {
   }, NUCLEARES)
   const falhas = r.itens.filter(i => !i.visivel)
   const pequenos = r.itens.filter(i => i.visivel && (i.w < 44 || i.h < 44))
-  const ok = falhas.length === 0
-  console.log(`${String(r.vw).padStart(5)}px  ${ok ? '✓' : '✗'}  ` +
+  const ok = falhas.length === 0 && !r.tapado
+  console.log(`${String(r.vw).padStart(5)}px ${estado.padEnd(6)}  ${ok ? '✓' : '✗'}  ` +
     `overflow ${String(r.overflow).padStart(4)}px  ` +
     r.itens.map(i => `${i.label.split(' ')[0]}:${i.visivel ? `${i.w}×${i.h}` : 'FORA'}`).join('  ') +
+    (r.tapado ? '  ← a ocupação fica por baixo do «Sair»' : '') +
     (pequenos.length && r.vw < 768 ? `  ← ${pequenos.length} abaixo de 44px` : ''))
   if (!ok) mau++
   await p.close()
@@ -89,5 +95,5 @@ for (const w of LARGURAS) {
 await b.close()
 srv.close()
 rmSync(BARRA, { force: true })
-console.log(mau ? `\n✗ ${mau} largura(s) sem as acções nucleares no ecrã` : '\n✓ acções nucleares presentes em todas as larguras')
+console.log(mau ? `\n✗ ${mau} medida(s) com a barra sobreposta ou sem as acções nucleares no ecrã` : '\n✓ acções nucleares presentes em todas as larguras')
 process.exit(mau ? 1 : 0)

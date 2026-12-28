@@ -26,7 +26,21 @@ use axum::{
 use tower::ServiceExt;
 use tower_http::services::{ServeDir, ServeFile};
 
-const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'; form-action 'self'";
+/// A CSP da SPA, sem dizer quem a pode embeber: isso junta-o [`csp`].
+const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self' ws: wss:; base-uri 'self'; object-src 'none'; form-action 'self'";
+
+/// A página da sala embebida (ADR-0033): a única que outro produto mostra.
+pub const EMBED_PATH: &str = "/embed";
+
+/// A CSP de um caminho. Ninguém embebe a aplicação; `/embed` deixa-se embeber
+/// só pelas origens de `EMBED_ORIGINS`, e por ninguém se não houver nenhuma.
+fn csp(path: &str, embed_origins: &[String]) -> String {
+    if path == EMBED_PATH && !embed_origins.is_empty() {
+        format!("{CSP}; frame-ancestors {}", embed_origins.join(" "))
+    } else {
+        format!("{CSP}; frame-ancestors 'none'")
+    }
+}
 
 /// Caminhos que nunca são da SPA.
 fn is_backend_path(path: &str) -> bool {
@@ -40,7 +54,7 @@ fn is_backend_path(path: &str) -> bool {
 }
 
 /// Handler de fallback do router quando há `UI_DIR`.
-pub async fn serve(dir: PathBuf, req: Request) -> Response {
+pub async fn serve(dir: PathBuf, embed_origins: &[String], req: Request) -> Response {
     let path = req.uri().path().to_owned();
     if is_backend_path(&path) {
         return StatusCode::NOT_FOUND.into_response();
@@ -53,13 +67,19 @@ pub async fn serve(dir: PathBuf, req: Request) -> Response {
         Ok(r) => r.map(Body::new),
         Err(e) => match e {},
     };
-    with_headers(&path, res)
+    with_headers(&path, embed_origins, res)
 }
 
-fn with_headers(path: &str, mut res: Response) -> Response {
+fn with_headers(path: &str, embed_origins: &[String], mut res: Response) -> Response {
     let ok = res.status().is_success();
     let h = res.headers_mut();
-    h.insert("Content-Security-Policy", HeaderValue::from_static(CSP));
+    // As origens passaram por `Url` na configuração: são ASCII sem controlo. Se
+    // ainda assim não coubessem num cabeçalho, ninguém embebe.
+    h.insert(
+        "Content-Security-Policy",
+        HeaderValue::from_str(&csp(path, embed_origins))
+            .unwrap_or_else(|_| HeaderValue::from_static("frame-ancestors 'none'")),
+    );
     h.insert(
         "Cross-Origin-Opener-Policy",
         HeaderValue::from_static("same-origin"),
@@ -108,5 +128,17 @@ mod tests {
         assert!(is_backend_path("/ws"));
         assert!(!is_backend_path("/sala/abc-def"));
         assert!(!is_backend_path("/assets/index-1234.js"));
+    }
+
+    #[test]
+    fn so_a_pagina_embebida_se_deixa_embeber_e_so_por_quem_se_nomeou() {
+        let quem = vec!["https://360.exemplo.ao".to_string()];
+        assert!(csp(EMBED_PATH, &quem).ends_with("frame-ancestors https://360.exemplo.ao"));
+        for (path, origens) in [("/", &quem), ("/embed/", &quem), ("/embed", &Vec::new())] {
+            assert!(
+                csp(path, origens).ends_with("frame-ancestors 'none'"),
+                "{path}"
+            );
+        }
     }
 }

@@ -1,4 +1,8 @@
 export default {
+  embebida: {
+    saiu: 'Saíste da reunião.',
+    semAcesso: 'Já não tens acesso a esta reunião.',
+  },
   agendada: {
     hoje: 'Hoje',
     faltamDias_one: 'Começa daqui a {{count}} dia',
@@ -144,6 +148,12 @@ export default {
     virarParaFrente: 'Virar para a câmara da frente',
     rotuloVirar: 'Virar',
     rotuloMao: 'Mão',
+    rotuloPartilhar: 'Partilhar',
+    rotuloReagir: 'Reagir',
+    reagir: 'Reagir ou levantar a mão',
+    rotuloParar: 'Parar',
+    rotuloQuadro: 'Quadro',
+    rotuloPessoas: 'Pessoas',
     rotuloMais: 'Mais',
     rotuloSair: 'Sair',
     mudarDispositivos: 'Mudar dispositivo de áudio e vídeo',
