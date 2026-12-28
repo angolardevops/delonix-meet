@@ -4,6 +4,7 @@
 
 pub mod agenda;
 pub mod calendar;
+pub mod invitation;
 pub mod meeting_reading;
 pub mod quarantine;
 pub mod search;
