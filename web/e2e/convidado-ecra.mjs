@@ -131,9 +131,21 @@ ok(!!vistoPeloConvidado, 'o convidado vê o ANFITRIÃO (1 retrato remoto, o dele
 ok(!(await convidado.locator('.rm-waiting').isVisible().catch(() => false)), 'e saiu da sala de espera')
 
 // ---- 4. o que é da conta não está lá ---------------------------------------
-const rotulos = await convidado.evaluate(() => [...document.querySelectorAll('button')].map((b) => (b.getAttribute('aria-label') || b.textContent || '').trim().toLowerCase()))
+// «Gravar» vive no «Mais»: abre-se o menu dos dois lados, senão a ausência no
+// convidado não provava nada.
+const rotulosCom = async (pagina) => {
+  const mais = pagina.getByRole('button', { name: /mais opções/i }).last()
+  await mais.click({ timeout: 30000 })
+  await pagina.locator('.rm-menu').waitFor({ timeout: 30000 })
+  const lidos = await pagina.evaluate(() =>
+    [...document.querySelectorAll('button')].map((b) => (b.getAttribute('aria-label') || b.textContent || '').trim().toLowerCase()),
+  )
+  await mais.click()
+  return lidos
+}
+const rotulos = await rotulosCom(convidado)
 ok(!rotulos.some((r) => r === 'gravar' || r.startsWith('gravar ')), 'o convidado não tem o botão de gravar')
-const rotulosDoAnfitriao = await anfitriao.evaluate(() => [...document.querySelectorAll('button')].map((b) => (b.getAttribute('aria-label') || b.textContent || '').trim().toLowerCase()))
+const rotulosDoAnfitriao = await rotulosCom(anfitriao)
 ok(rotulosDoAnfitriao.some((r) => r === 'gravar' || r.startsWith('gravar ')), 'controlo: o anfitrião TEM o botão de gravar', 'se isto falhar, a asserção de cima mede nada')
 ok(pedidosComSessao.length === 0, 'nenhum pedido do convidado levou credenciais de conta', pedidosComSessao.slice(0, 2).join(' '))
 ok(

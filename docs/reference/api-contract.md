@@ -33,11 +33,12 @@
   | `meetings:read` | `GET /meetings`, `GET /meetings/{id}/notes` |
   | `meetings:write` | `POST /meetings`, `PATCH`/`DELETE /meetings/{id}`, `POST /meetings/{id}/ring` |
   | `recordings:read` | `GET /recordings` |
+  | `entry:issue` | `POST /rooms/{code}/entry-tickets` (ADR-0033) — **só quando pedido**: não vem no catálogo por omissão |
 
   Sem o escopo → `403 api_key.scope_missing` (escopo em `details`). Expirada → `401
   api_key.expired`. Desconhecida ou revogada → `401 auth.unauthenticated`.
   **Omisso na criação** (`POST /api/orgs/{id}/api-keys` ou `POST /api/operator/v1/organizations`) ⇒ o
-  catálogo inteiro, e as chaves anteriores à migração 0046 também o receberam: é o que
+  catálogo inteiro **menos `entry:issue`** (deixa agir em nome de uma pessoa), e as chaves anteriores à migração 0046 também o receberam: é o que
   mantém o web e o módulo Odoo a funcionar sem mudança. A lista fica guardada explícita — um
   escopo novo no catálogo não chega às chaves existentes. `scopes: []` é recusado;
   `expires_at` tem de ser futuro e ≤ 2 anos. A listagem mostra `scopes`, `expires_at` e

@@ -6,7 +6,8 @@ use chrono::{Duration, Utc};
 use common::{TestApp, INVENTED_ID};
 use serde_json::{json, Value};
 
-/// O catálogo inteiro, pela ordem canónica — o que uma chave antiga recebe.
+/// O que uma chave antiga, ou sem `scopes`, recebe: tudo menos `entry:issue`,
+/// que se prova em `entrada_embebida.rs`.
 const ALL: [&str; 7] = [
     "org:read",
     "rooms:read",

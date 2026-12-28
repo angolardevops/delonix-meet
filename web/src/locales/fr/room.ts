@@ -1,4 +1,8 @@
 export default {
+  embebida: {
+    saiu: 'Vous avez quitté la réunion.',
+    semAcesso: 'Vous n’avez plus accès à cette réunion.',
+  },
   agendada: {
     hoje: 'Aujourd’hui',
     faltamDias_one: 'Commence dans {{count}} jour',
@@ -144,6 +148,12 @@ export default {
     virarParaFrente: 'Passer à la caméra frontale',
     rotuloVirar: 'Retourner',
     rotuloMao: 'Main',
+    rotuloPartilhar: 'Partager',
+    rotuloReagir: 'Réagir',
+    reagir: 'Réagir ou lever la main',
+    rotuloParar: 'Arrêter',
+    rotuloQuadro: 'Tableau',
+    rotuloPessoas: 'Personnes',
     rotuloMais: 'Plus',
     rotuloSair: 'Quitter',
     mudarDispositivos: "Changer d'appareil audio et vidéo",

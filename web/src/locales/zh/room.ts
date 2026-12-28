@@ -1,4 +1,8 @@
 export default {
+  embebida: {
+    saiu: '你已离开会议。',
+    semAcesso: '你已无法访问此会议。',
+  },
   agendada: {
     hoje: '今天',
     faltamDias_one: '{{count}} 天后开始',
@@ -144,6 +148,12 @@ export default {
     virarParaFrente: '切换到前置摄像头',
     rotuloVirar: '切换',
     rotuloMao: '举手',
+    rotuloPartilhar: '共享',
+    rotuloReagir: '回应',
+    reagir: '回应或举手',
+    rotuloParar: '停止',
+    rotuloQuadro: '白板',
+    rotuloPessoas: '成员',
     rotuloMais: '更多',
     rotuloSair: '离开',
     mudarDispositivos: '切换音视频设备',

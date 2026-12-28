@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ApiError, currentUser, getRoom, isAbort, listMeetingsWithOptions, netProbe, roomWaiting, type RecordQuality, type WaitingPeer } from '../api'
-import { souConvidado } from '../convidado'
+import { semConta, souConvidado } from '../convidado'
 import { SONDAGENS, type AmostraRede } from './qualidadePrevista'
 import { audioConstraints, listDevices, videoConstraints, withNativeNoiseSuppression } from '../media'
 import { MicMix } from './micMix'
@@ -64,7 +64,7 @@ export function usePrejoin(core: RoomCore, media: LocalMedia, joinIntentRef: { c
 
   useEffect(() => {
     // Um convidado não sonda: a rota pede conta, e o que ele levava era 401.
-    if (!active || souConvidado()) return
+    if (!active || semConta()) return
     const ctrl = new AbortController()
     let cancelado = false
     setRede({ amostras: [], estado: 'a-medir' })
@@ -121,7 +121,7 @@ export function usePrejoin(core: RoomCore, media: LocalMedia, joinIntentRef: { c
   useEffect(() => {
     // A sala, para um convidado, é a que o bilhete descreve; e a agenda da
     // organização não é dele. Ambas as rotas pedem conta.
-    if (!active || souConvidado()) return
+    if (!active || semConta()) return
     const ctrl = new AbortController()
     let cancelled = false
     void getRoom(code)

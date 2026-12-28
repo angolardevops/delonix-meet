@@ -2071,6 +2071,33 @@ impl SignalingHub {
         }
     }
 
+    /// Diz a quem entrou quem está na sala AGORA, e não quando pediu para entrar.
+    ///
+    /// Entre o `join_with` e esta mensagem há esperas (a base, o Redis), e o
+    /// cliente troca a lista dele por esta: quem entrasse nesse intervalo tinha
+    /// já o `peer-joined` na fila e era apagado por uma lista antiga. Acontecia
+    /// a quem atende uma chamada, que entra ao mesmo tempo que quem liga. A lista
+    /// tira-se e envia-se com a sala na mão: quem entrar depois anuncia-se depois.
+    pub fn send_joined(&self, room_id: Uuid, peer_id: Uuid, tx: &PeerTx, entrada: Entrada) {
+        let room = self.rooms.get(&room_id);
+        let peers = match &room {
+            Some(r) => r
+                .peers
+                .iter()
+                .filter(|(id, _)| **id != peer_id)
+                .map(|(id, p)| p.info(*id))
+                .collect(),
+            None => entrada.roster,
+        };
+        let _ = tx.send(ServerMsg::Joined {
+            peer_id,
+            peers,
+            reconnect: Some(Secret::new(entrada.reconnect_secret)),
+            companion: entrada.companion,
+            started_at: entrada.started_at,
+        });
+    }
+
     /// O socket caiu, mas o lugar NÃO se perde já (R91).
     ///
     /// Antes desta janela, um `F5` a meio de uma reunião era indistinguível de
@@ -5395,13 +5422,7 @@ async fn handle_socket(state: Arc<AppState>, socket: WebSocket, session: SocketS
         let _ = tx.send(ServerMsg::CaptionPolicy { web_speech: false });
     }
     let seat_secret = entrada.reconnect_secret.clone();
-    let _ = tx.send(ServerMsg::Joined {
-        peer_id,
-        peers: entrada.roster,
-        reconnect: Some(Secret::new(entrada.reconnect_secret)),
-        companion: entrada.companion,
-        started_at: entrada.started_at,
-    });
+    state.hub.send_joined(room_id, peer_id, &tx, entrada);
     // Entrou pelo browser e já tem um telefone nesta sala (a mesma pessoa): pergunta-lhe.
     state.hub.notify_duplicates(room_id, user_id, Some(peer_id));
     // Copia o lugar para fora do pod: se este morrer, outro pode reconhecê-lo.
@@ -6242,6 +6263,28 @@ mod tests {
             ServerMsg::PeerJoined { peer } => {
                 assert_eq!(peer.peer_id, b);
                 assert!(!peer.host);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// Os dois que entram ao mesmo tempo vêem-se: a lista do `joined` é a do
+    /// momento em que sai, porque o cliente troca a dele por ela.
+    #[tokio::test]
+    async fn quem_entra_antes_do_joined_do_outro_vem_na_lista() {
+        let hub = SignalingHub::default();
+        let room = Uuid::new_v4();
+        let (a, tx_a, mut rx_a) = peer();
+        let (b, tx_b, _rx_b) = peer();
+        let entrada = hub.join(room, a, a, "ana".into(), true, true, false, tx_a.clone());
+        // O Bruno entra enquanto o servidor ainda prepara a resposta da Ana.
+        hub.join(room, b, b, "bruno".into(), false, false, false, tx_b);
+        drain(&mut rx_a);
+        hub.send_joined(room, a, &tx_a, entrada);
+        match rx_a.recv().await.unwrap() {
+            ServerMsg::Joined { peer_id, peers, .. } => {
+                assert_eq!(peer_id, a);
+                assert_eq!(peers.iter().map(|p| p.peer_id).collect::<Vec<_>>(), [b]);
             }
             other => panic!("unexpected: {other:?}"),
         }
@@ -9711,6 +9754,7 @@ mod b1_sala_tests {
             lobby: None,
             wr: None,
             guest,
+            embed: false,
             sid: None,
         }
     }

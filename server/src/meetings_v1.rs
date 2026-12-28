@@ -269,6 +269,23 @@ async fn unique_username(db: &sqlx::PgPool, base: &str) -> String {
     format!("{base} {}", delonix_meet_core::crypto::random_hex(4))
 }
 
+/// A pessoa da organização com este email, ou porque não serve. A mesma regra
+/// do anfitrião de uma reunião.
+pub(crate) async fn org_person(
+    state: &AppState,
+    org_id: Uuid,
+    email: &str,
+    name: Option<&str>,
+) -> Result<Uuid, ApiError> {
+    match resolve_org_user(state, org_id, email, name).await? {
+        Resolved::User(id) => Ok(id),
+        Resolved::Invalid => Err(ApiError::BadRequest("email inválido".into())),
+        Resolved::ForeignOrg | Resolved::OutsideDomain => {
+            Err(ApiError::Conflict("a pessoa não é da organização".into()))
+        }
+    }
+}
+
 /// Resolve um email para um utilizador membro de `org_id`, criando-o se ainda
 /// não existir (JIT provisioning — o mesmo modelo de `odoo::provision`).
 ///

@@ -13,7 +13,7 @@ import type { Panel } from './useRoomChrome'
 import { REACTION_EMOJIS } from './useReactions'
 
 /**
- * Um botão da barra: ícone + rótulo visível no telemóvel, dica no desktop.
+ * Um botão da barra: ícone, rótulo curto visível e dica com o nome completo.
  *
  * Com `atalho`, a dica passa a dizer a tecla («Chat · ⌥C») e o nome acessível
  * fica o rótulo limpo — um leitor de ecrã não precisa de ouvir a combinação a
@@ -39,7 +39,7 @@ export function Ctrl({
   label: string
   /** O atalho que faz o mesmo que este botão, para a dica. */
   atalho?: IdDeAtalho
-  /** Rótulo curto visível por baixo do ícone no telemóvel («Som», «Vídeo»). */
+  /** Rótulo curto visível por baixo do ícone («Som», «Vídeo»). */
   caption?: string
   onClick: () => void
   active?: boolean
@@ -322,14 +322,16 @@ export function ControlBar(p: ControlBarProps) {
               </PopoverPanel>
             )}
           </div>
+          {/* Som, vídeo e partilha juntos: são as três coisas que se mostram aos outros. */}
+          <Ctrl icon="screen" label={shareLabel} caption={t('room.controlos.rotuloPartilhar')} active={p.sharing} pressed={p.sharing} onClick={p.onShare} className="rm-hide-narrow" />
           </>
           )}
         </div>
 
         <div className="rm-controls__group">
-          <Ctrl icon="captions" label={p.ccOn ? t('room.controlos.desligarLegendas') : t('room.controlos.ligarLegendas')} active={p.ccOn} pressed={p.ccOn} onClick={p.onToggleCc} className="rm-hide-narrow" />
+          <Ctrl icon="captions" label={p.ccOn ? t('room.controlos.desligarLegendas') : t('room.controlos.ligarLegendas')} active={p.ccOn} caption={t('room.controlos.legendas')} pressed={p.ccOn} onClick={p.onToggleCc} className="rm-hide-narrow" />
           <div className="rm-split rm-hide-narrow" ref={reactPop.wrapRef}>
-            <Ctrl icon="smile" label={t('room.controlos.reaccoes')} active={reactPop.open} popup expanded={reactPop.open} onClick={reactPop.toggle} />
+            <Ctrl icon="smile" label={t('room.controlos.reagir')} caption={t('room.controlos.rotuloReagir')} active={reactPop.open} popup expanded={reactPop.open} onClick={reactPop.toggle} />
             {reactPop.open && (
               <PopoverPanel label={t('room.controlos.reaccoes')} className="rm-reactpop">
                 {REACTION_EMOJIS.map((e) => (
@@ -345,10 +347,22 @@ export function ControlBar(p: ControlBarProps) {
                     {e}
                   </button>
                 ))}
+                {/* A mão vive com as reacções: ao lado delas, na barra, carregava-se numa a pensar na outra. */}
+                <button
+                  type="button"
+                  className="rm-reactpop__hand"
+                  aria-pressed={p.handRaised}
+                  onClick={() => {
+                    p.onToggleHand()
+                    reactPop.close()
+                  }}
+                >
+                  <Icon name="hand" size={14} />
+                  {p.handRaised ? t('room.controlos.baixarMao') : t('room.controlos.levantarMao')}
+                </button>
               </PopoverPanel>
             )}
           </div>
-          {!p.aAssistir && <Ctrl icon="screen" label={shareLabel} active={p.sharing} pressed={p.sharing} onClick={p.onShare} className="rm-hide-narrow" />}
           {/* No telemóvel o chat vive na barra, como no template; no desktop, à direita. */}
           <Ctrl
             icon="chat"
@@ -361,14 +375,16 @@ export function ControlBar(p: ControlBarProps) {
             className="rm-only-narrow"
             caption={t('room.painel.chat')}
           />
-          <Ctrl icon="hand" label={p.handRaised ? t('room.controlos.baixarMao') : t('room.controlos.levantarMao')} caption={t('room.controlos.rotuloMao')} active={p.handRaised} pressed={p.handRaised} onClick={p.onToggleHand} />
-          {p.podeGravar !== false && (
+          <Ctrl icon="hand" label={p.handRaised ? t('room.controlos.baixarMao') : t('room.controlos.levantarMao')} caption={t('room.controlos.rotuloMao')} active={p.handRaised} pressed={p.handRaised} onClick={p.onToggleHand} className={p.handRaised ? undefined : 'rm-only-narrow'} />
+          {/* Começar a gravar está no «Mais». Enquanto grava, parar está à vista. */}
+          {p.podeGravar !== false && p.recording && (
             <Ctrl
-              icon={p.recording ? 'stop' : 'record'}
-              label={p.recording ? t('room.controlos.pararGravacao') : t('room.controlos.gravar')}
-              active={p.recording}
-              danger={p.recording}
-              pressed={p.recording}
+              icon="stop"
+              label={t('room.controlos.pararGravacao')}
+              caption={t('room.controlos.rotuloParar')}
+              active
+              danger
+              pressed
               onClick={p.onToggleRecording}
               className="rm-hide-narrow"
             />
@@ -387,22 +403,8 @@ export function ControlBar(p: ControlBarProps) {
                       {shareLabel}
                     </MenuItem>
                   )}
-                  {p.podeGravar !== false && (
-                    <MenuItem icon={<Icon name={p.recording ? 'stop' : 'record'} />} checked={p.recording} disabled={p.recBusy} onClick={fecharMais(p.onToggleRecording)}>
-                      {t('room.controlos.gravar')}
-                    </MenuItem>
-                  )}
-                  <MenuItem icon={<Icon name="board" />} checked={p.wbOpen} onClick={fecharMais(p.onToggleWhiteboard)}>
-                    {t('room.controlos.quadro')}
-                  </MenuItem>
                   <MenuItem icon={<Icon name="notes" />} checked={p.panel === 'notes'} onClick={fecharMais(() => p.onTogglePanel('notes'))}>
                     {t('room.controlos.notas')}
-                  </MenuItem>
-                  <MenuItem icon={<Icon name="question" />} checked={p.panel === 'qa'} onClick={fecharMais(() => p.onTogglePanel('qa'))}>
-                    {t('room.painel.perguntas')}
-                  </MenuItem>
-                  <MenuItem icon={<Icon name="poll" />} checked={p.panel === 'polls'} onClick={fecharMais(() => p.onTogglePanel('polls'))}>
-                    {t('room.painel.sondagens')}
                   </MenuItem>
                   <MenuItem icon={<Icon name="people" />} checked={p.panel === 'people'} onClick={fecharMais(() => p.onTogglePanel('people'))}>
                     {t('room.painel.participantes')}
@@ -416,6 +418,21 @@ export function ControlBar(p: ControlBarProps) {
                   </div>
                   <div className="rm-menu__sep" />
                 </div>
+                <MenuItem icon={<Icon name="board" />} checked={p.wbOpen} onClick={fecharMais(p.onToggleWhiteboard)}>
+                  {t('room.controlos.quadro')}
+                </MenuItem>
+                <MenuItem icon={<Icon name="question" />} checked={p.panel === 'qa'} onClick={fecharMais(() => p.onTogglePanel('qa'))}>
+                  {t('room.painel.perguntas')}
+                </MenuItem>
+                <MenuItem icon={<Icon name="poll" />} checked={p.panel === 'polls'} onClick={fecharMais(() => p.onTogglePanel('polls'))}>
+                  {t('room.painel.sondagens')}
+                </MenuItem>
+                {p.podeGravar !== false && (
+                  <MenuItem icon={<Icon name={p.recording ? 'stop' : 'record'} />} checked={p.recording} disabled={p.recBusy} onClick={fecharMais(p.onToggleRecording)}>
+                    {p.recording ? t('room.controlos.pararGravacao') : t('room.controlos.gravar')}
+                  </MenuItem>
+                )}
+                <div className="rm-menu__sep" />
                 <MenuItem icon={<Icon name="grid" />} checked={layout.effectiveViewMode === 'grid' && !p.hasPresentation} onClick={fecharMais(() => { layout.setViewMode('grid'); layout.setPinnedId(null) })}>
                   {t('room.topo.grelha')}
                 </MenuItem>
@@ -469,15 +486,17 @@ export function ControlBar(p: ControlBarProps) {
           </div>
         </div>
         <div className="rm-controls__group rm-controls__group--panels">
-          <Ctrl icon="board" label={t('room.controlos.quadro')} active={p.wbOpen} pressed={p.wbOpen} onClick={p.onToggleWhiteboard} />
-          <Ctrl icon="notes" label={t('room.controlos.notas')} atalho="notas" active={p.panel === 'notes'} pressed={p.panel === 'notes'} onClick={() => p.onTogglePanel('notes')}>
+          {/* O quadro, as perguntas e as sondagens abrem-se no «Mais» e só ocupam a barra enquanto há o que ver. */}
+          {p.wbOpen && <Ctrl icon="board" label={t('room.controlos.quadro')} caption={t('room.controlos.rotuloQuadro')} active pressed onClick={p.onToggleWhiteboard} />}
+          <Ctrl icon="notes" label={t('room.controlos.notas')} caption={t('room.controlos.notas')} atalho="notas" active={p.panel === 'notes'} pressed={p.panel === 'notes'} onClick={() => p.onTogglePanel('notes')}>
             {p.transcribing && <span className="rm-ctrl__live" aria-hidden="true" />}
           </Ctrl>
-          <Ctrl icon="question" label={t('room.painel.perguntas')} atalho="perguntas" active={p.panel === 'qa'} pressed={p.panel === 'qa'} onClick={() => p.onTogglePanel('qa')} badge={p.openQuestions || undefined} />
-          <Ctrl icon="poll" label={t('room.painel.sondagens')} atalho="sondagens" active={p.panel === 'polls'} pressed={p.panel === 'polls'} onClick={() => p.onTogglePanel('polls')} badge={p.openPolls || undefined} />
-          <Ctrl icon="people" label={t('room.painel.participantes')} atalho="participantes" active={p.panel === 'people'} pressed={p.panel === 'people'} onClick={() => p.onTogglePanel('people')} badge={p.total} />
+          {(p.openQuestions > 0 || p.panel === 'qa') && <Ctrl icon="question" caption={t('room.painel.perguntas')} label={t('room.painel.perguntas')} atalho="perguntas" active={p.panel === 'qa'} pressed={p.panel === 'qa'} onClick={() => p.onTogglePanel('qa')} badge={p.openQuestions || undefined} />}
+          {(p.openPolls > 0 || p.panel === 'polls') && <Ctrl icon="poll" caption={t('room.painel.sondagens')} label={t('room.painel.sondagens')} atalho="sondagens" active={p.panel === 'polls'} pressed={p.panel === 'polls'} onClick={() => p.onTogglePanel('polls')} badge={p.openPolls || undefined} />}
+          <Ctrl icon="people" caption={t('room.controlos.rotuloPessoas')} label={t('room.painel.participantes')} atalho="participantes" active={p.panel === 'people'} pressed={p.panel === 'people'} onClick={() => p.onTogglePanel('people')} badge={p.total} />
           <Ctrl
             icon="chat"
+            caption={t('room.painel.chat')}
             label={t('room.painel.chat')}
             atalho="chat"
             active={p.panel === 'chat'}
