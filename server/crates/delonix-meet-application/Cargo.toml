@@ -8,6 +8,7 @@ edition.workspace = true
 # orquestra o domínio por PORTOS. Não conhece axum, sqlx, redis nem reqwest —
 # e por isso testa-se sem servidor e sem base de dados.
 [dependencies]
+tracing = "0.1"
 delonix-meet-core = { path = "../delonix-meet-core" }
 delonix-meet-domain = { path = "../delonix-meet-domain" }
 delonix-meet-facade = { path = "../delonix-meet-facade" }

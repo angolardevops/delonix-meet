@@ -20,4 +20,5 @@ pub mod registration;
 pub mod session;
 pub mod session_tokens;
 pub mod sign_in;
+pub mod sso;
 pub mod tv_channel;
