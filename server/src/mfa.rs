@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use delonix_meet_application::mfa::MfaService;
 use delonix_meet_domain::identity::factors::{FactorSource, Factors};
-use delonix_meet_domain::identity::mfa::{AttemptGuard, MfaPolicy, MfaRepository, RepositoryError};
+use delonix_meet_domain::identity::mfa::{AttemptGuard, MfaPolicy, RepositoryError};
 use delonix_meet_facade::mfa::{CodigoReq, CodigosRecuperacao, EstadoMfa, Inscricao, Mfa};
 use delonix_meet_store::identity::mfa::PgMfa;
 
