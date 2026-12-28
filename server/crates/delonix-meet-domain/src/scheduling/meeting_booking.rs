@@ -19,6 +19,20 @@ pub struct Recurrence {
     pub byday: Option<String>,
 }
 
+impl Recurrence {
+    /// Uma reunião que não se repete.
+    #[must_use]
+    pub fn none() -> Self {
+        Self {
+            freq: None,
+            interval: 1,
+            until: None,
+            count: None,
+            byday: None,
+        }
+    }
+}
+
 /// Uma reunião pronta a gravar: já validada, com organização e com sala.
 #[derive(Debug, Clone)]
 pub struct NewMeeting {

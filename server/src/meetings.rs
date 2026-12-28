@@ -28,6 +28,7 @@ use delonix_meet_domain::scheduling::meeting_booking::{
     HostRights, MeetingDesk, NewMeeting, Quota,
 };
 use delonix_meet_domain::scheduling::meeting_change::MeetingChangeNotices;
+use delonix_meet_domain::scheduling::meeting_reading::{ensure_participant, MeetingReader};
 use delonix_meet_domain::scheduling::meeting_start::{MeetingRooms, StartSignal};
 use delonix_meet_domain::scheduling::session_options::Options;
 use delonix_meet_facade::agenda::Agenda;
@@ -581,25 +582,24 @@ async fn reenfileira_mom_se_encalhada(state: &Arc<AppState>, meeting_id: Uuid) {
     }
 }
 
-/// Só o dono ou um convidado pode arrancar/exportar a reunião. Antes desta
-/// função, `start` e `ics` repetiam a mesma verificação lado a lado
-/// (ADR-0004, Fase 3).
-async fn is_owner_or_invitee(
-    state: &AppState,
-    meeting_id: Uuid,
-    owner_id: Uuid,
-    user_id: Uuid,
-) -> Result<bool, ApiError> {
-    if owner_id == user_id {
-        return Ok(true);
-    }
-    let row: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM meeting_invitees WHERE meeting_id = $1 AND user_id = $2")
-            .bind(meeting_id)
-            .bind(user_id)
-            .fetch_optional(&state.db)
-            .await?;
-    Ok(row.is_some())
+/// `None` = não existe. **Não autoriza nada.**
+pub(crate) async fn load_meeting<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id: Uuid,
+) -> Result<Option<Meeting>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {MEETING_COLUMNS} FROM meetings WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(db)
+    .await
+}
+
+/// Para o anfitrião ou um convidado. Os outros não ficam a saber que existe.
+async fn meeting_for(state: &AppState, id: Uuid, user_id: Uuid) -> Result<Meeting, ApiError> {
+    let reader = PgMeetingReader::new(state.db.clone());
+    ensure_participant(reader.standing(id, user_id).await?)?;
+    load_meeting(&state.db, id).await?.ok_or(ApiError::NotFound)
 }
 
 /// Convidados que ainda não estão na sala (participantes ativos menos quem
@@ -1054,12 +1054,8 @@ async fn book_meeting(
     let dono = dono_do_evento(state, new.host).await;
     let mut tx = state.db.begin().await?;
     let id = delonix_meet_store::scheduling::meeting_booking::insert(&mut tx, new).await?;
-    let meeting: Meeting = sqlx::query_as(&format!(
-        "SELECT {MEETING_COLUMNS} FROM meetings WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_one(&mut *tx)
-    .await?;
+    let meeting = load_meeting(&mut *tx, id).await?;
+    let meeting = meeting.ok_or(ApiError::NotFound)?;
     let fila = match dono {
         Some(d) => {
             let ctx = monta_meeting_webhook(d, &meeting, "meeting.created");
@@ -1184,17 +1180,7 @@ pub async fn get_one(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Meeting>, ApiError> {
-    let meeting: Option<Meeting> = sqlx::query_as(&format!(
-        "SELECT {MEETING_COLUMNS} FROM meetings WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?;
-    let meeting = meeting.ok_or(ApiError::NotFound)?;
-    if !is_owner_or_invitee(&state, id, meeting.owner_id, auth.user_id).await? {
-        return Err(ApiError::NotFound);
-    }
-    Ok(Json(meeting))
+    Ok(Json(meeting_for(&state, id, auth.user_id).await?))
 }
 
 /// Altera as opções de sessão de uma reunião. Só o anfitrião. Se a sala já
@@ -1417,14 +1403,7 @@ pub(crate) async fn ics_by_id(
     method: IcsMethod,
     attendee: Option<&str>,
 ) -> Option<String> {
-    let meeting: Meeting = sqlx::query_as(&format!(
-        "SELECT {MEETING_COLUMNS} FROM meetings WHERE id = $1"
-    ))
-    .bind(meeting_id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()?;
+    let meeting = load_meeting(&state.db, meeting_id).await.ok()??;
     Some(ics_for(state, &meeting, method, attendee).await)
 }
 
@@ -1445,16 +1424,7 @@ pub async fn ics(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<axum::response::Response, ApiError> {
-    let meeting: Meeting = sqlx::query_as(&format!(
-        "SELECT {MEETING_COLUMNS} FROM meetings WHERE id = $1"
-    ))
-    .bind(id)
-    .fetch_one(&state.db)
-    .await?;
-    if !is_owner_or_invitee(&state, id, meeting.owner_id, auth.user_id).await? {
-        // Quem não é dono nem convidado não fica a saber que a reunião existe.
-        return Err(ApiError::NotFound);
-    }
+    let meeting = meeting_for(&state, id, auth.user_id).await?;
     // A descarga é um `PUBLISH` sem destinatário: não pede resposta a ninguém.
     // O texto sai do mesmo construtor que o convite por correio usa
     // (`scheduling::calendar`), e um teste prende-o byte a byte.
