@@ -10,6 +10,7 @@ pub mod mfa;
 pub mod oauth;
 pub mod passkeys;
 pub mod password_recovery;
+pub mod password_reset;
 pub mod profile;
 pub mod registration;
 pub mod session;

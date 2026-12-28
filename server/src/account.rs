@@ -230,6 +230,22 @@ where
     .unwrap_or(false))
 }
 
+/// A mesma regra, para o adaptador da reposição da palavra-passe.
+pub(crate) struct OdooManaged;
+
+#[async_trait::async_trait]
+impl delonix_meet_store::identity::password_reset::ExternalPassword for OdooManaged {
+    async fn is_external(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        user_id: Uuid,
+    ) -> Result<bool, delonix_meet_core::DomainError> {
+        is_odoo_managed_with(&mut **tx, user_id)
+            .await
+            .map_err(crate::sessions::to_domain)
+    }
+}
+
 /// O estado da palavra-passe, para o resumo «Segurança».
 pub(crate) async fn password_status(
     state: &AppState,

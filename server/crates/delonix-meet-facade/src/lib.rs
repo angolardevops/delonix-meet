@@ -25,6 +25,7 @@ pub mod live_page;
 pub mod mfa;
 pub mod passkeys;
 pub mod password_recovery;
+pub mod password_reset;
 pub mod registration;
 pub mod seats;
 pub mod session;
