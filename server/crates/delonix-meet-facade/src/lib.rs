@@ -14,6 +14,7 @@
 
 pub mod agenda;
 pub mod api_key;
+pub mod availability;
 pub mod bulk;
 pub mod caller;
 pub mod department;
