@@ -2002,6 +2002,37 @@ pub async fn org_co_members(state: &AppState, user_id: Uuid) -> Vec<Uuid> {
     .unwrap_or_default()
 }
 
+/// A pesquisa de pessoas, com o mesmo isolamento do [`org_co_members`]: membros
+/// ACTIVOS dos dois lados (S3).
+pub(crate) struct PgColleagues(pub sqlx::PgPool);
+
+#[async_trait::async_trait]
+impl delonix_meet_domain::identity::own_account::Colleagues for PgColleagues {
+    async fn search(
+        &self,
+        user_id: Uuid,
+        term: &str,
+    ) -> Result<Vec<delonix_meet_domain::identity::own_account::PublicAccount>, DomainError> {
+        use delonix_meet_store::identity::own_account::{public_account, COLUMNS};
+        let rows = sqlx::query(&format!(
+            "SELECT {COLUMNS}
+               FROM users u
+              WHERE u.id <> $1 AND (lower(u.username) LIKE $2 OR lower(u.email) LIKE $2)
+                AND EXISTS (SELECT 1 FROM org_members a JOIN org_members b ON a.org_id = b.org_id
+                             WHERE a.user_id = $1 AND b.user_id = u.id
+                               AND a.archived_at IS NULL AND b.archived_at IS NULL)
+              ORDER BY u.username LIMIT 10"
+        ))
+        .bind(user_id)
+        .bind(format!("%{term}%"))
+        .fetch_all(&self.0)
+        .await
+        .map_err(DomainError::internal)?;
+        let found: sqlx::Result<Vec<_>> = rows.iter().map(public_account).collect();
+        found.map_err(DomainError::internal)
+    }
+}
+
 /// Domínio de produção da primeira organização do utilizador (para links
 /// partilháveis); vazio se nenhuma org tiver domínio configurado.
 pub async fn primary_domain(state: &AppState, user_id: Uuid) -> String {

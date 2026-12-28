@@ -3,12 +3,19 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
+use delonix_meet_application::own_account::OwnAccountService;
+use delonix_meet_core::DomainError;
+use delonix_meet_domain::identity::own_account::PasswordChange;
+use delonix_meet_facade::own_account::{OwnAccount, OwnSession, PublicAccount, UpdateMeReq};
+use delonix_meet_store::identity::own_account::PgOwnAccount;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, AppState};
+use crate::{
+    auth::AuthUser, error::ApiError, seiva_ports::AuditTrail, sessions::to_domain, AppState,
+};
 
 #[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
 pub struct UserPublic {
@@ -50,6 +57,58 @@ pub(crate) async fn is_sso_account(db: &PgPool, user_id: Uuid) -> bool {
     .unwrap_or(false)
 }
 
+impl From<PublicAccount> for UserPublic {
+    fn from(a: PublicAccount) -> Self {
+        Self {
+            id: a.id,
+            email: a.email,
+            username: a.username,
+            created_at: a.created_at,
+            locale: a.locale,
+        }
+    }
+}
+
+type OwnAccounts<'a> =
+    OwnAccountService<PgOwnAccount, Proofs<'a>, crate::org::PgColleagues, AuditTrail>;
+
+fn own_account(state: &Arc<AppState>) -> OwnAccounts<'_> {
+    OwnAccountService {
+        repository: PgOwnAccount::new(state.db.clone()),
+        password: Proofs(state),
+        colleagues: crate::org::PgColleagues(state.db.clone()),
+        audit: AuditTrail::new(state.db.clone()),
+    }
+}
+
+/// As provas e as sessões, onde já viviam.
+struct Proofs<'a>(&'a Arc<AppState>);
+
+#[async_trait::async_trait]
+impl PasswordChange for Proofs<'_> {
+    async fn is_external(&self, user_id: Uuid) -> Result<bool, DomainError> {
+        crate::account::is_odoo_managed(self.0, user_id)
+            .await
+            .map_err(to_domain)
+    }
+
+    async fn prove(&self, user_id: Uuid, current: &str) -> Result<(), DomainError> {
+        crate::sessions::prove_current_password(self.0, user_id, current)
+            .await
+            .map_err(to_domain)
+    }
+
+    async fn end_other_sessions(
+        &self,
+        user_id: Uuid,
+        keep: Option<Uuid>,
+    ) -> Result<u64, DomainError> {
+        crate::sessions::revoke_all_except(self.0, user_id, keep)
+            .await
+            .map_err(to_domain)
+    }
+}
+
 /// Documentação OpenAPI das rotas deste módulo (`openapi.rs` junta-as).
 #[derive(utoipa::OpenApi)]
 #[openapi(
@@ -79,18 +138,7 @@ pub async fn me(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<UserPublic>, ApiError> {
-    Ok(Json(fetch_public(&state.db, auth.user_id).await?))
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct UpdateMeReq {
-    pub username: Option<String>,
-    pub password: Option<String>,
-    /// A password ACTUAL. Obrigatória com `password`, a não ser que esta
-    /// sessão se tenha reautenticado há menos de 5 minutos
-    /// (`POST /api/users/me/reauthentication`).
-    pub current_password: Option<String>,
-    pub locale: Option<String>,
+    Ok(Json(own_account(&state).get(auth.user_id).await?.into()))
 }
 
 /// Atualiza os próprios dados: username e/ou password (cada campo é opcional).
@@ -118,81 +166,12 @@ pub async fn update_me(
     auth: AuthUser,
     Json(req): Json<UpdateMeReq>,
 ) -> Result<Json<UserPublic>, ApiError> {
-    // Tudo o que pode recusar a mudança de password corre ANTES de qualquer
-    // escrita: um pedido com username e password em que a prova falha não
-    // deixa o username mudado.
-    let new_password_hash = match req.password.as_deref() {
-        None => None,
-        Some(password) => {
-            // Numa conta gerida pelo Odoo a password é a do Odoo: um hash
-            // local novo seria sobrescrito no próximo login, e até lá abria a
-            // conta com uma password que o Odoo não conhece.
-            if crate::account::is_odoo_managed(&state, auth.user_id).await? {
-                return Err(delonix_meet_core::DomainError::conflict(
-                    delonix_meet_domain::identity::profile::FIELD_MANAGED_BY_ODOO,
-                    "a password desta conta é a do Odoo: altere-a no Odoo",
-                )
-                .into());
-            }
-            // A mesma política de password do registo, num só sítio
-            // (ADR-0004, Fase 2).
-            delonix_meet_domain::identity::validation::validate_password(password)
-                .map_err(ApiError::BadRequest)?;
-            match req.current_password.as_deref().filter(|p| !p.is_empty()) {
-                Some(current) => {
-                    crate::sessions::prove_current_password(&state, auth.user_id, current).await?
-                }
-                None => crate::sessions::require_recent(&auth)?,
-            }
-            Some(crate::auth::hash_password(password)?)
-        }
+    let session = OwnSession {
+        user_id: auth.user_id,
+        session_id: auth.session_id,
+        reauthenticated_at: auth.reauthenticated_at,
     };
-    if let Some(raw) = req.username.as_deref() {
-        let username = raw.trim();
-        if username.is_empty() || username.len() > 40 {
-            return Err(ApiError::BadRequest(
-                "username deve ter 1-40 caracteres".into(),
-            ));
-        }
-        sqlx::query("UPDATE users SET username = $1 WHERE id = $2")
-            .bind(username)
-            .bind(auth.user_id)
-            .execute(&state.db)
-            .await?;
-    }
-    if let Some(hash) = new_password_hash {
-        sqlx::query(
-            "UPDATE users SET password_hash = $1, password_changed_at = now() WHERE id = $2",
-        )
-        .bind(hash)
-        .bind(auth.user_id)
-        .execute(&state.db)
-        .await?;
-        // Quem tinha uma sessão aberta com a password antiga deixa de a ter:
-        // é para isso que se muda a password depois de um roubo.
-        let revoked =
-            crate::sessions::revoke_all_except(&state, auth.user_id, auth.session_id).await?;
-        crate::audit::log(
-            &state.db,
-            None,
-            auth.user_id,
-            "auth.password_changed",
-            &format!("other_sessions_revoked={revoked}"),
-        )
-        .await;
-    }
-    if let Some(locale) = req.locale.as_deref() {
-        // Catálogo do domínio: os novos (`pt-AO`, `fr-FR`, `zh-CN`) e os antigos
-        // (`pt`, `en`, `fr`). Um idioma fora dele era IGNORADO em silêncio; agora
-        // é `400 profile.invalid_locale`.
-        let locale = delonix_meet_domain::identity::profile::canonical_locale(locale)?;
-        sqlx::query("UPDATE users SET locale = $1 WHERE id = $2")
-            .bind(locale)
-            .bind(auth.user_id)
-            .execute(&state.db)
-            .await?;
-    }
-    Ok(Json(fetch_public(&state.db, auth.user_id).await?))
+    Ok(Json(own_account(&state).update(session, req).await?.into()))
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -218,31 +197,8 @@ pub async fn search(
     auth: AuthUser,
     Query(q): Query<SearchQuery>,
 ) -> Result<Json<Vec<UserPublic>>, ApiError> {
-    let term = q.q.trim();
-    if term.len() < 2 {
-        return Ok(Json(vec![]));
-    }
-    let pattern = format!("%{}%", term.to_lowercase());
-    // Isolamento multi-tenant: só encontra utilizadores que partilham uma
-    // organização com quem pesquisa (não vaza o diretório de outras empresas).
-    // Membros ACTIVOS dos dois lados, como em `org::org_co_members` (S3).
-    let users = sqlx::query_as::<_, UserPublic>(
-        // `locale` é campo de `UserPublic`: sem ele esta rota devolvia SEMPRE 500
-        // («no column found for name: locale») — o SQL de runtime não o apanha
-        // na compilação. Encontrado pelo controlo positivo do teste S3.
-        "SELECT u.id, u.email, u.username, u.created_at, COALESCE(u.locale, 'pt') AS locale
-         FROM users u
-         WHERE u.id <> $1 AND (lower(u.username) LIKE $2 OR lower(u.email) LIKE $2)
-           AND EXISTS (SELECT 1 FROM org_members a JOIN org_members b ON a.org_id = b.org_id
-                       WHERE a.user_id = $1 AND b.user_id = u.id
-                         AND a.archived_at IS NULL AND b.archived_at IS NULL)
-         ORDER BY u.username LIMIT 10",
-    )
-    .bind(auth.user_id)
-    .bind(&pattern)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(users))
+    let found = own_account(&state).search(auth.user_id, q.q).await?;
+    Ok(Json(found.into_iter().map(UserPublic::from).collect()))
 }
 
 // ---------- «A minha sala» (G2) ----------
