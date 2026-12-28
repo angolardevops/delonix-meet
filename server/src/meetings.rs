@@ -415,7 +415,7 @@ pub(crate) async fn enqueue_meeting_webhook(
 
 /// Tempo de graça entre a sala ficar vazia e considerarmos a acta por IA
 /// encalhada. Dá tempo ao fluxo normal — o `PUT .../minutes` do cliente
-/// (que já chama `ai::enqueue_mom_summary`) mais a fila `mom_summary_due`
+/// (que já chama `store::scheduling::minutes::enqueue_mom_summary`) mais a fila `mom_summary_due`
 /// (`ai.rs`, até três tentativas com 2 e 10 minutos de intervalo) — de
 /// terminar sozinho antes de reenfileirarmos por cima.
 const GRACA_REENFILEIRAMENTO_MOM_MIN: i64 = 15;
@@ -556,7 +556,8 @@ async fn reenfileira_mom_se_encalhada(state: &Arc<AppState>, meeting_id: Uuid) {
             return;
         }
     };
-    match crate::ai::enqueue_mom_summary(&mut conn, meeting_id).await {
+    match delonix_meet_store::scheduling::minutes::enqueue_mom_summary(&mut conn, meeting_id).await
+    {
         Ok(()) => tracing::info!(%meeting_id, "acta encalhada — reenfileirada defensivamente"),
         Err(e) => {
             tracing::warn!(%meeting_id, error = %e, "reenfileiramento defensivo da acta falhou")

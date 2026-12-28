@@ -7,6 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{extract::State, Json};
+use delonix_meet_application::meeting_summary::SummaryService;
+use delonix_meet_core::DomainError;
+use delonix_meet_domain::scheduling::minutes::{Summariser, SummaryAnnouncer};
+use delonix_meet_store::scheduling::minutes::PgMinutes;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -478,15 +482,6 @@ pub(crate) fn minutes_prompt(title: &str, transcript: &str, janela_chars: usize)
     }
 }
 
-/// Tecto MÁXIMO que o `MOM_SUMMARY_TIMEOUT_SECS` pode pedir.
-///
-/// Existe porque a margem «em execução» da fila é um LITERAL no SQL (ver
-/// [`FILA_MOM`]) e tem de cobrir qualquer tecto configurado: se o tecto
-/// passasse a margem, um segundo worker reivindicava uma reunião cuja chamada
-/// ao Ollama ainda estava a correr — exactamente a corrida que a migração
-/// 0105 fechou.
-pub(crate) const MOM_TIMEOUT_MAX_SECS: u64 = 1_800;
-
 /// Resumo organizado da ata a partir da transcrição bruta (a "ata bruta" é a
 /// própria transcrição, que fica SEMPRE preservada na coluna `transcript`).
 ///
@@ -510,324 +505,40 @@ pub async fn summarize_minutes(state: &AppState, title: &str, transcript: &str) 
     .await
 }
 
-/// Gera o resumo AI em background e substitui a ata da reunião. Chamado depois
-/// de `save_minutes` persistir a versão por regras + a transcrição (ata bruta):
-/// se o LLM falhar, a ata por regras fica — nunca se perde nada.
-/// A fila do resumo da acta, declarada uma vez (trabalho nº4).
-///
-/// `mom_queued_at IS NOT NULL` é o marcador EXPLÍCITO: sem ele, um predicado
-/// derivado («sem resumo e com transcrição») reclamaria todas as reuniões
-/// históricas no instante do deploy. Enfileira-se ao gravar a ata, ou pela rota
-/// `POST /api/meetings/{meeting_id}/minutes/summary`.
-///
-/// `tenant_column: Some("owner_id")`: as `meetings` não têm organização
-/// (migração 0031), e o dono serve a justiça — quem fecha dez reuniões seguidas
-/// não empurra os outros para trás da fila do LLM.
-///
-/// `mom_running_at` (migração 0105) é a TRAVA que faltava: sem ela, uma
-/// reivindicação nova (`enqueue_mom_summary` chamado outra vez, ou só a
-/// varredura seguinte) reclamava a MESMA reunião enquanto a primeira ainda
-/// estava a meio da chamada ao Ollama — nada no `ready_when` nem no
-/// `claim_set` dizia "isto já está a correr". `mom_running_at IS NULL OR …
-/// < now() - interval '{STALE}'` só deixa reclamar uma linha sem marca, ou
-/// com uma marca mais velha do que o tecto da chamada mais a margem (a seguir
-/// um worker morto a meio, sem precisar de um varredor dedicado) — o mesmo
-/// desenho de `recording_chapter_generations` (migração 0076), sem a tabela
-/// à parte porque esta fila já usa o `claim` genérico.
-///
-/// O literal `1860` = [`MOM_TIMEOUT_MAX_SECS`] (1800) +
-/// [`MOM_STALE_MARGIN_SECS`] (60): tem de ser um literal porque `ready_when` é
-/// montado SEM o `lease` do `claim` (`delonix_meet_store::jobs::select_sql` só
-/// substitui `{max_attempts}` aqui — ver o comentário em `substitui`), e a
-/// invariante fica presa em compile-time logo a seguir a esta fila, não só em
-/// comentário.
-///
-/// Era 660, do tempo em que o tecto era um `const` de 600 s. Passou a ser o
-/// tecto MÁXIMO configurável, porque o tecto deixou de ser fixo: a margem tem
-/// de cobrir o pior caso que a configuração permite, não o caso de omissão.
-/// O preço é o tempo que uma reunião fica trancada se o POD MORRER a meio da
-/// chamada — até 31 minutos em vez de 11. Paga-se porque a alternativa era
-/// deixar o tecto fixo, e em CPU sem AVX2 nenhum tecto fixo serve.
-const FILA_MOM: delonix_meet_core::jobs::Queue = delonix_meet_core::jobs::Queue {
-    name: "mom_summary",
-    table: "meetings",
-    id_column: "id",
-    ready_when: "mom_queued_at IS NOT NULL AND minutes_ai_at IS NULL \
-                 AND mom_attempts < {max_attempts} \
-                 AND (mom_next_attempt_at IS NULL OR mom_next_attempt_at <= now()) \
-                 AND length(btrim(transcript)) >= 80 \
-                 AND (mom_running_at IS NULL \
-                      OR mom_running_at < now() - interval '1860 seconds')",
-    claim_set: "mom_attempts = mom_attempts + 1, mom_next_attempt_at = NULL, \
-                mom_running_at = now()",
-    returning: "id, title, transcript",
-    order_by: "mom_queued_at",
-    tenant_column: Some("owner_id"),
-    batch: 2,
-};
+struct LocalLlm<'a>(&'a AppState);
 
-/// Uma reivindicação "em execução" sem fechar há mais do que isto é lida como
-/// interrompida (o pod morreu a meio da chamada ao Ollama) — mesma margem e
-/// mesma razão dos capítulos (`recording_chapters::STALE_MARGIN_SECS`).
-const MOM_STALE_MARGIN_SECS: u64 = 60;
+#[async_trait::async_trait]
+impl Summariser for LocalLlm<'_> {
+    fn is_available(&self) -> bool {
+        self.0.config.ollama_url.is_some()
+    }
 
-/// Ao fim de quanto tempo uma reivindicação "em execução" é lida como
-/// interrompida. É a soma dos dois acima, e é **pública** por uma razão
-/// aprendida: o teste de integração da trava
-/// (`tests/mom_summary_fila_trava.rs`) tinha o valor escrito num `interval`
-/// seu, e quando a margem subiu de 660 para 1860 o teste passou a simular um
-/// worker morto que já não era stale — falhou no CI, não aqui. Agora o teste
-/// deriva o intervalo DESTA constante e não há segundo sítio para divergir.
-pub const MOM_STALE_AFTER_SECS: u64 = MOM_TIMEOUT_MAX_SECS + MOM_STALE_MARGIN_SECS;
-
-/// Prende o literal `1860` escrito em [`FILA_MOM`] ao nome que o explica: se um
-/// dia um dos dois mudar sem o outro, o build pára aqui em vez de a fila ficar
-/// trancada (ou destrancada cedo demais) em silêncio.
-const _: () = assert!(MOM_STALE_AFTER_SECS == 1860);
-
-/// Três tentativas, 2 e 10 minutos. O LLM local é a causa provável de falha e
-/// recupera em minutos; ninguém está em frente ao ecrã à espera disto.
-const POLITICA_MOM: delonix_meet_core::jobs::Retry = delonix_meet_core::jobs::Retry {
-    max_attempts: 3,
-    delays: &[120, 600],
-    jitter: 0.2,
-};
-
-/// Uma reunião reivindicada para resumir.
-#[derive(sqlx::FromRow)]
-struct PorResumir {
-    id: Uuid,
-    title: String,
-    transcript: String,
+    async fn summarise(&self, title: &str, transcript: &str) -> Option<String> {
+        summarize_minutes(self.0, title, transcript).await
+    }
 }
 
-pub(crate) use delonix_meet_store::scheduling::minutes::enqueue_mom_summary;
+struct Announcements<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl SummaryAnnouncer for Announcements<'_> {
+    async fn audience(&self, owner_id: Uuid) -> Vec<Uuid> {
+        crate::org::orgs_of_user(self.0, owner_id).await
+    }
+
+    async fn send(&self, queued: Vec<crate::webhooks::Attempt>) {
+        crate::webhooks::envia(self.0, queued).await;
+    }
+}
 
 /// Uma volta da fila: reivindica até duas reuniões e resume-as. Devolve quantas.
-pub async fn mom_summary_due(state: &Arc<AppState>) -> Result<usize, sqlx::Error> {
-    if state.config.ollama_url.is_none() {
-        return Ok(0);
-    }
-    let levadas: Vec<PorResumir> = crate::jobs::claim(
-        state,
-        &crate::jobs::Worker {
-            queue: FILA_MOM,
-            retry: POLITICA_MOM,
-            lease: None,
-        },
-    )
-    .await?;
-    let n = levadas.len();
-    for PorResumir {
-        id,
-        title,
-        transcript,
-    } in levadas
-    {
-        // A marca desta reivindicação: lida DEPOIS do `claim_set`. A escolha
-        // (`returning`) e a marca de posse são duas instruções da MESMA
-        // transacção do `claim` genérico — por isso `mom_running_at` não pode
-        // vir do `returning` (leria o valor de ANTES da marca) e lê-se aqui,
-        // pelo id, tal como a fila da transcrição lê o `lease_token` depois de
-        // reivindicar. É esta marca que a escrita final e os dois caminhos de
-        // falha exigem de volta antes de fechar — nunca uma reivindicação mais
-        // antiga a sobrepor-se a uma mais recente.
-        let running_at: Option<(chrono::DateTime<chrono::Utc>,)> =
-            sqlx::query_as("SELECT mom_running_at FROM meetings WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&state.db)
-                .await?;
-        let Some((running_at,)) = running_at else {
-            // Não devia acontecer (o `claim_set` acabou de a escrever), mas se
-            // a linha desapareceu entretanto não há o que resumir.
-            tracing::warn!(meeting_id = %id, "MoM: reivindicada sem marca de posse");
-            continue;
-        };
-        resume_uma(state, id, &title, &transcript, running_at).await;
-    }
-    Ok(n)
-}
-
-/// Devolve a tentativa que a reivindicação contou, quando a falha não é desta
-/// reunião (o LLM em baixo). A lição é a dos capítulos: com o incremento cego,
-/// uma avaria do Ollama queimava as tentativas de TODAS as reuniões em fila e
-/// elas nunca mais teriam ata final — dano permanente por avaria temporária.
-///
-/// `WHERE … mom_running_at = $2`: só esta reivindicação pode largar a trava
-/// que ela própria pôs. Sem isto, uma reivindicação velha (já stale, já
-/// reivindicada de novo por outra) podia devolver uma tentativa que não é
-/// dela, ou destrancar uma corrida que está genuinamente a decorrer.
-async fn devolve_tentativa_mom(
-    state: &AppState,
-    id: Uuid,
-    running_at: chrono::DateTime<chrono::Utc>,
-) {
-    let _ = sqlx::query(
-        "UPDATE meetings SET mom_attempts = GREATEST(mom_attempts - 1, 0), mom_running_at = NULL
-          WHERE id = $1 AND mom_running_at = $2",
-    )
-    .bind(id)
-    .bind(running_at)
-    .execute(&state.db)
-    .await;
-}
-
-/// Adia a próxima tentativa pelo backoff da política, com espalhamento, e
-/// larga a trava desta reivindicação (`mom_running_at = $ultimo`): o backoff
-/// (2 ou 10 min) é sempre mais curto do que a margem "stale" (11 min), por
-/// isso sem largar aqui a próxima tentativa ficaria bloqueada pela SUA PRÓPRIA
-/// trava até ela prescrever sozinha.
-async fn adia_mom(state: &AppState, id: Uuid, running_at: chrono::DateTime<chrono::Utc>) {
-    let tentativas: i32 = sqlx::query_scalar("SELECT mom_attempts FROM meetings WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(POLITICA_MOM.max_attempts);
-    let Some(espera) = POLITICA_MOM.delay_after(tentativas) else {
-        // Tentativas esgotadas: o `ready_when` já não a selecciona por causa
-        // do `mom_attempts`, mas a trava larga-se na mesma — uma correcção
-        // manual (`request_mom_summary`) tem de poder reivindicar de novo sem
-        // esperar pela margem "stale".
-        let _ = sqlx::query(
-            "UPDATE meetings SET mom_running_at = NULL WHERE id = $1 AND mom_running_at = $2",
-        )
-        .bind(id)
-        .bind(running_at)
-        .execute(&state.db)
-        .await;
-        return;
+pub async fn mom_summary_due(state: &Arc<AppState>) -> Result<usize, DomainError> {
+    let service = SummaryService {
+        queue: PgMinutes::new(state.db.clone()),
+        model: LocalLlm(state),
+        announcer: Announcements(state),
     };
-    let (lo, hi) = POLITICA_MOM.jitter_range();
-    // Os `::float8` são obrigatórios: sem eles o Postgres não infere o tipo dos
-    // parâmetros dentro da aritmética do `random()` e a instrução falha.
-    if let Err(e) = sqlx::query(
-        "UPDATE meetings
-            SET mom_next_attempt_at = now() + make_interval(
-                    secs => $2::float8 * ($3::float8 + random() * $4::float8)),
-                mom_running_at = NULL
-          WHERE id = $1 AND mom_running_at = $5",
-    )
-    .bind(id)
-    .bind(espera.as_secs() as f64)
-    .bind(lo)
-    .bind(hi - lo)
-    .bind(running_at)
-    .execute(&state.db)
-    .await
-    {
-        tracing::error!(meeting_id = %id, error = %e, "MoM: o adiamento falhou");
-    }
-}
-
-async fn resume_uma(
-    state: &Arc<AppState>,
-    meeting_id: Uuid,
-    title: &str,
-    transcript: &str,
-    running_at: chrono::DateTime<chrono::Utc>,
-) {
-    {
-        let Some(summary) = summarize_minutes(state, title, transcript).await else {
-            // O LLM em baixo NÃO é culpa desta reunião: a tentativa volta. A
-            // ata por regras fica (nunca se perde nada), e a fila tenta outra
-            // vez quando o Ollama voltar.
-            devolve_tentativa_mom(state, meeting_id, running_at).await;
-            tracing::warn!(%meeting_id, "MoM AI: Ollama indisponível — mantém ata por regras");
-            return;
-        };
-        // A ata e as entregas do `meeting.mom_ready` numa só transacção
-        // (trabalho nº3): o Odoo lê o `minutes_ai_at` para saber que o MoM é a
-        // versão final, e antes havia uma janela entre a gravar e a registar a
-        // entrega em que um SIGTERM apagava o aviso sem deixar rasto. Ou saem
-        // as duas, ou nenhuma.
-        match grava_ata_e_avisa(state, meeting_id, &summary, running_at).await {
-            Ok(fila) => {
-                tracing::info!(%meeting_id, "MoM AI: ata resumida via Ollama");
-                // O envio vem DEPOIS do commit. O que falhar aqui fica
-                // `pending` e o varredor dos webhooks reagenda-o.
-                crate::webhooks::envia(state, fila).await;
-            }
-            Err(e) => {
-                // A base falhou: pode passar sozinha. Adia pelo backoff em vez
-                // de repetir na volta seguinte.
-                tracing::error!(%meeting_id, error = %e, "MoM AI: a ata não ficou gravada");
-                adia_mom(state, meeting_id, running_at).await;
-            }
-        }
-    }
-}
-
-/// Grava a ata resumida e REGISTA as entregas do `meeting.mom_ready` na mesma
-/// transacção. Devolve o que há a enviar depois do commit.
-///
-/// `WHERE … mom_running_at = $3`: só fecha ESTA reivindicação. Uma
-/// reivindicação antiga que acorda tarde (um worker preso, ou uma que ficou
-/// "stale" e foi retomada por outra volta) tem a marca que leu no `claim` —
-/// se já não bate com o que está gravado, outra reivindicação mais recente já
-/// assumiu esta reunião (ou já fechou), e esta escrita fica SEM efeito: nunca
-/// sobrescreve um resultado mais novo, nem envia um webhook por um resumo que
-/// não é o que ficou.
-async fn grava_ata_e_avisa(
-    state: &Arc<AppState>,
-    meeting_id: Uuid,
-    summary: &str,
-    running_at: chrono::DateTime<chrono::Utc>,
-) -> Result<Vec<crate::webhooks::Attempt>, sqlx::Error> {
-    let orgs_do_dono = {
-        let owner: Option<(Uuid, String)> =
-            sqlx::query_as("SELECT owner_id, title FROM meetings WHERE id = $1")
-                .bind(meeting_id)
-                .fetch_optional(&state.db)
-                .await?;
-        owner
-    };
-    let Some((owner_id, title)) = orgs_do_dono else {
-        return Ok(Vec::new());
-    };
-    // As organizações do dono LEEM-SE antes de abrir a transacção: é uma
-    // consulta que não precisa de estar lá dentro, e `orgs_of_user` usa a pool.
-    let orgs = crate::org::orgs_of_user(state, owner_id).await;
-
-    let mut tx = state.db.begin().await?;
-    let fechou = sqlx::query(
-        "UPDATE meetings SET minutes = $1, minutes_ai_at = now(), mom_running_at = NULL
-          WHERE id = $2 AND mom_running_at = $3",
-    )
-    .bind(summary.chars().take(200_000).collect::<String>())
-    .bind(meeting_id)
-    .bind(running_at)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if fechou == 0 {
-        tx.rollback().await?;
-        tracing::warn!(
-            %meeting_id,
-            "MoM AI: a reivindicação já não era a actual — escrita descartada"
-        );
-        return Ok(Vec::new());
-    }
-    let payload = serde_json::json!({ "meeting_id": meeting_id, "title": title });
-    let mut fila = Vec::new();
-    for org_id in orgs {
-        fila.extend(
-            crate::webhooks::enqueue(
-                &mut tx,
-                org_id,
-                &crate::webhooks::Event {
-                    name: "meeting.mom_ready",
-                    title: "Delonix Meet".into(),
-                    text: format!("Ata pronta: {title}"),
-                    payload: payload.clone(),
-                },
-            )
-            .await?,
-        );
-    }
-    tx.commit().await?;
-    Ok(fila)
+    service.run_due().await
 }
 
 // ---------- Endpoint de tradução (legendas em tempo real) ----------
@@ -1170,30 +881,6 @@ mod tests {
         assert_eq!(num_ctx_para(0), 4_096);
         assert_eq!(num_ctx_para(2_000), 4_096);
         assert!(num_ctx_para(24_000) > 4_096);
-    }
-
-    /// O SQL da fila e as constantes que o explicam não divergem.
-    ///
-    /// A SOMA (`MOM_TIMEOUT_MAX_SECS + MOM_STALE_MARGIN_SECS == 1860`) não se
-    /// verifica aqui: já está presa em compile-time pelo `const _: () =
-    /// assert!(…)` ao lado da fila, que é melhor do que um teste — pára o
-    /// build em vez de falhar depois. O que SOBRA para verificar em tempo de
-    /// execução é o que o compilador não vê: que o literal está mesmo escrito
-    /// na string do SQL, e que o backoff cabe na margem.
-    ///
-    /// Se passasse, um segundo worker reivindicava uma reunião cuja chamada ao
-    /// Ollama ainda corria — a corrida que a migração 0105 fechou.
-    #[test]
-    fn o_sql_da_fila_e_as_constantes_nao_divergem() {
-        assert!(
-            FILA_MOM.ready_when.contains("1860 seconds"),
-            "o SQL da fila e a constante divergiram"
-        );
-        // E o backoff continua mais curto do que a margem, ou a tentativa
-        // seguinte ficava bloqueada pela sua PRÓPRIA trava.
-        for d in POLITICA_MOM.delays {
-            assert!(*d < 1_860, "backoff de {d}s não cabe na margem");
-        }
     }
 
     /// Uma janela menor corta mais, mas continua a guardar o FIM — é o que

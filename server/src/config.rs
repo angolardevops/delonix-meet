@@ -313,7 +313,7 @@ pub struct Config {
     /// trabalho em lote no fim da reunião.
     ///
     /// O máximo é o da fila, não um número redondo: a margem «em execução»
-    /// (`FILA_MOM`) tem de o cobrir, ou um segundo worker reivindicava uma
+    /// (`store::scheduling::minutes::QUEUE`) tem de o cobrir, ou um segundo worker reivindicava uma
     /// reunião cuja chamada ainda corre.
     pub mom_summary_timeout_secs: u64,
     /// Tarefas do Estúdio em simultâneo POR ORGANIZAÇÃO
@@ -933,7 +933,7 @@ impl Config {
                 "MOM_SUMMARY_TIMEOUT_SECS",
                 600,
                 60,
-                crate::ai::MOM_TIMEOUT_MAX_SECS as usize,
+                delonix_meet_domain::scheduling::minutes::SUMMARY_TIMEOUT_MAX_SECS as usize,
             ) as u64,
             ai_studio_concurrency_per_org: bounded_env(
                 src,

@@ -118,10 +118,11 @@ mod whiteboards;
 
 /// A volta da fila do resumo da acta, exposta aos testes de integração sem
 /// abrir o módulo — pelo mesmo motivo do `webhook_retry_due`.
-pub use ai::{mom_summary_due, MOM_STALE_AFTER_SECS};
+pub use ai::mom_summary_due;
 /// A fila das exportações e a sua reivindicação, expostas aos testes de
 /// integração sem abrir o módulo — pelo mesmo motivo do `webhook_retry_due`.
 pub use data_exports::run_queue as data_export_run_queue;
+pub use delonix_meet_domain::scheduling::minutes::SUMMARY_STALE_AFTER_SECS as MOM_STALE_AFTER_SECS;
 pub use dial_outs::caller_of_call as dial_outs_caller_of_call;
 /// A varredura de lugares expirados (R91) e o aviso de sala vazia que ela
 /// dispara — exposta pelo mesmo motivo: `TestApp` não arranca o cron de
