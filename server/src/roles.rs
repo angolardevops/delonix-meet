@@ -28,17 +28,25 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, Utc};
 use delonix_meet_application::{
-    role_conflict::RoleConflictService, segregation::SegregationService,
+    role::RoleService, role_conflict::RoleConflictService, segregation::SegregationService,
 };
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::identity::authorization::{
-    self as authz, Capability, CapabilityValue, Decision, ProposedRole, ResourceScope, RoleDef,
-    RoleLimits, RoleScope, RoleSet, Subject, SystemRole,
+    self as authz, Capability, CapabilityValue, ProposedRole, ResourceScope, RoleSet, Subject,
+    SystemRole,
 };
+use delonix_meet_domain::identity::role::{violated_alone, RoleRepository};
 use delonix_meet_domain::identity::role_conflict::RoleGrants;
 use delonix_meet_domain::identity::segregation::{self as rules, SegregationRepository};
+use delonix_meet_facade::role::{
+    AssignRoleReq, CapabilityCatalog, CapabilityItem, CreateRoleReq, DeleteRoleQuery,
+    DuplicateRoleReq, EvaluationItem, EvaluationReq, EvaluationResult, LimitDto, LimitsReq,
+    MatrixQuery, MatrixRole, MatrixRow, MyCapabilities, MyCapability, OdooSyncDto,
+    PermissionMatrix, PutCapabilitiesReq, Role, RoleAssignment, RoleCapabilities,
+    RoleCapabilityRow, RoleLimitsDto, RolePage, RoleRef, RoleScopeDto, RoleWithWarnings, Roles,
+    ScopeReq, SodWarning, UpdateRoleReq,
+};
 use delonix_meet_facade::role_conflict::{
     ConflictQuery, ResolveConflictReq, RoleConflict, RoleConflictPage, RoleConflicts,
 };
@@ -47,8 +55,12 @@ use delonix_meet_facade::segregation::{
     SodViolation, SodViolationPage, SodViolationQuery, UpdateSodRuleReq,
 };
 use delonix_meet_facade::Caller;
-use delonix_meet_store::identity::{role_conflict::PgRoleConflicts, segregation::PgSegregation};
-use serde::{Deserialize, Serialize};
+use delonix_meet_store::identity::{
+    role::{self as role_store, PgRoles},
+    role_conflict::PgRoleConflicts,
+    segregation::PgSegregation,
+};
+use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -61,169 +73,27 @@ use crate::{
 //  Store
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, sqlx::FromRow)]
-struct RoleRow {
-    id: Uuid,
-    system_key: Option<String>,
-    name: String,
-    description: String,
-    inherits_from: Option<Uuid>,
-    scope: String,
-    scope_department_id: Option<Uuid>,
-    department_name: Option<String>,
-    max_simultaneous_destinations: Option<i32>,
-    max_external_guests_per_month: Option<i32>,
-    eff_max_simultaneous_destinations: Option<i32>,
-    eff_max_external_guests_per_month: Option<i32>,
-    odoo_group: Option<String>,
-    updated_at: DateTime<Utc>,
-    updated_by_name: Option<String>,
-}
-
-const ROLE_COLUMNS: &str = "r.id, r.system_key, r.name, r.description, r.inherits_from, r.scope, \
-     r.scope_department_id, d.name AS department_name, r.max_simultaneous_destinations, \
-     r.max_external_guests_per_month, r.eff_max_simultaneous_destinations, \
-     r.eff_max_external_guests_per_month, r.odoo_group, r.updated_at, uu.username AS updated_by_name";
-const ROLE_FROM: &str = "org_roles r LEFT JOIN departments d ON d.id = r.scope_department_id \
-     LEFT JOIN users uu ON uu.id = r.updated_by";
-
-async fn role_rows<'e, E>(db: E, org_id: Uuid) -> Result<Vec<RoleRow>, ApiError>
-where
-    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
-{
-    Ok(sqlx::query_as(&format!(
-        "SELECT {ROLE_COLUMNS} FROM {ROLE_FROM} WHERE r.org_id = $1
-          ORDER BY CASE r.system_key WHEN 'owner' THEN 0 WHEN 'admin' THEN 1
-                                     WHEN 'member' THEN 3 WHEN 'external_guest' THEN 4 ELSE 2 END,
-                   lower(r.name), r.id"
-    ))
-    .bind(org_id)
-    .fetch_all(db)
-    .await?)
-}
-
-fn row_to_def(r: &RoleRow, values: HashMap<Capability, CapabilityValue>) -> RoleDef {
-    RoleDef {
-        id: r.id,
-        name: r.name.clone(),
-        system: r.system_key.as_deref().and_then(SystemRole::parse),
-        inherits_from: r.inherits_from,
-        scope: if r.scope == "department" {
-            RoleScope::Department {
-                department_id: r.scope_department_id,
-            }
-        } else {
-            RoleScope::Organization
-        },
-        values,
-        limits: RoleLimits {
-            max_simultaneous_destinations: r.max_simultaneous_destinations,
-            max_external_guests_per_month: r.max_external_guests_per_month,
-        },
-    }
-}
-
-/// Os papéis da org com as matrizes, prontos para a policy.
-async fn load_role_set(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    org_id: Uuid,
-) -> Result<(RoleSet, Vec<RoleRow>), ApiError> {
-    let rows = role_rows(&mut **tx, org_id).await?;
-    let caps: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT c.role_id, c.capability, c.value FROM org_role_capabilities c
-           JOIN org_roles r ON r.id = c.role_id WHERE r.org_id = $1",
-    )
-    .bind(org_id)
-    .fetch_all(&mut **tx)
-    .await?;
-    let mut by_role: HashMap<Uuid, HashMap<Capability, CapabilityValue>> = HashMap::new();
-    for (role, cap, value) in caps {
-        // Um código que saiu do catálogo é ignorado (a migração que o tira limpa-o).
-        if let (Ok(c), Ok(v)) = (Capability::parse(&cap), CapabilityValue::parse(&value)) {
-            by_role.entry(role).or_default().insert(c, v);
-        }
-    }
-    let defs = rows
-        .iter()
-        .map(|r| row_to_def(r, by_role.remove(&r.id).unwrap_or_default()))
-        .collect();
-    Ok((RoleSet::new(defs)?, rows))
-}
-
 /// Os papéis da org para a policy, dentro de uma transacção de quem chama.
 pub(crate) async fn role_set_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     org_id: Uuid,
 ) -> Result<RoleSet, ApiError> {
-    Ok(load_role_set(tx, org_id).await?.0)
+    Ok(role_store::load(tx, org_id).await?.set)
 }
 
-async fn load_role_set_db(
-    state: &AppState,
-    org_id: Uuid,
-) -> Result<(RoleSet, Vec<RoleRow>), ApiError> {
-    let mut tx = state.db.begin().await?;
-    let out = load_role_set(&mut tx, org_id).await?;
-    tx.commit().await?;
-    Ok(out)
+async fn load_role_set_db(state: &AppState, org_id: Uuid) -> Result<RoleSet, ApiError> {
+    Ok(PgRoles::new(state.db.clone()).load(org_id).await?.set)
 }
 
-fn decision_str(d: Decision) -> &'static str {
-    match d {
-        Decision::Allow => "allow",
-        Decision::Deny => "deny",
-        Decision::RequiresApproval => "requires_approval",
+type RolesOfOrg = RoleService<PgRoles, crate::org::PgRoleHolders, PgSegregation, AuditTrail>;
+
+fn roles(state: &Arc<AppState>) -> RolesOfOrg {
+    RoleService {
+        repository: PgRoles::new(state.db.clone()),
+        holders: crate::org::PgRoleHolders(state.clone()),
+        segregation: PgSegregation::new(state.db.clone()),
+        audit: AuditTrail::new(state.db.clone()),
     }
-}
-
-/// Recalcula as decisões efectivas e os limites efectivos de TODOS os papéis
-/// da org, com a policy do domínio, na transacção da escrita (ADR-0008 §4).
-pub(crate) async fn recompute_effective_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    org_id: Uuid,
-) -> Result<(), ApiError> {
-    let (set, rows) = load_role_set(tx, org_id).await?;
-    let mut role_ids = Vec::new();
-    let mut caps = Vec::new();
-    let mut org_d = Vec::new();
-    let mut dept_d = Vec::new();
-    for r in &rows {
-        for (cap, eff) in authz::effective_for_role(&set, r.id) {
-            role_ids.push(r.id);
-            caps.push(cap.as_str().to_string());
-            org_d.push(decision_str(eff.organization).to_string());
-            dept_d.push(decision_str(eff.own_department).to_string());
-        }
-        let limits = authz::effective_limits(&set, r.id);
-        sqlx::query(
-            "UPDATE org_roles SET eff_max_simultaneous_destinations = $2,
-                                  eff_max_external_guests_per_month = $3
-              WHERE id = $1",
-        )
-        .bind(r.id)
-        .bind(limits.max_simultaneous_destinations)
-        .bind(limits.max_external_guests_per_month)
-        .execute(&mut **tx)
-        .await?;
-    }
-    sqlx::query(
-        "DELETE FROM org_role_effective_capabilities
-          WHERE role_id IN (SELECT id FROM org_roles WHERE org_id = $1)",
-    )
-    .bind(org_id)
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query(
-        "INSERT INTO org_role_effective_capabilities (role_id, capability, org_decision, dept_decision)
-         SELECT * FROM unnest($1::uuid[], $2::text[], $3::text[], $4::text[])",
-    )
-    .bind(&role_ids)
-    .bind(&caps)
-    .bind(&org_d)
-    .bind(&dept_d)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }
 
 /// Sujeito de quem pede (ou 404).
@@ -245,7 +115,7 @@ pub(crate) async fn ensure_can_assign(
     role_id: Uuid,
 ) -> Result<(), ApiError> {
     let subject = actor_subject(state, org_id, actor).await?;
-    let (set, _) = load_role_set_db(state, org_id).await?;
+    let set = load_role_set_db(state, org_id).await?;
     authz::validate_assignment(&set, role_id, subject)?;
     Ok(())
 }
@@ -283,395 +153,6 @@ async fn require_roles(
 // ---------------------------------------------------------------------------
 //  DTOs
 // ---------------------------------------------------------------------------
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct CapabilityCatalog {
-    pub catalog_version: u32,
-    pub values: Vec<&'static str>,
-    pub items: Vec<CapabilityItem>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct CapabilityItem {
-    pub code: &'static str,
-    pub group: &'static str,
-    pub group_label: &'static str,
-    pub label: &'static str,
-    pub hint: &'static str,
-    /// Se `false`, o servidor ainda não a impõe e a matriz só aceita o valor por omissão.
-    pub enforced: bool,
-    pub enforced_at: Vec<&'static str>,
-    /// Só papéis de sistema.
-    pub system_only: bool,
-    pub approval_supported: bool,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct RoleScopeDto {
-    /// `organization` | `department`.
-    pub kind: String,
-    pub department_id: Option<Uuid>,
-    pub department_name: Option<String>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct LimitDto {
-    /// O valor escrito no papel (`null` = herda ou sem limite).
-    pub value: Option<i32>,
-    /// O valor que vale (herança resolvida). `null` = sem limite.
-    pub effective: Option<i32>,
-    pub enforced: bool,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct RoleLimitsDto {
-    pub max_simultaneous_destinations: LimitDto,
-    pub max_external_guests_per_month: LimitDto,
-    /// Não imposto: nunca gravável (`role.limit_not_enforced`).
-    pub max_session_minutes: LimitDto,
-    /// Não imposto: nunca gravável (`role.limit_not_enforced`).
-    pub max_resolution_p: LimitDto,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct OdooSyncDto {
-    pub group: String,
-    /// Pessoas activas que o Odoo diz estarem no grupo.
-    pub total: i64,
-    /// Dessas, as que têm este papel.
-    pub synced: i64,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct Role {
-    pub id: Uuid,
-    /// `owner` | `admin` | `member` | `external_guest`; `null` num personalizado.
-    pub key: Option<String>,
-    pub name: String,
-    pub description: String,
-    /// Papel de sistema: não se altera nem se apaga.
-    pub system: bool,
-    pub inherits_from: Option<Uuid>,
-    pub scope: RoleScopeDto,
-    pub limits: RoleLimitsDto,
-    pub odoo_group: Option<String>,
-    /// Só quando há `odoo_group`.
-    pub odoo_sync: Option<OdooSyncDto>,
-    pub member_count: i64,
-    pub updated_at: DateTime<Utc>,
-    pub updated_by_name: Option<String>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct RolePage {
-    pub items: Vec<Role>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct RoleWithWarnings {
-    #[serde(flatten)]
-    pub role: Role,
-    /// Regras de segregação de funções que este papel, sozinho, já viola.
-    pub warnings: Vec<SodWarning>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct SodWarning {
-    pub code: &'static str,
-    pub rule_id: Uuid,
-    pub rule_name: String,
-}
-
-#[derive(Deserialize, Default, utoipa::ToSchema)]
-pub struct ScopeReq {
-    /// `organization` | `department`.
-    pub kind: String,
-    #[serde(default)]
-    pub department_id: Option<Uuid>,
-}
-
-#[derive(Deserialize, Default, utoipa::ToSchema)]
-pub struct LimitsReq {
-    #[serde(default)]
-    pub max_simultaneous_destinations: Option<i32>,
-    #[serde(default)]
-    pub max_external_guests_per_month: Option<i32>,
-    /// Recusado se não for `null` (ainda não imposto).
-    #[serde(default)]
-    pub max_session_minutes: Option<i32>,
-    /// Recusado se não for `null` (ainda não imposto).
-    #[serde(default)]
-    pub max_resolution_p: Option<i32>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateRoleReq {
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    /// Por omissão, o `member` de sistema.
-    #[serde(default)]
-    pub inherits_from: Option<Uuid>,
-    #[serde(default)]
-    pub scope: Option<ScopeReq>,
-    #[serde(default)]
-    pub limits: Option<LimitsReq>,
-    #[serde(default)]
-    pub odoo_group: Option<String>,
-    /// Código → `allow` | `deny` | `inherit` | `requires_approval`. Ausente = `inherit`.
-    #[serde(default)]
-    #[schema(value_type = Object)]
-    pub capabilities: BTreeMap<String, String>,
-}
-
-#[derive(Deserialize, Default, utoipa::ToSchema)]
-pub struct UpdateRoleReq {
-    pub name: Option<String>,
-    pub description: Option<String>,
-    pub inherits_from: Option<Uuid>,
-    pub scope: Option<ScopeReq>,
-    /// Substitui os limites todos.
-    pub limits: Option<LimitsReq>,
-    /// `""` retira o grupo.
-    pub odoo_group: Option<String>,
-}
-
-#[derive(Deserialize, Default, utoipa::ToSchema)]
-pub struct DuplicateRoleReq {
-    #[serde(default)]
-    pub name: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct DeleteRoleQuery {
-    /// Papel para onde passam as pessoas (obrigatório se o papel tiver pessoas).
-    pub reassign_to: Option<Uuid>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct RoleCapabilityRow {
-    pub capability: &'static str,
-    /// O valor gravado neste papel.
-    pub value: &'static str,
-    /// Decisão efectiva para um recurso da organização.
-    pub organization: &'static str,
-    /// Decisão efectiva para um recurso do departamento da pessoa.
-    pub own_department: &'static str,
-    /// Não se pode mudar (papel de sistema, não imposta, ou só de sistema).
-    pub locked: bool,
-    /// `system_role` | `not_enforced` | `system_only` | `null`.
-    pub locked_reason: Option<&'static str>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct RoleCapabilities {
-    pub role_id: Uuid,
-    pub catalog_version: u32,
-    pub items: Vec<RoleCapabilityRow>,
-    pub warnings: Vec<SodWarning>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct PutCapabilitiesReq {
-    /// A coluna inteira: código → valor. Ausente = `inherit`.
-    #[schema(value_type = Object)]
-    pub values: BTreeMap<String, String>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct MatrixRole {
-    pub id: Uuid,
-    pub key: Option<String>,
-    pub name: String,
-    pub member_count: i64,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct MatrixRow {
-    pub capability: &'static str,
-    pub group: &'static str,
-    pub group_label: &'static str,
-    pub label: &'static str,
-    pub hint: &'static str,
-    pub enforced: bool,
-    /// `role_id` → valor gravado.
-    #[schema(value_type = Object)]
-    pub values: BTreeMap<Uuid, &'static str>,
-    /// `role_id` → decisão efectiva (âmbito organização).
-    #[schema(value_type = Object)]
-    pub effective: BTreeMap<Uuid, &'static str>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct PermissionMatrix {
-    pub catalog_version: u32,
-    pub roles: Vec<MatrixRole>,
-    pub rows: Vec<MatrixRow>,
-    pub member_total: i64,
-}
-
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct MatrixQuery {
-    /// `json` (omissão) | `csv`.
-    pub format: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct EvaluationReq {
-    pub user_id: Uuid,
-    /// Uma capacidade; ausente = todas.
-    #[serde(default)]
-    pub capability: Option<String>,
-    /// Âmbito do recurso; ausente = organização.
-    #[serde(default)]
-    pub department_id: Option<Uuid>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct RoleRef {
-    pub id: Uuid,
-    pub name: String,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct EvaluationItem {
-    pub capability: &'static str,
-    /// `allow` | `deny` | `requires_approval`.
-    pub decision: &'static str,
-    /// `role_value` | `inherited` | `out_of_scope_member` | `not_granted`.
-    pub reason: &'static str,
-    pub via_role: Option<RoleRef>,
-    pub chain: Vec<RoleRef>,
-    pub enforced: bool,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct EvaluationResult {
-    pub user_id: Uuid,
-    pub role: RoleRef,
-    pub member_department_id: Option<Uuid>,
-    /// `organization` | `department`.
-    pub resource_scope: &'static str,
-    pub resource_department_id: Option<Uuid>,
-    pub items: Vec<EvaluationItem>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct MyCapability {
-    pub capability: String,
-    pub organization: String,
-    pub own_department: String,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct MyCapabilities {
-    pub role_id: Uuid,
-    pub role_key: Option<String>,
-    pub department_id: Option<Uuid>,
-    pub catalog_version: u32,
-    pub items: Vec<MyCapability>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct AssignRoleReq {
-    pub role_id: Uuid,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct RoleAssignment {
-    pub user_id: Uuid,
-    pub role_id: Uuid,
-    pub role_name: String,
-    pub changed: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-struct NameCursor {
-    name: String,
-    id: Uuid,
-}
-
-// ---------------------------------------------------------------------------
-//  Montagem
-// ---------------------------------------------------------------------------
-
-fn value_str(v: CapabilityValue) -> &'static str {
-    v.as_str()
-}
-
-async fn role_dto(
-    state: &AppState,
-    org_id: Uuid,
-    r: &RoleRow,
-    counts: &HashMap<Uuid, i64>,
-) -> Result<Role, ApiError> {
-    let odoo_sync = match &r.odoo_group {
-        Some(g) => {
-            let (total, synced) =
-                crate::org::odoo_group_sync_counts(&state.db, org_id, g, r.id).await?;
-            Some(OdooSyncDto {
-                group: g.clone(),
-                total,
-                synced,
-            })
-        }
-        None => None,
-    };
-    let not_enforced = || LimitDto {
-        value: None,
-        effective: None,
-        enforced: false,
-    };
-    Ok(Role {
-        id: r.id,
-        key: r.system_key.clone(),
-        name: r.name.clone(),
-        description: r.description.clone(),
-        system: r.system_key.is_some(),
-        inherits_from: r.inherits_from,
-        scope: RoleScopeDto {
-            kind: r.scope.clone(),
-            department_id: r.scope_department_id,
-            department_name: r.department_name.clone(),
-        },
-        limits: RoleLimitsDto {
-            max_simultaneous_destinations: LimitDto {
-                value: r.max_simultaneous_destinations,
-                effective: r.eff_max_simultaneous_destinations,
-                enforced: true,
-            },
-            max_external_guests_per_month: LimitDto {
-                value: r.max_external_guests_per_month,
-                effective: r.eff_max_external_guests_per_month,
-                enforced: true,
-            },
-            max_session_minutes: not_enforced(),
-            max_resolution_p: not_enforced(),
-        },
-        odoo_group: r.odoo_group.clone(),
-        odoo_sync,
-        member_count: counts.get(&r.id).copied().unwrap_or(0),
-        updated_at: r.updated_at,
-        updated_by_name: r.updated_by_name.clone(),
-    })
-}
-
-async fn load_one_role(state: &AppState, org_id: Uuid, role_id: Uuid) -> Result<Role, ApiError> {
-    let row: Option<RoleRow> = sqlx::query_as(&format!(
-        "SELECT {ROLE_COLUMNS} FROM {ROLE_FROM} WHERE r.org_id = $1 AND r.id = $2"
-    ))
-    .bind(org_id)
-    .bind(role_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let row = row.ok_or_else(|| ApiError::from(DomainError::not_found("role.not_found")))?;
-    let counts = crate::org::member_counts_by_role(&state.db, org_id).await?;
-    role_dto(state, org_id, &row, &counts).await
-}
 
 fn parse_values(
     raw: &BTreeMap<String, String>,
@@ -778,18 +259,8 @@ async fn sod_warnings(
     role_id: Uuid,
 ) -> Result<Vec<SodWarning>, ApiError> {
     let stored = PgSegregation::new(state.db.clone()).all(org_id).await?;
-    Ok(stored
-        .into_iter()
-        .filter(|rule| {
-            authz::violates(
-                set,
-                Subject {
-                    role_id,
-                    department_id: None,
-                },
-                &rule.policy(),
-            )
-        })
+    let violated = violated_alone(set, stored, role_id).into_iter();
+    Ok(violated
         .map(|rule| SodWarning {
             code: "sod.role_grants_combination",
             rule_id: rule.id,
@@ -933,40 +404,12 @@ pub async fn list_roles(
     Path(org_id): Path<Uuid>,
     Query(q): Query<PageQuery>,
 ) -> Result<Json<RolePage>, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
     let page = PageRequest {
         page_size: q.page_size,
         page_token: q.page_token,
     };
-    let size = page.size() as usize;
-    let skip: Option<NameCursor> = page.cursor()?;
-    let rows = role_rows(&state.db, org_id).await?;
-    let counts = crate::org::member_counts_by_role(&state.db, org_id).await?;
-    // A ordem é a de `role_rows` (estável, com o id como desempate); o cursor
-    // guarda o último id mostrado. Uma org tem poucos papéis.
-    let start = match &skip {
-        None => 0,
-        Some(c) => rows
-            .iter()
-            .position(|r| r.id == c.id)
-            .map(|i| i + 1)
-            .unwrap_or(rows.len()),
-    };
-    let mut items = Vec::new();
-    for r in rows.iter().skip(start).take(size) {
-        items.push(role_dto(&state, org_id, r, &counts).await?);
-    }
-    let next_page_token = (start + size < rows.len()).then(|| {
-        let last = &rows[start + size - 1];
-        delonix_meet_core::page::encode_cursor(&NameCursor {
-            name: last.name.clone(),
-            id: last.id,
-        })
-    });
-    Ok(Json(RolePage {
-        items,
-        next_page_token,
-    }))
+    Ok(Json(roles(&state).list(&caller, page).await?))
 }
 
 /// Cria um papel personalizado.
@@ -991,7 +434,7 @@ pub async fn create_role(
     Path(org_id): Path<Uuid>,
     Json(req): Json<CreateRoleReq>,
 ) -> Result<Response, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
     let actor = actor_subject(&state, org_id, auth.user_id).await?;
     let name = authz::validate_role_name(&req.name)?;
     let values = parse_values(&req.capabilities)?;
@@ -999,7 +442,7 @@ pub async fn create_role(
     validate_limits(&limits)?;
     let id = Uuid::new_v4();
     let mut tx = state.db.begin().await?;
-    let (set, _) = load_role_set(&mut tx, org_id).await?;
+    let set = role_set_tx(&mut tx, org_id).await?;
     let parent = req.inherits_from.unwrap_or(set.member_role());
     let actor_allowed = authz::allowed_in_org(&set, actor);
     authz::validate_role_write(
@@ -1045,9 +488,9 @@ pub async fn create_role(
         });
     }
     write_values(&mut tx, id, &values).await?;
-    recompute_effective_tx(&mut tx, org_id).await?;
+    role_store::recompute_effective(&mut tx, org_id).await?;
     // Grupo Odoo: validado com o papel já criado (sem escalada sobre o papel final).
-    let (set, _) = load_role_set(&mut tx, org_id).await?;
+    let set = role_set_tx(&mut tx, org_id).await?;
     if let Some(g) = check_group_mapping(&set, id, actor, req.odoo_group.as_deref())? {
         set_group(&mut tx, id, Some(&g)).await?;
     }
@@ -1064,8 +507,8 @@ pub async fn create_role(
         ),
     )
     .await;
-    let role = load_one_role(&state, org_id, id).await?;
-    let (set, _) = load_role_set_db(&state, org_id).await?;
+    let role = roles(&state).get(&caller, id).await?;
+    let set = load_role_set_db(&state, org_id).await?;
     let warnings = sod_warnings(&state, org_id, &set, id).await?;
     Ok((
         StatusCode::CREATED,
@@ -1139,8 +582,8 @@ pub async fn get_role(
     auth: AuthUser,
     Path((org_id, role_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Role>, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
-    Ok(Json(load_one_role(&state, org_id, role_id).await?))
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(roles(&state).get(&caller, role_id).await?))
 }
 
 async fn custom_role_or_refuse(set: &RoleSet, role_id: Uuid) -> Result<(), ApiError> {
@@ -1177,11 +620,11 @@ pub async fn update_role(
     Path((org_id, role_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateRoleReq>,
 ) -> Result<Json<RoleWithWarnings>, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
     let actor = actor_subject(&state, org_id, auth.user_id).await?;
-    let before = load_one_role(&state, org_id, role_id).await?;
+    let before = roles(&state).get(&caller, role_id).await?;
     let mut tx = state.db.begin().await?;
-    let (set, _) = load_role_set(&mut tx, org_id).await?;
+    let set = role_set_tx(&mut tx, org_id).await?;
     custom_role_or_refuse(&set, role_id).await?;
     let current = set.get(role_id).cloned().ok_or(ApiError::NotFound)?;
     let name = req
@@ -1239,14 +682,14 @@ pub async fn update_role(
             e.into()
         });
     }
-    recompute_effective_tx(&mut tx, org_id).await?;
+    role_store::recompute_effective(&mut tx, org_id).await?;
     if let Some(g) = &req.odoo_group {
-        let (set, _) = load_role_set(&mut tx, org_id).await?;
+        let set = role_set_tx(&mut tx, org_id).await?;
         let mapped = check_group_mapping(&set, role_id, actor, Some(g))?;
         set_group(&mut tx, role_id, mapped.as_deref()).await?;
     }
     tx.commit().await?;
-    let role = load_one_role(&state, org_id, role_id).await?;
+    let role = roles(&state).get(&caller, role_id).await?;
     crate::audit::log(
         &state.db,
         Some(org_id),
@@ -1267,7 +710,7 @@ pub async fn update_role(
         })),
     )
     .await;
-    let (set, _) = load_role_set_db(&state, org_id).await?;
+    let set = load_role_set_db(&state, org_id).await?;
     let warnings = sod_warnings(&state, org_id, &set, role_id).await?;
     Ok(Json(RoleWithWarnings { role, warnings }))
 }
@@ -1296,7 +739,7 @@ pub async fn delete_role(
     require_roles(&state, org_id, auth.user_id).await?;
     let actor = actor_subject(&state, org_id, auth.user_id).await?;
     let mut tx = state.db.begin().await?;
-    let (set, _) = load_role_set(&mut tx, org_id).await?;
+    let set = role_set_tx(&mut tx, org_id).await?;
     custom_role_or_refuse(&set, role_id).await?;
     if set.roles().any(|r| r.inherits_from == Some(role_id)) {
         return Err(DomainError::conflict(
@@ -1353,7 +796,7 @@ pub async fn delete_role(
         .bind(role_id)
         .execute(&mut *tx)
         .await?;
-    recompute_effective_tx(&mut tx, org_id).await?;
+    role_store::recompute_effective(&mut tx, org_id).await?;
     tx.commit()
         .await
         .map_err(crate::org::map_member_write_error)?;
@@ -1390,19 +833,19 @@ pub async fn duplicate_role(
     Path((org_id, role_id)): Path<(Uuid, Uuid)>,
     body: Option<Json<DuplicateRoleReq>>,
 ) -> Result<Response, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
     let actor = actor_subject(&state, org_id, auth.user_id).await?;
     let mut tx = state.db.begin().await?;
-    let (set, rows) = load_role_set(&mut tx, org_id).await?;
+    let loaded = role_store::load(&mut tx, org_id).await?;
+    let set = &loaded.set;
     let src = set
         .get(role_id)
         .cloned()
         .ok_or_else(|| ApiError::from(DomainError::not_found("role.not_found")))?;
-    let src_row = rows
-        .iter()
-        .find(|r| r.id == role_id)
-        .cloned()
-        .ok_or(ApiError::NotFound)?;
+    let description = loaded
+        .find(role_id)
+        .map(|r| r.description.clone())
+        .unwrap_or_default();
     if src.system == Some(SystemRole::Owner) {
         return Err(DomainError::precondition(
             "role.duplicate_owner",
@@ -1431,13 +874,13 @@ pub async fn duplicate_role(
     let id = Uuid::new_v4();
     let parent = src.inherits_from.or(Some(set.member_role()));
     authz::validate_role_write(
-        &set,
+        set,
         &ProposedRole {
             id,
             inherits_from: parent,
             values: values.clone(),
         },
-        &authz::allowed_in_org(&set, actor),
+        &authz::allowed_in_org(set, actor),
     )?;
     let wanted = body.and_then(|b| b.0.name);
     let base = match &wanted {
@@ -1473,17 +916,17 @@ pub async fn duplicate_role(
     .bind(id)
     .bind(org_id)
     .bind(&name)
-    .bind(&src_row.description)
+    .bind(&description)
     .bind(parent)
-    .bind(&src_row.scope)
-    .bind(src_row.scope_department_id)
-    .bind(src_row.max_simultaneous_destinations)
-    .bind(src_row.max_external_guests_per_month)
+    .bind(src.scope.kind())
+    .bind(src.scope.department_id())
+    .bind(src.limits.max_simultaneous_destinations)
+    .bind(src.limits.max_external_guests_per_month)
     .bind(auth.user_id)
     .execute(&mut *tx)
     .await?;
     write_values(&mut tx, id, &values).await?;
-    recompute_effective_tx(&mut tx, org_id).await?;
+    role_store::recompute_effective(&mut tx, org_id).await?;
     tx.commit().await?;
     crate::audit::log(
         &state.db,
@@ -1493,8 +936,8 @@ pub async fn duplicate_role(
         &audit_json(serde_json::json!({"role_id": id, "from_role_id": role_id, "name": name})),
     )
     .await;
-    let role = load_one_role(&state, org_id, id).await?;
-    let (set, _) = load_role_set_db(&state, org_id).await?;
+    let role = roles(&state).get(&caller, id).await?;
+    let set = load_role_set_db(&state, org_id).await?;
     let warnings = sod_warnings(&state, org_id, &set, id).await?;
     Ok((
         StatusCode::CREATED,
@@ -1502,35 +945,6 @@ pub async fn duplicate_role(
         Json(RoleWithWarnings { role, warnings }),
     )
         .into_response())
-}
-
-fn capability_rows(set: &RoleSet, role_id: Uuid) -> Vec<RoleCapabilityRow> {
-    let role = set.get(role_id);
-    let eff = authz::effective_for_role(set, role_id);
-    Capability::ALL
-        .into_iter()
-        .map(|c| {
-            let info = c.info();
-            let system = role.is_some_and(|r| r.system.is_some());
-            let locked_reason = if system {
-                Some("system_role")
-            } else if info.system_only {
-                Some("system_only")
-            } else if !info.enforced {
-                Some("not_enforced")
-            } else {
-                None
-            };
-            RoleCapabilityRow {
-                capability: info.code,
-                value: role.map(|r| value_str(r.value(c))).unwrap_or("inherit"),
-                organization: decision_str(eff[&c].organization),
-                own_department: decision_str(eff[&c].own_department),
-                locked: locked_reason.is_some(),
-                locked_reason,
-            }
-        })
-        .collect()
 }
 
 /// A coluna da matriz de um papel: valor gravado e decisão efectiva nos dois âmbitos.
@@ -1550,17 +964,8 @@ pub async fn get_capabilities(
     auth: AuthUser,
     Path((org_id, role_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<RoleCapabilities>, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
-    let (set, _) = load_role_set_db(&state, org_id).await?;
-    if set.get(role_id).is_none() {
-        return Err(DomainError::not_found("role.not_found").into());
-    }
-    Ok(Json(RoleCapabilities {
-        role_id,
-        catalog_version: authz::CATALOG_VERSION,
-        items: capability_rows(&set, role_id),
-        warnings: sod_warnings(&state, org_id, &set, role_id).await?,
-    }))
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(roles(&state).capabilities(&caller, role_id).await?))
 }
 
 /// Substitui a coluna da matriz de um papel personalizado.
@@ -1584,11 +989,11 @@ pub async fn put_capabilities(
     Path((org_id, role_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<PutCapabilitiesReq>,
 ) -> Result<Json<RoleCapabilities>, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
     let actor = actor_subject(&state, org_id, auth.user_id).await?;
     let values = parse_values(&req.values)?;
     let mut tx = state.db.begin().await?;
-    let (set, _) = load_role_set(&mut tx, org_id).await?;
+    let set = role_set_tx(&mut tx, org_id).await?;
     custom_role_or_refuse(&set, role_id).await?;
     let current = set.get(role_id).cloned().ok_or(ApiError::NotFound)?;
     authz::validate_role_write(
@@ -1606,7 +1011,7 @@ pub async fn put_capabilities(
         .bind(auth.user_id)
         .execute(&mut *tx)
         .await?;
-    recompute_effective_tx(&mut tx, org_id).await?;
+    role_store::recompute_effective(&mut tx, org_id).await?;
     tx.commit().await?;
     let before: BTreeMap<&str, &str> = current
         .values
@@ -1626,27 +1031,7 @@ pub async fn put_capabilities(
         &audit_json(serde_json::json!({"role_id": role_id, "before": before, "after": after})),
     )
     .await;
-    let (set, _) = load_role_set_db(&state, org_id).await?;
-    Ok(Json(RoleCapabilities {
-        role_id,
-        catalog_version: authz::CATALOG_VERSION,
-        items: capability_rows(&set, role_id),
-        warnings: sod_warnings(&state, org_id, &set, role_id).await?,
-    }))
-}
-
-fn csv_field(s: &str) -> String {
-    // Fórmulas não se interpretam ao abrir numa folha de cálculo.
-    let s = if s.starts_with(['=', '+', '-', '@']) {
-        format!("'{s}")
-    } else {
-        s.to_string()
-    };
-    if s.contains([',', '"', '\n', ';']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s
-    }
+    Ok(Json(roles(&state).capabilities(&caller, role_id).await?))
 }
 
 /// A matriz inteira (capacidades × papéis), em JSON ou CSV.
@@ -1668,125 +1053,25 @@ pub async fn matrix(
     Path(org_id): Path<Uuid>,
     Query(q): Query<MatrixQuery>,
 ) -> Result<Response, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
-    let csv = match q.format.as_deref() {
-        None | Some("json") => false,
-        Some("csv") => true,
-        Some(_) => {
-            return Err(
-                DomainError::invalid("matrix.invalid_format", "format é json ou csv")
-                    .with_field("format", "json | csv")
-                    .into(),
-            )
-        }
-    };
-    let (set, rows) = load_role_set_db(&state, org_id).await?;
-    let counts = crate::org::member_counts_by_role(&state.db, org_id).await?;
-    let effs: HashMap<Uuid, _> = rows
-        .iter()
-        .map(|r| (r.id, authz::effective_for_role(&set, r.id)))
-        .collect();
-    if csv {
-        let mut out = String::from("\u{feff}grupo,capacidade,codigo,imposta");
-        for r in &rows {
-            out.push(',');
-            out.push_str(&csv_field(&r.name));
-        }
-        out.push('\n');
-        for c in Capability::ALL {
-            let i = c.info();
-            out.push_str(&format!(
-                "{},{},{},{}",
-                csv_field(i.group_label),
-                csv_field(i.label),
-                i.code,
-                if i.enforced { "sim" } else { "não" }
-            ));
-            for r in &rows {
-                let role = set.get(r.id);
-                let v = role.map(|d| d.value(c)).unwrap_or(CapabilityValue::Inherit);
-                let cell = if v == CapabilityValue::Inherit {
-                    format!("inherit ({})", decision_str(effs[&r.id][&c].organization))
-                } else {
-                    v.as_str().to_string()
-                };
-                out.push(',');
-                out.push_str(&cell);
-            }
-            out.push('\n');
-        }
-        crate::audit::log(
-            &state.db,
-            Some(org_id),
-            auth.user_id,
-            "role.matrix_exported",
-            "csv",
-        )
-        .await;
-        return Ok((
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
+    match q.format.as_deref() {
+        None | Some("json") => Ok(Json(roles(&state).matrix(&caller).await?).into_response()),
+        Some("csv") => {
+            let headers = [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
                 (
                     header::CONTENT_DISPOSITION,
-                    "attachment; filename=\"matriz-de-permissoes.csv\"".to_string(),
+                    "attachment; filename=\"matriz-de-permissoes.csv\"",
                 ),
-            ],
-            out,
-        )
-            .into_response());
-    }
-    let matrix = PermissionMatrix {
-        catalog_version: authz::CATALOG_VERSION,
-        member_total: counts.values().sum(),
-        roles: rows
-            .iter()
-            .map(|r| MatrixRole {
-                id: r.id,
-                key: r.system_key.clone(),
-                name: r.name.clone(),
-                member_count: counts.get(&r.id).copied().unwrap_or(0),
-            })
-            .collect(),
-        rows: Capability::ALL
-            .into_iter()
-            .map(|c| {
-                let i = c.info();
-                MatrixRow {
-                    capability: i.code,
-                    group: i.group,
-                    group_label: i.group_label,
-                    label: i.label,
-                    hint: i.hint,
-                    enforced: i.enforced,
-                    values: rows
-                        .iter()
-                        .map(|r| {
-                            (
-                                r.id,
-                                set.get(r.id)
-                                    .map(|d| value_str(d.value(c)))
-                                    .unwrap_or("inherit"),
-                            )
-                        })
-                        .collect(),
-                    effective: rows
-                        .iter()
-                        .map(|r| (r.id, decision_str(effs[&r.id][&c].organization)))
-                        .collect(),
-                }
-            })
-            .collect(),
-    };
-    Ok(Json(matrix).into_response())
-}
-
-fn reason_str(r: authz::Reason) -> &'static str {
-    match r {
-        authz::Reason::RoleValue => "role_value",
-        authz::Reason::Inherited => "inherited",
-        authz::Reason::OutOfScopeMember => "out_of_scope_member",
-        authz::Reason::NotGranted => "not_granted",
+            ];
+            let csv = roles(&state).matrix_csv(&caller).await?;
+            Ok((StatusCode::OK, headers, csv).into_response())
+        }
+        Some(_) => Err(
+            DomainError::invalid("matrix.invalid_format", "format é json ou csv")
+                .with_field("format", "json | csv")
+                .into(),
+        ),
     }
 }
 
@@ -1811,64 +1096,8 @@ pub async fn evaluate(
     Path(org_id): Path<Uuid>,
     Json(req): Json<EvaluationReq>,
 ) -> Result<Json<EvaluationResult>, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
-    let caps: Vec<Capability> = match &req.capability {
-        Some(c) => vec![Capability::parse(c)?],
-        None => Capability::ALL.to_vec(),
-    };
-    let (role_id, dept) = crate::org::member_subject(&state.db, org_id, req.user_id)
-        .await?
-        .ok_or_else(|| ApiError::from(DomainError::not_found("member.not_found")))?;
-    let (set, _) = load_role_set_db(&state, org_id).await?;
-    let name_of = |id: Uuid| RoleRef {
-        id,
-        name: set.get(id).map(|r| r.name.clone()).unwrap_or_default(),
-    };
-    let scope = match req.department_id {
-        Some(d) => ResourceScope::Department { department_id: d },
-        None => ResourceScope::Organization,
-    };
-    let subject = Subject {
-        role_id,
-        department_id: dept,
-    };
-    let items = caps
-        .into_iter()
-        .map(|c| {
-            let ev = authz::can(&set, subject, c, scope);
-            EvaluationItem {
-                capability: c.as_str(),
-                decision: decision_str(ev.decision),
-                reason: reason_str(ev.reason),
-                via_role: ev.via_role_id.map(name_of),
-                chain: ev.chain.iter().copied().map(name_of).collect(),
-                enforced: c.info().enforced,
-            }
-        })
-        .collect();
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "authorization.evaluated",
-        &audit_json(
-            serde_json::json!({"user_id": req.user_id, "capability": req.capability,
-                                       "department_id": req.department_id}),
-        ),
-    )
-    .await;
-    Ok(Json(EvaluationResult {
-        user_id: req.user_id,
-        role: name_of(role_id),
-        member_department_id: dept,
-        resource_scope: if req.department_id.is_some() {
-            "department"
-        } else {
-            "organization"
-        },
-        resource_department_id: req.department_id,
-        items,
-    }))
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(roles(&state).evaluate(&caller, req).await?))
 }
 
 /// As minhas capacidades nesta org (para a UI gatear botões). Qualquer membro activo.
@@ -1887,23 +1116,8 @@ pub async fn my_capabilities(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<MyCapabilities>, ApiError> {
-    let (grant, rows) = crate::org::my_capabilities(&state, org_id, auth.user_id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    Ok(Json(MyCapabilities {
-        role_id: grant.role_id,
-        role_key: grant.system.map(|s| s.key().to_string()),
-        department_id: grant.department_id,
-        catalog_version: authz::CATALOG_VERSION,
-        items: rows
-            .into_iter()
-            .map(|r| MyCapability {
-                capability: r.capability,
-                organization: r.org_decision,
-                own_department: r.dept_decision,
-            })
-            .collect(),
-    }))
+    let own = roles(&state).own_capabilities(org_id, auth.user_id).await?;
+    Ok(Json(own))
 }
 
 /// A decisão de `admin.manage_accounts` sobre uma pessoa: o âmbito é o
@@ -1974,7 +1188,7 @@ pub(crate) async fn assign_role_as(
     tx.commit()
         .await
         .map_err(crate::org::map_member_write_error)?;
-    let (set, _) = load_role_set_db(state, org_id).await?;
+    let set = load_role_set_db(state, org_id).await?;
     let name = set.get(role_id).map(|r| r.name.clone()).unwrap_or_default();
     if changed {
         crate::audit::log(
@@ -2002,7 +1216,7 @@ struct Organization(Arc<AppState>);
 impl rules::RolesAndPeople for Organization {
     async fn roles(&self, org_id: Uuid) -> Result<RoleSet, DomainError> {
         let loaded = load_role_set_db(&self.0, org_id).await;
-        Ok(loaded.map_err(to_domain)?.0)
+        loaded.map_err(to_domain)
     }
 
     async fn people(
@@ -2271,18 +1485,4 @@ pub async fn resolve_role_conflict(
         .resolve(&caller, conflict_id, req)
         .await?;
     Ok(Json(resolved))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::csv_field;
-
-    #[test]
-    fn csv_escapes_and_neutralises_formulas() {
-        assert_eq!(csv_field("Gestor"), "Gestor");
-        assert_eq!(csv_field("a,b"), "\"a,b\"");
-        assert_eq!(csv_field("=HYPERLINK(1)"), "'=HYPERLINK(1)");
-        assert_eq!(csv_field("diz \"olá\""), "\"diz \"\"olá\"\"\"");
-        assert_eq!(csv_field("x;y"), "\"x;y\"");
-    }
 }

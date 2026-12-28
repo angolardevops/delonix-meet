@@ -13,6 +13,7 @@ pub mod passkeys;
 pub mod password_recovery;
 pub mod password_reset;
 pub mod registration;
+pub mod role;
 pub mod role_conflict;
 pub mod segregation;
 pub mod session;
