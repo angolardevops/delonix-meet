@@ -16,3 +16,4 @@ pub mod tv_broadcast;
 pub mod tv_capture;
 pub mod tv_channel;
 pub mod whiteboard;
+pub mod whiteboard_library;
