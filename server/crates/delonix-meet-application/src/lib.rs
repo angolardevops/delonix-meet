@@ -17,4 +17,5 @@ pub mod mfa;
 pub mod passkeys;
 pub mod password_recovery;
 pub mod session;
+pub mod session_tokens;
 pub mod tv_channel;

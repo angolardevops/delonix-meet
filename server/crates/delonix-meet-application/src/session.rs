@@ -284,7 +284,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use chrono::DateTime;
     use rules::{AuthMethod, LiveSession, RepositoryError, SessionRecord, SessionState};
@@ -292,7 +292,7 @@ mod tests {
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct FakeRepo {
+    pub(crate) struct FakeRepo {
         sessions: Mutex<Vec<(SessionRecord, SessionState)>>,
         touched: Mutex<usize>,
     }
@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Closed(Mutex<Vec<Uuid>>);
+    pub(crate) struct Closed(Mutex<Vec<Uuid>>);
 
     #[async_trait::async_trait]
     impl rules::ConnectionCloser for Closed {
@@ -409,7 +409,7 @@ mod tests {
     type Service = SessionService<FakeRepo, Closed, RecordingAuditSink>;
     type Reauth = ReauthenticationService<FakeRepo, FakeGuard, Proofs, RecordingAuditSink>;
 
-    fn service() -> Service {
+    pub(crate) fn sessions() -> Service {
         SessionService {
             repository: FakeRepo::default(),
             connections: Closed::default(),
@@ -419,7 +419,7 @@ mod tests {
 
     /// Com uma sessão aberta de `who`.
     async fn reauth(who: Uuid, password: Option<&'static str>) -> (Reauth, Option<Uuid>) {
-        let sessions = service();
+        let sessions = sessions();
         let id = open(&sessions, who).await;
         let service = ReauthenticationService {
             repository: sessions.repository,
@@ -453,7 +453,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_ended_session_stops_at_once_and_only_its_owner_ends_it() {
-        let (s, who, other) = (service(), Uuid::new_v4(), Uuid::new_v4());
+        let (s, who, other) = (sessions(), Uuid::new_v4(), Uuid::new_v4());
         let id = open(&s, who).await;
         s.ensure_active(who, id).await.unwrap();
         assert_eq!(
@@ -472,7 +472,7 @@ mod tests {
 
     #[tokio::test]
     async fn ending_the_others_keeps_this_one_and_other_people() {
-        let (s, who, other) = (service(), Uuid::new_v4(), Uuid::new_v4());
+        let (s, who, other) = (sessions(), Uuid::new_v4(), Uuid::new_v4());
         let (here, _, _) = (
             open(&s, who).await,
             open(&s, who).await,
@@ -497,7 +497,7 @@ mod tests {
 
     #[tokio::test]
     async fn being_seen_is_written_at_most_once_a_minute() {
-        let (s, who) = (service(), Uuid::new_v4());
+        let (s, who) = (sessions(), Uuid::new_v4());
         let id = open(&s, who).await;
         s.ensure_active(who, id).await.unwrap();
         assert_eq!(*s.repository.touched.lock().unwrap(), 0);

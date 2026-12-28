@@ -11,3 +11,4 @@ pub mod oauth;
 pub mod passkeys;
 pub mod password_recovery;
 pub mod session;
+pub mod session_tokens;
