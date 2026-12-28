@@ -20,7 +20,6 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, Utc};
 use delonix_meet_application::{
     bulk::BulkService,
     department::DepartmentService,
@@ -29,6 +28,7 @@ use delonix_meet_application::{
     import::ImportService,
     invitation::{InvitationEntryService, InvitationService},
     password_reset::PasswordResetService,
+    provisioning::ProvisioningService,
     seats::{SeatService, DEFAULT_INACTIVE_DAYS},
     tenant::TenantService,
 };
@@ -56,6 +56,7 @@ use delonix_meet_facade::invitation::{
 use delonix_meet_facade::password_reset::{
     AcceptPasswordResetReq, AcceptedPasswordReset, IssuedPasswordReset, PasswordResets,
 };
+use delonix_meet_facade::provisioning::{OdooProvisioning, Provisioning, ProvisioningStatus};
 use delonix_meet_facade::seats::{
     ReleaseSeatsReq, ReleaseSeatsResult, SeatSummary, Seats, SeatsQuery,
 };
@@ -70,6 +71,7 @@ use delonix_meet_store::organization::{
     entry_rules::PgEntryRules,
     import::PgImport,
     invitation::{PgInvitationAcceptance, PgInvitations},
+    provisioning::PgProvisioning,
     tenant::PgTenants,
 };
 use serde::Serialize;
@@ -1006,26 +1008,6 @@ pub async fn put_entry_rules(
     Ok(Json(entry_rules(&state.db).replace(&caller, req).await?))
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct OdooProvisioning {
-    /// A integração Odoo desta org está ligada.
-    pub enabled: bool,
-    /// A leitura periódica do directório corre no login, quando a última tem mais de isto.
-    pub sync_max_age_seconds: i64,
-    pub last_synced_at: Option<DateTime<Utc>>,
-    /// Resultado da última corrida (`created`, `updated`, `skipped`, `suspended`, `role_changes`,
-    /// `conflicts`, `groups_read`); `null` = nenhuma desde a 0055.
-    #[schema(value_type = Object)]
-    pub last_result: Option<serde_json::Value>,
-    pub pending_role_conflicts: i64,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct Provisioning {
-    pub odoo: OdooProvisioning,
-    pub entry_rules: EntryRules,
-}
-
 /// Estado do aprovisionamento (Odoo) e regras de entrada.
 #[utoipa::path(
     get, path = "/api/orgs/{org_id}/provisioning", tag = "directory",
@@ -1039,40 +1021,13 @@ pub async fn provisioning(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<Provisioning>, ApiError> {
-    crate::org::require_capability(
-        &state,
-        org_id,
-        auth.user_id,
-        Capability::AdminManageAccounts,
-        ResourceScope::Organization,
-    )
-    .await?;
-    let (enabled, last_synced_at, last_result): (
-        bool,
-        Option<DateTime<Utc>>,
-        Option<serde_json::Value>,
-    ) = sqlx::query_as(
-        "SELECT odoo_enabled, odoo_synced_at, odoo_last_sync FROM organizations WHERE id = $1",
-    )
-    .bind(org_id)
-    .fetch_one(&state.db)
-    .await?;
-    let pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM role_conflicts WHERE org_id = $1 AND status = 'pending'",
-    )
-    .bind(org_id)
-    .fetch_one(&state.db)
-    .await?;
-    Ok(Json(Provisioning {
-        odoo: OdooProvisioning {
-            enabled,
-            sync_max_age_seconds: crate::odoo_sso::SYNC_MAX_AGE_SECS,
-            last_synced_at,
-            last_result,
-            pending_role_conflicts: pending,
-        },
-        entry_rules: entry_rules_of(&state.db, org_id).await?,
-    }))
+    let caller = accounts_manager(&state, org_id, auth.user_id).await?;
+    let service = ProvisioningService {
+        repository: PgProvisioning::new(state.db.clone()),
+        entry_rules: entry_rules(&state.db),
+        sync_max_age_seconds: crate::odoo_sso::SYNC_MAX_AGE_SECS,
+    };
+    Ok(Json(service.get(&caller).await?))
 }
 
 #[derive(utoipa::OpenApi)]

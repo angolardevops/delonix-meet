@@ -8,6 +8,7 @@ pub mod api_key;
 pub mod email_proof;
 pub mod mfa;
 pub mod oauth;
+pub mod own_account;
 pub mod passkeys;
 pub mod password_recovery;
 pub mod password_reset;
