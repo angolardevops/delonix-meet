@@ -9,7 +9,7 @@
 //! PUBLICADA para a organização (`visibility = 'org'`) é vista também pelos
 //! membros activos de uma organização do autor — ver `AccessFacts::can_view`.
 //!
-//! **Uma regra de acesso.** As rotas por id lêem os factos com [`load_item`] e
+//! **Uma regra de acesso.** As rotas por id lêem os factos com [`seen_item`] e
 //! decidem com `delonix_meet_domain::content::recording::AccessFacts` —
 //! reproduzir, descarregar, gerir, comentar. Um membro arquivado (S3) perde
 //! todas de uma vez, porque deixaram de ser cópias.
@@ -26,16 +26,20 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
+use delonix_meet_application::recording_library::{self, RecordingLibraryService};
 use delonix_meet_application::recording_notes::RecordingNotesService;
 use delonix_meet_application::recording_public_link::PublicRecordingService;
 use delonix_meet_application::recording_sharing::RecordingSharingService;
 use delonix_meet_core::{page::PageRequest, DomainError};
 use delonix_meet_domain::content::recording as rules;
-use delonix_meet_domain::content::recording_notes::{ensure_manager, RecordingAccess, Seen};
+use delonix_meet_domain::content::recording_library::{Entry, Shelf};
+use delonix_meet_domain::content::recording_notes::{RecordingAccess, Seen};
 use delonix_meet_domain::content::recording_public_link::{Grants, LinkGuard};
 use delonix_meet_domain::content::recording_sharing::{
     LinkPasswords, Person, Showable, ShowingGate,
 };
+use delonix_meet_facade::recording_library::RecordingLibrary;
+pub use delonix_meet_facade::recording_library::{RecordingItem, UpdateRecordingReq};
 use delonix_meet_facade::recording_notes::{
     Chapter, ChapterPage, Comment, CommentPage, CreateChapterReq, CreateCommentReq, RecordingNotes,
     UpdateCommentReq,
@@ -43,11 +47,12 @@ use delonix_meet_facade::recording_notes::{
 use delonix_meet_facade::recording_public_link::PublicRecordings;
 pub use delonix_meet_facade::recording_public_link::{PublicShareAccessReq, PublicShareResp};
 pub use delonix_meet_facade::recording_sharing::{CreateLinkReq, ShareLink, ShareReq};
+use delonix_meet_store::content::recording_library::{Membership, PgShelf};
 use delonix_meet_store::content::recording_notes::{PgChapters, PgComments};
 use delonix_meet_store::content::recording_public_link::PgLinkedRecordings;
 use delonix_meet_store::content::recording_sharing::PgSharing;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::{
@@ -152,87 +157,6 @@ pub struct Recording {
     pub created_at: DateTime<Utc>,
 }
 
-/// Item da biblioteca com metadados de media, estados, contagens e publicação
-/// (`RecordingLibraryItem` da UI — ver `web/src/api.ts`).
-///
-/// Substituiu o item antigo (`title`, `category`, `duration_secs`): a consola
-/// já lia estes nomes e o servidor devolvia os outros, por isso a biblioteca
-/// aparecia sem duração e sem estado (R183, R236).
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-#[schema(as = RecordingLibraryItem)]
-pub struct RecordingItem {
-    pub id: Uuid,
-    pub room_id: Uuid,
-    pub room_code: String,
-    pub uploader_id: Uuid,
-    pub uploader_name: String,
-    /// Nome da gravação: o que a UI mostra e o nome com que se descarrega.
-    pub filename: String,
-    pub size_bytes: i64,
-    pub created_at: DateTime<Utc>,
-    /// True se quem pede participou na sala; false se só a vê por partilha,
-    /// publicação ou papel.
-    pub owned: bool,
-    /// Nº de utilizadores com quem está partilhada (só relevante para o dono).
-    pub share_count: i64,
-    /// RBAC de download: só o dono da gravação e admins da org do dono
-    /// descarregam o ficheiro; os restantes só reproduzem.
-    pub can_download: bool,
-    /// Pode editar nome, descrição, etiquetas, capítulos, legendas e publicar.
-    pub can_manage: bool,
-    /// Estado do FICHEIRO: `processing` | `transcribing` | `ready` | `failed`.
-    ///
-    /// `processing` é o servidor a compor o ficheiro depois de a gravação
-    /// parar: ainda não há nada para reproduzir, o `progress_pct` diz quanto
-    /// falta, e não é uma falha (`failure_reason` é `null`).
-    ///
-    /// A entrada falhada existe para ser VISTA: antes, uma gravação que não
-    /// compunha desaparecia sem deixar rasto, e quem carregou em «gravar»
-    /// ficava a pensar que tinha um ficheiro algures. Ver migração 0036.
-    pub status: String,
-    /// Causa em linguagem de utilizador. `null` quando não falhou.
-    pub failure_reason: Option<String>,
-    /// O `status`, com `published` quando está pronta e publicada.
-    pub state: String,
-    /// Progresso da composição, 0–100, enquanto o `status` é `processing`.
-    /// `null` fora dela (a transcrição não escreve progresso aqui).
-    pub progress_pct: Option<i16>,
-    /// `meeting` | `training` | `broadcast` | `hybrid`.
-    pub kind: String,
-    /// Medidos com ffprobe; `null` = não foi possível medir (nunca inventado).
-    pub duration_ms: Option<i64>,
-    pub width: Option<i32>,
-    pub height: Option<i32>,
-    pub fps: Option<f32>,
-    pub video_codec: Option<String>,
-    pub audio_codec: Option<String>,
-    /// Há miniatura em `GET /api/recordings/{recording_id}/thumbnail`.
-    pub has_thumbnail: bool,
-    /// `none` | `transcribing` | `ready` | `failed`.
-    pub transcript_status: String,
-    pub transcript_language: Option<String>,
-    pub transcribed_at: Option<DateTime<Utc>>,
-    pub chapter_count: i64,
-    /// Comentários vivos (os apagados não contam).
-    pub comment_count: i64,
-    /// Visualizações (uma por pessoa por dia).
-    pub view_count: i64,
-    pub participant_count: i64,
-    /// Línguas com legenda PUBLICADA.
-    pub caption_languages: Vec<String>,
-    pub description: String,
-    pub tags: Vec<String>,
-    /// `private` | `org`.
-    pub visibility: String,
-    pub published_at: Option<DateTime<Utc>>,
-    /// Organização do autor (a que partilha com quem pede, se houver).
-    pub uploader_org_id: Option<Uuid>,
-    pub uploader_org_name: Option<String>,
-    /// Excerto com os termos marcados entre `«` e `»`. Só numa pesquisa (`q`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snippet: Option<String>,
-}
-
 /// Um item da biblioteca com o acréscimo de pesquisa. Só documentação — a
 /// resposta é `search::SearchItem<RecordingItem>`, que achata o item e junta
 /// `search` quando há `q`. Os atributos serde são os MESMOS do `SearchItem`,
@@ -279,245 +203,27 @@ pub enum LibraryResponse {
     Page(RecordingPage),
 }
 
-/// Uma linha da biblioteca com os factos de acesso de quem pede.
-#[derive(Debug, sqlx::FromRow)]
-pub(crate) struct ItemRow {
-    pub(crate) id: Uuid,
-    pub(crate) room_id: Uuid,
-    room_code: String,
-    pub(crate) uploader_id: Uuid,
-    uploader_name: String,
-    pub(crate) filename: String,
-    size_bytes: i64,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) status: String,
-    pub(crate) failure_reason: Option<String>,
-    transcribed: bool,
-    transcription_failed: bool,
-    lease_active: bool,
-    kind: String,
-    pub(crate) duration_ms: Option<i64>,
-    width: Option<i32>,
-    height: Option<i32>,
-    fps: Option<f32>,
-    video_codec: Option<String>,
-    audio_codec: Option<String>,
-    has_thumbnail: bool,
-    progress_pct: Option<i16>,
-    transcript_language: Option<String>,
-    transcribed_at: Option<DateTime<Utc>>,
-    description: String,
-    tags: Vec<String>,
-    visibility: String,
-    published_at: Option<DateTime<Utc>>,
-    published: bool,
-    is_uploader: bool,
-    participant: bool,
-    shared: bool,
-    org_admin: bool,
-    active_member: bool,
-    archived_member: bool,
-    published_to_my_org: bool,
-    share_count: i64,
-    chapter_count: i64,
-    comment_count: i64,
-    view_count: i64,
-    participant_count: i64,
-    caption_languages: Vec<String>,
-    uploader_org_id: Option<Uuid>,
-    uploader_org_name: Option<String>,
+fn shelf(state: &AppState) -> PgShelf {
+    PgShelf::new(
+        state.db.clone(),
+        Membership {
+            standing: crate::org::standing_over_recording_sql,
+            uploader_org: crate::org::uploader_org_for_viewer_sql,
+        },
+    )
 }
 
-impl ItemRow {
-    pub(crate) fn facts(&self) -> rules::AccessFacts {
-        rules::AccessFacts {
-            is_uploader: self.is_uploader,
-            participant: self.participant,
-            shared: self.shared,
-            org_admin: self.org_admin,
-            active_member: self.active_member,
-            archived_member: self.archived_member,
-            published_to_my_org: self.published_to_my_org,
-        }
+fn library_service(state: &AppState) -> RecordingLibraryService<PgShelf, AuditTrail> {
+    RecordingLibraryService {
+        shelf: shelf(state),
+        audit: AuditTrail::new(state.db.clone()),
     }
-
-    /// Recusa (`409`) o que só faz sentido sobre uma gravação com ficheiro, com
-    /// os mesmos dois códigos do [`Access::require_file`]: a regra é uma só
-    /// (`content::recording::require_file`) e quem a quer chama-a daqui.
-    pub(crate) fn require_file(&self) -> Result<(), ApiError> {
-        Ok(rules::require_file(self.processing_facts())?)
-    }
-
-    fn processing_facts(&self) -> rules::ProcessingFacts<'_> {
-        rules::ProcessingFacts {
-            status: &self.status,
-            transcribed: self.transcribed,
-            transcription_failed: self.transcription_failed,
-            lease_active: self.lease_active,
-        }
-    }
-
-    fn into_item(self, snippet: Option<String>) -> RecordingItem {
-        let facts = self.facts();
-        let pf = self.processing_facts();
-        let file = rules::file_status(pf);
-        let state = rules::display_state(file, self.published).to_string();
-        let transcript_status = rules::transcript_status(pf).as_str().to_string();
-        let status = file.as_str().to_string();
-        RecordingItem {
-            id: self.id,
-            room_id: self.room_id,
-            room_code: self.room_code,
-            uploader_id: self.uploader_id,
-            uploader_name: self.uploader_name,
-            filename: self.filename,
-            size_bytes: self.size_bytes,
-            created_at: self.created_at,
-            // `owned` foi sempre «participou na sala» (ver o teste de conteúdo).
-            owned: self.participant,
-            share_count: self.share_count,
-            can_download: facts.can_download(),
-            can_manage: facts.can_manage(),
-            status,
-            failure_reason: self.failure_reason,
-            state,
-            progress_pct: self.progress_pct,
-            kind: self.kind,
-            duration_ms: self.duration_ms,
-            width: self.width,
-            height: self.height,
-            fps: self.fps,
-            video_codec: self.video_codec,
-            audio_codec: self.audio_codec,
-            has_thumbnail: self.has_thumbnail,
-            transcript_status,
-            transcript_language: self.transcript_language,
-            transcribed_at: self.transcribed_at,
-            chapter_count: self.chapter_count,
-            comment_count: self.comment_count,
-            view_count: self.view_count,
-            participant_count: self.participant_count,
-            caption_languages: self.caption_languages,
-            description: self.description,
-            tags: self.tags,
-            visibility: self.visibility,
-            published_at: self.published_at,
-            uploader_org_id: self.uploader_org_id,
-            uploader_org_name: self.uploader_org_name,
-            snippet,
-        }
-    }
-}
-
-/// Uma linha por gravação, com os factos de acesso de `$1` (quem pede).
-///
-/// A pertença lê-se UMA vez, numa só junção: admin activo, membro activo e
-/// membro arquivado de uma organização do dono. O dono (`o`) não se filtra por
-/// `archived_at` — a gravação de quem saiu continua da empresa (S3); quem pede
-/// (`me`) sim, pela regra do domínio. O `published_to_my_org` reusa o
-/// `active_member` DESSA junção: publicar não abre uma segunda leitura de
-/// pertença que pudesse divergir da primeira.
-static ITEM_SELECT: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        r#"
-SELECT r.id, r.room_id, rm.code AS room_code, r.uploader_id, u.username AS uploader_name,
-       r.filename, r.size_bytes, r.created_at, r.status, r.failure_reason,
-       (r.transcribed_at IS NOT NULL) AS transcribed,
-       (r.transcription_failed_at IS NOT NULL) AS transcription_failed,
-       (r.transcription_lease_token IS NOT NULL
-        AND r.transcription_lease_expires_at >= now()) AS lease_active,
-       r.kind, r.duration_ms, r.width, r.height, r.fps, r.video_codec, r.audio_codec,
-       r.has_thumbnail, r.progress_pct, r.transcript_language, r.transcribed_at,
-       r.description, r.tags, r.visibility, r.published_at,
-       (r.published_at IS NOT NULL) AS published,
-       (r.uploader_id = $1) AS is_uploader,
-       EXISTS(SELECT 1 FROM room_participants p
-               WHERE p.room_id = r.room_id AND p.user_id = $1) AS participant,
-       EXISTS(SELECT 1 FROM recording_shares s
-               WHERE s.recording_id = r.id AND s.user_id = $1) AS shared,
-       m.org_admin, m.active_member, m.archived_member,
-       (r.visibility = 'org' AND r.published_at IS NOT NULL AND m.active_member)
-           AS published_to_my_org,
-       (SELECT COUNT(*) FROM recording_shares sc WHERE sc.recording_id = r.id) AS share_count,
-       (SELECT COUNT(*) FROM recording_chapters ch WHERE ch.recording_id = r.id) AS chapter_count,
-       (SELECT COUNT(*) FROM recording_comments cm
-         WHERE cm.recording_id = r.id AND cm.deleted_at IS NULL) AS comment_count,
-       (SELECT COUNT(*) FROM recording_views v WHERE v.recording_id = r.id) AS view_count,
-       (SELECT COUNT(*) FROM room_participants pp WHERE pp.room_id = r.room_id)
-           AS participant_count,
-       COALESCE((SELECT array_agg(cap.lang ORDER BY cap.lang) FROM recording_captions cap
-                  WHERE cap.recording_id = r.id AND cap.status = 'published'),
-                '{{}}'::text[]) AS caption_languages,
-       uo.id AS uploader_org_id, uo.name AS uploader_org_name
-  FROM recordings r
-  JOIN rooms rm ON rm.id = r.room_id
-  JOIN users u ON u.id = r.uploader_id
-  CROSS JOIN LATERAL (
-      SELECT COALESCE(bool_or(me.archived_at IS NULL AND EXISTS (
-                 SELECT 1 FROM org_role_effective_capabilities vo
-                  WHERE vo.role_id = me.role_id AND vo.capability = 'recordings.view_others'
-                    AND vo.org_decision = 'allow')), false) AS org_admin,
-             COALESCE(bool_or(me.archived_at IS NULL), false) AS active_member,
-             COALESCE(bool_or(me.archived_at IS NOT NULL), false) AS archived_member
-        FROM org_members me JOIN org_members o ON o.org_id = me.org_id
-       WHERE me.user_id = $1 AND o.user_id = r.uploader_id
-  ) m
-  LEFT JOIN LATERAL ({uploader_org}) uo ON true
-"#,
-        uploader_org = crate::org::uploader_org_for_viewer_sql("r.uploader_id", "$1"),
-    )
-});
-
-/// «Saiu da organização» (S3) sobre as colunas de [`ITEM_SELECT`] (alias `i`).
-const NOT_DEPARTED: &str = "NOT (i.archived_member AND NOT i.active_member)";
-
-/// A biblioteca `mine` em SQL: `AccessFacts::listed_in(Mine, _)`. Publicar não
-/// enche a biblioteca pessoal dos colegas, por isso este predicado NÃO olha
-/// para `published_to_my_org`.
-static LIBRARY_VISIBLE_MINE: LazyLock<String> =
-    LazyLock::new(|| format!("(i.is_uploader OR i.participant OR i.shared) AND {NOT_DEPARTED}"));
-
-/// A biblioteca `published` em SQL: `AccessFacts::listed_in(Published, published)`.
-///
-/// Escreve-se em SQL porque filtra ANTES de paginar; o teste
-/// `library_scopes_agree_with_access_facts` prova que os dois concordam com o
-/// domínio linha a linha.
-static LIBRARY_VISIBLE_PUBLISHED: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "i.published AND (i.is_uploader OR i.participant OR i.shared OR i.published_to_my_org) \
-         AND {NOT_DEPARTED}"
-    )
-});
-
-/// A gravação `id` com os factos de acesso de `user_id`. `None` = não existe.
-pub(crate) async fn load_item(
-    state: &AppState,
-    id: Uuid,
-    user_id: Uuid,
-) -> Result<Option<ItemRow>, ApiError> {
-    Ok(
-        sqlx::query_as::<_, ItemRow>(&format!("{} WHERE r.id = $2", *ITEM_SELECT))
-            .bind(user_id)
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?,
-    )
 }
 
 /// A gravação para quem a pode ver de alguma forma. Não existir e não chegar
 /// lá dão a MESMA resposta (`404`): não se confirma que existe.
-async fn seen_item(state: &AppState, id: Uuid, user_id: Uuid) -> Result<ItemRow, ApiError> {
-    match load_item(state, id, user_id).await? {
-        Some(row) if row.facts().can_see() => Ok(row),
-        _ => Err(ApiError::NotFound),
-    }
-}
-
-/// Como [`seen_item`], e além disso tem de a poder gerir (`403` se só a vê).
-async fn managed_item(state: &AppState, id: Uuid, user_id: Uuid) -> Result<ItemRow, ApiError> {
-    let row = seen_item(state, id, user_id).await?;
-    ensure_manager(row.facts().can_manage())?;
-    Ok(row)
+async fn seen_item(state: &AppState, id: Uuid, user_id: Uuid) -> Result<Entry, ApiError> {
+    Ok(recording_library::seen(&shelf(state), id, user_id).await?)
 }
 
 /// Como [`seen_item`], e além disso tem de a poder MOSTRAR A OUTREM (partilhas,
@@ -535,7 +241,7 @@ pub(crate) async fn owned_item(
     state: &AppState,
     id: Uuid,
     user_id: Uuid,
-) -> Result<ItemRow, ApiError> {
+) -> Result<Entry, ApiError> {
     let row = seen_item(state, id, user_id).await?;
     if row.facts().can_share() {
         return Ok(row);
@@ -971,31 +677,8 @@ pub async fn list(
     auth: AuthUser,
     Path(code): Path<String>,
 ) -> Result<Json<Vec<RecordingItem>>, ApiError> {
-    let room = room_by_code(&state, &code).await?;
-    if !is_participant(&state, room.id, auth.user_id).await? {
-        return Err(DomainError::forbidden("room.not_participant")
-            .with_message("só quem participou na sala")
-            .into());
-    }
-    let rows = sqlx::query_as::<_, ItemRow>(&format!(
-        "{} WHERE r.room_id = $2 ORDER BY r.created_at DESC, r.id DESC",
-        *ITEM_SELECT
-    ))
-    .bind(auth.user_id)
-    .bind(room.id)
-    .fetch_all(&state.db)
-    .await?;
-    // Ter estado na sala não chega: a lista só anuncia o que as rotas por id
-    // servem a quem pede (S3 — quem saiu da organização do dono já não chega
-    // à gravação, e passaria a ler aqui a descrição e as etiquetas dela).
-    // Filtra-se em Rust porque não há página; quem paginar esta rota passa o
-    // filtro para SQL, como `LIBRARY_VISIBLE_*`, senão as páginas encolhem.
-    Ok(Json(
-        rows.into_iter()
-            .filter(|row| row.facts().can_see())
-            .map(|row| row.into_item(None))
-            .collect(),
-    ))
+    let service = library_service(&state);
+    Ok(Json(service.in_room(auth.user_id, &code).await?))
 }
 
 /// O que a biblioteca tem além dos parâmetros uniformes de `search::SearchParams`.
@@ -1058,79 +741,9 @@ pub async fn library(
         let page = crate::search::list_recordings(&state, auth.user_id, scope, &params).await?;
         return Ok(Json(page).into_response());
     }
-    let visible: &str = match scope {
-        rules::LibraryScope::Mine => &LIBRARY_VISIBLE_MINE,
-        rules::LibraryScope::Published => &LIBRARY_VISIBLE_PUBLISHED,
-    };
-
-    // Um `q` vazio não filtra; um `q` só com pontuação é erro do cliente, não
-    // «tudo» nem «nada» em silêncio.
-    let tsquery = match params.q.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
-        None => None,
-        Some(text) => Some(rules::search_query(text).ok_or_else(|| {
-            DomainError::invalid(
-                "recording.invalid_query",
-                "a pesquisa tem de ter pelo menos uma letra ou dígito",
-            )
-            .with_field("q", "letras e dígitos")
-        })?),
-    };
-
-    // Duas instruções distintas (com e sem texto) em vez de `$2 IS NULL OR …`:
-    // um plano genérico com o OR deixava de usar o índice GIN.
-    let search = if tsquery.is_some() {
-        "r.search_vector @@ to_tsquery('dlx_search', $2)"
-    } else {
-        "$2::text IS NULL"
-    };
-    let rows: Vec<ItemRow> = sqlx::query_as(&format!(
-        "SELECT * FROM ({} WHERE {search}) i
-          WHERE {visible}
-          ORDER BY i.created_at DESC, i.id DESC",
-        *ITEM_SELECT,
-    ))
-    .bind(auth.user_id)
-    .bind(tsquery.as_deref())
-    .fetch_all(&state.db)
-    .await?;
-    let snippets = snippets_for(&state, &rows, tsquery.as_deref()).await?;
-    Ok(Json(LibraryResponse::List(
-        rows.into_iter()
-            .map(|r| {
-                let snippet = snippets.get(&r.id).cloned();
-                r.into_item(snippet)
-            })
-            .collect(),
-    ))
-    .into_response())
-}
-
-/// O excerto só para as linhas devolvidas: o `ts_headline` relê o texto
-/// inteiro, e fazê-lo antes do LIMIT seria por cada candidata.
-async fn snippets_for(
-    state: &AppState,
-    rows: &[ItemRow],
-    tsquery: Option<&str>,
-) -> Result<std::collections::HashMap<Uuid, String>, ApiError> {
-    let Some(tsq) = tsquery else {
-        return Ok(Default::default());
-    };
-    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
-    let found: Vec<(Uuid, String)> = sqlx::query_as(
-        r#"SELECT r.id, ts_headline('dlx_search',
-                    CASE WHEN to_tsvector('dlx_search', r.transcript) @@ q.q
-                         THEN r.transcript
-                         ELSE coalesce(r.title, '') || ' ' || r.filename END,
-                    q.q,
-                    'MaxFragments=1, MaxWords=18, MinWords=6, StartSel="«", StopSel="»"')
-             FROM recordings r, to_tsquery('dlx_search', $2) AS q(q)
-            WHERE r.id = ANY($1)"#,
-    )
-    .bind(&ids)
-    .bind(tsq)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(found.into_iter().collect())
+    let service = library_service(&state);
+    let items = service.all(auth.user_id, q.scope, params.q).await?;
+    Ok(Json(LibraryResponse::List(items)).into_response())
 }
 
 /// Uma gravação da biblioteca, para o leitor em página inteira.
@@ -1149,21 +762,16 @@ pub async fn details(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<RecordingItem>, ApiError> {
-    item_for(&state, id, auth.user_id).await.map(Json)
+    let service = library_service(&state);
+    Ok(Json(service.one(auth.user_id, id).await?))
 }
 
-// NOTA DE MERGE (integra-ui-template-rebuild): a versão original desta função
-// (lado `frontend/ui-template-rebuild`) fazia a sua própria consulta com
-// `item_select_sql()` e um predicado SQL próprio, um caminho de acesso PARALELO ao de
-// `seen_item`/`AccessFacts`. Reescrita para passar pela MESMA regra de acesso
-// que o resto do ficheiro usa (`seen_item` + `ItemRow::into_item`) em vez de
-// duplicar a verificação — ver a filosofia de resolução no relatório do merge.
 pub(crate) async fn item_for(
     state: &AppState,
     id: Uuid,
     viewer: Uuid,
 ) -> Result<RecordingItem, ApiError> {
-    Ok(seen_item(state, id, viewer).await?.into_item(None))
+    Ok(library_service(state).one(viewer, id).await?)
 }
 
 /// `?dl=1` pede o ficheiro para DESCARREGAR (attachment); sem isso, é para
@@ -1656,28 +1264,8 @@ pub async fn get_metadata(
     auth: AuthUser,
     Path(id): Path<Uuid>,
 ) -> Result<Json<RecordingItem>, ApiError> {
-    Ok(Json(
-        seen_item(&state, id, auth.user_id).await?.into_item(None),
-    ))
-}
-
-/// `deny_unknown_fields`: um cliente que ainda mande `title` ou `category` (o
-/// contrato antigo) recebe `400` em vez de um `200` que não alterou nada. Um
-/// campo que o cliente escreve e o sistema ignora é pior do que um campo que
-/// não existe (R184).
-#[derive(Deserialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-#[schema(as = RecordingUpdateReq)]
-pub struct UpdateRecordingReq {
-    /// Nome de apresentação, 1-200 caracteres, uma linha. É também o nome com
-    /// que o ficheiro se descarrega.
-    pub filename: Option<String>,
-    /// Até 8000 caracteres. `""` apaga a descrição.
-    pub description: Option<String>,
-    /// Etiquetas: minúsculas, sem `#` nem vírgulas, até 20. Substitui a lista.
-    pub tags: Option<Vec<String>>,
-    /// `meeting` | `training` | `broadcast` | `hybrid`.
-    pub kind: Option<String>,
+    let service = library_service(&state);
+    Ok(Json(service.one(auth.user_id, id).await?))
 }
 
 /// Altera nome, descrição, etiquetas e tipo. Só o dono ou um admin activo da
@@ -1701,46 +1289,8 @@ pub async fn update(
     Path(id): Path<Uuid>,
     Json(req): Json<UpdateRecordingReq>,
 ) -> Result<Json<RecordingItem>, ApiError> {
-    managed_item(&state, id, auth.user_id).await?;
-    // Valida tudo ANTES de escrever (sem escritas parciais).
-    let filename = req
-        .filename
-        .as_deref()
-        .map(rules::validate_filename)
-        .transpose()?;
-    let description = req
-        .description
-        .as_deref()
-        .map(rules::validate_description)
-        .transpose()?;
-    let tags = req.tags.as_deref().map(rules::normalize_tags).transpose()?;
-    let kind = req.kind.as_deref().map(rules::Kind::parse).transpose()?;
-    sqlx::query(
-        "UPDATE recordings
-            SET filename = COALESCE($2, filename),
-                description = COALESCE($3, description),
-                tags = COALESCE($4, tags),
-                kind = COALESCE($5, kind)
-          WHERE id = $1",
-    )
-    .bind(id)
-    .bind(filename)
-    .bind(description)
-    .bind(tags)
-    .bind(kind.map(|k| k.as_str()))
-    .execute(&state.db)
-    .await?;
-    crate::audit::log(
-        &state.db,
-        None,
-        auth.user_id,
-        "recording.updated",
-        &id.to_string(),
-    )
-    .await;
-    Ok(Json(
-        seen_item(&state, id, auth.user_id).await?.into_item(None),
-    ))
+    let service = library_service(&state);
+    Ok(Json(service.update(auth.user_id, id, req).await?))
 }
 
 // ---------- Capítulos (G5) ----------
@@ -1768,8 +1318,7 @@ struct Gate<'a>(&'a AppState);
 #[async_trait::async_trait]
 impl RecordingAccess for Gate<'_> {
     async fn seen(&self, recording_id: Uuid, viewer: Uuid) -> Result<Option<Seen>, DomainError> {
-        let row = load_item(self.0, recording_id, viewer).await;
-        let row = row.map_err(crate::sessions::to_domain)?;
+        let row = shelf(self.0).find(recording_id, viewer).await?;
         Ok(row.filter(|r| r.facts().can_see()).map(|r| Seen {
             duration_ms: r.duration_ms,
             can_manage: r.facts().can_manage(),
@@ -2090,21 +1639,7 @@ pub(crate) async fn library_items_by_ids(
     scope: rules::LibraryScope,
     ids: &[Uuid],
 ) -> Result<Vec<RecordingItem>, ApiError> {
-    let rows: Vec<ItemRow> = sqlx::query_as(&format!("{} WHERE r.id = ANY($2)", *ITEM_SELECT))
-        .bind(user_id)
-        .bind(ids)
-        .fetch_all(&state.db)
-        .await?;
-    let mut by_id: std::collections::HashMap<Uuid, ItemRow> = rows
-        .into_iter()
-        .filter(|r| r.facts().listed_in(scope, r.published))
-        .map(|r| (r.id, r))
-        .collect();
-    Ok(ids
-        .iter()
-        .filter_map(|id| by_id.remove(id))
-        .map(|r| r.into_item(None))
-        .collect())
+    Ok(recording_library::pick(&shelf(state), user_id, scope, ids).await?)
 }
 
 // ===== Gravação ISO: as pistas por fonte (ADR-0014 §2.3) =====

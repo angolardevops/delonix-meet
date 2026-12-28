@@ -3,6 +3,7 @@
 //! padrão Seiva (ver `docs/padrao-seiva-no-delonix-meet.md`).
 
 pub mod live_page;
+pub mod recording_library;
 pub mod recording_notes;
 pub mod recording_public_link;
 pub mod recording_sharing;
