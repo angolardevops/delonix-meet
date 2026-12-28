@@ -39,7 +39,7 @@ use crate::{auth::AuthUser, error::ApiError, AppState};
 
 pub use delonix_meet_domain::identity::session::AuthMethod;
 
-struct Closer<'a>(&'a AppState);
+pub(crate) struct Closer<'a>(&'a AppState);
 
 #[async_trait::async_trait]
 impl rules::ConnectionCloser for Closer<'_> {
@@ -96,7 +96,9 @@ impl rules::IdentityProofs for Proofs<'_> {
     }
 }
 
-fn service(state: &AppState) -> SessionService<PgSessions, Closer<'_>, AuditTrail> {
+pub(crate) type Service<'a> = SessionService<PgSessions, Closer<'a>, AuditTrail>;
+
+pub(crate) fn service(state: &AppState) -> Service<'_> {
     SessionService {
         repository: PgSessions::new(state.db.clone()),
         connections: Closer(state),

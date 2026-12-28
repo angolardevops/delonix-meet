@@ -13,5 +13,6 @@ pub mod password_recovery;
 pub mod profile;
 pub mod registration;
 pub mod session;
+pub mod session_tokens;
 pub mod tour;
 pub mod validation;

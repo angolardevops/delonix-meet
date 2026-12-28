@@ -4,13 +4,19 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
+use delonix_meet_application::session_tokens::SessionTokenService;
+use delonix_meet_core::DomainError;
+use delonix_meet_domain::identity::session_tokens::AccessTokenSigner;
+use delonix_meet_facade::session_tokens::{Device, IssuedTokens, SessionTokens};
+use delonix_meet_store::identity::{session::PgSessions, session_tokens::PgRefreshTokens};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::seiva_ports::AuditTrail;
 use crate::{error::ApiError, AppState};
 
 // ---------- JWT ----------
@@ -175,14 +181,9 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
 
 // ---------- Refresh tokens ----------
 
-pub fn new_refresh_token() -> (String, String) {
-    let token = delonix_meet_core::crypto::random_hex(32);
-    (token.clone(), hash_refresh_token(&token))
-}
-
-pub fn hash_refresh_token(token: &str) -> String {
-    delonix_meet_core::crypto::sha256_hex(token)
-}
+pub(crate) use delonix_meet_domain::identity::session_tokens::hash_refresh_token;
+#[cfg(test)]
+use delonix_meet_domain::identity::session_tokens::new_refresh_token;
 
 // ---------- Extractor ----------
 
@@ -333,47 +334,55 @@ fn read_refresh_cookie(headers: &HeaderMap) -> Option<String> {
     })
 }
 
-/// Identidade de uma sessão de conta, vista em "A minha conta" ➜ sessões
-/// activas. O refresh token roda a cada renovação (linha nova, `token_hash`
-/// diferente), mas `id`/`started_at` nascem uma vez no login e viajam para
-/// cada linha seguinte — é o que deixa a sessão "o portátil de casa"
-/// reconhecível ao longo do tempo, em vez de desaparecer a cada refresh.
+/// De onde vem uma entrada, e como a identidade foi provada.
 pub(crate) struct SessionMeta {
-    id: Uuid,
-    started_at: DateTime<Utc>,
-    user_agent: Option<String>,
-    ip: Option<String>,
-    /// Como a sessão foi aberta. `None` num refresh: a sessão já existe e o
-    /// método dela não muda (uma sessão anterior à 0078 nasce `legacy`).
-    method: Option<crate::sessions::AuthMethod>,
+    method: crate::sessions::AuthMethod,
+    device: Device,
 }
 
 impl SessionMeta {
-    /// Sessão nova (login/registo/SSO): id e início gerados agora.
     pub(crate) fn fresh(
         headers: &HeaderMap,
         ip: String,
         method: crate::sessions::AuthMethod,
     ) -> Self {
         Self {
-            id: Uuid::new_v4(),
-            started_at: Utc::now(),
-            user_agent: request_user_agent(headers),
-            ip: Some(ip),
-            method: Some(method),
+            method,
+            device: device(headers, ip),
         }
     }
+}
 
-    /// Continuação de uma sessão existente (refresh): mantém id/início,
-    /// actualiza o agente/IP para reflectir o pedido actual.
-    fn continued(id: Uuid, started_at: DateTime<Utc>, headers: &HeaderMap, ip: String) -> Self {
-        Self {
-            id,
-            started_at,
-            user_agent: request_user_agent(headers),
-            ip: Some(ip),
-            method: None,
-        }
+fn device(headers: &HeaderMap, ip: String) -> Device {
+    Device {
+        user_agent: request_user_agent(headers),
+        ip: Some(ip),
+    }
+}
+
+struct Signer<'a>(&'a AppState);
+
+impl AccessTokenSigner for Signer<'_> {
+    fn sign(&self, user_id: Uuid, session_id: Uuid) -> Result<String, DomainError> {
+        access_token(self.0, user_id, session_id)
+            .map_err(|e| DomainError::internal(format!("{e:?}")))
+    }
+}
+
+type TokenService<'a> = SessionTokenService<
+    PgRefreshTokens,
+    Signer<'a>,
+    PgSessions,
+    crate::sessions::Closer<'a>,
+    AuditTrail,
+>;
+
+fn tokens(state: &AppState) -> TokenService<'_> {
+    SessionTokenService {
+        tokens: PgRefreshTokens::new(state.db.clone()),
+        signer: Signer(state),
+        sessions: crate::sessions::service(state),
+        refresh_ttl: chrono::Duration::seconds(state.config.refresh_ttl_secs),
     }
 }
 
@@ -384,61 +393,25 @@ fn request_user_agent(headers: &HeaderMap) -> Option<String> {
         .map(|s| s.chars().take(300).collect())
 }
 
-/// Abre uma SESSÃO nova (login) e emite o primeiro par de tokens dela. É a
-/// porta dos logins que vivem fora deste módulo (chave de acesso).
+/// Abre uma SESSÃO nova e emite o primeiro par de tokens dela. É por aqui que
+/// passam todas as entradas com sucesso.
 pub(crate) async fn open_session(
     state: &AppState,
     user: crate::users::UserPublic,
     session: SessionMeta,
 ) -> Result<TokenPair, ApiError> {
-    issue_tokens(state, user, session).await
+    let issued = tokens(state)
+        .open(user.id, session.method, session.device)
+        .await?;
+    Ok(token_pair(issued, user))
 }
 
-async fn issue_tokens(
-    state: &AppState,
-    user: crate::users::UserPublic,
-    session: SessionMeta,
-) -> Result<TokenPair, ApiError> {
-    // O estado da sessão (`user_sessions`, 0078) nasce no login e é tocado em
-    // cada refresh; o access token leva o id dela.
-    crate::sessions::upsert(
-        state,
-        session.id,
-        user.id,
-        session.method,
-        session.user_agent.as_deref().unwrap_or(""),
-        session.ip.as_deref().unwrap_or(""),
-        session.started_at,
-    )
-    .await?;
-    let access = access_token(state, user.id, session.id)?;
-    // Último acesso (ADR-0008 §7): escrito aqui, num só sítio, porque todas as
-    // entradas com sucesso emitem tokens por esta função.
-    let _ = sqlx::query("UPDATE users SET last_access_at = now() WHERE id = $1")
-        .bind(user.id)
-        .execute(&state.db)
-        .await;
-    let (refresh, refresh_hash) = new_refresh_token();
-    let expires = Utc::now() + chrono::Duration::seconds(state.config.refresh_ttl_secs);
-    sqlx::query(
-        "INSERT INTO refresh_tokens
-            (token_hash, user_id, expires_at, session_id, session_started_at, user_agent, ip_address)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)",
-    )
-    .bind(&refresh_hash)
-    .bind(user.id)
-    .bind(expires)
-    .bind(session.id)
-    .bind(session.started_at)
-    .bind(&session.user_agent)
-    .bind(&session.ip)
-    .execute(&state.db)
-    .await?;
-    Ok(TokenPair {
-        access_token: access,
-        refresh_token: refresh,
+fn token_pair(issued: IssuedTokens, user: crate::users::UserPublic) -> TokenPair {
+    TokenPair {
+        access_token: issued.access_token,
+        refresh_token: issued.refresh_token,
         user,
-    })
+    }
 }
 
 /// Documentação OpenAPI das rotas deste módulo (`openapi.rs` junta-as).
@@ -593,7 +566,7 @@ pub async fn register(
     // entrada e o email não foi verificado — com o registo aberto numa
     // instalação de organização única, um desconhecido ficava com uma conta SIP.
     let session = SessionMeta::fresh(&headers, ip, crate::sessions::AuthMethod::Password);
-    Ok(auth_ok(&state, issue_tokens(&state, user, session).await?))
+    Ok(auth_ok(&state, open_session(&state, user, session).await?))
 }
 
 /// O que a política de registo precisa de saber sobre a instalação.
@@ -699,7 +672,7 @@ pub async fn login(
         if let Some(user) = crate::odoo_sso::try_first_login(&state, &email, &req.password).await {
             crate::audit::log(&state.db, None, user.id, "auth.login_odoo", &user.email).await;
             let session = SessionMeta::fresh(&headers, ip, crate::sessions::AuthMethod::Odoo);
-            return Ok(auth_ok(&state, issue_tokens(&state, user, session).await?));
+            return Ok(auth_ok(&state, open_session(&state, user, session).await?));
         }
         let _ = verify_password(&req.password, DUMMY);
         return Err(ApiError::Unauthorized);
@@ -738,7 +711,7 @@ pub async fn login(
         }
         crate::audit::log(&state.db, None, user.id, "auth.login", &user.email).await;
         let session = SessionMeta::fresh(&headers, ip, crate::sessions::AuthMethod::Password);
-        Ok(auth_ok(&state, issue_tokens(&state, user, session).await?))
+        Ok(auth_ok(&state, open_session(&state, user, session).await?))
     } else {
         Err(ApiError::Unauthorized)
     }
@@ -907,7 +880,7 @@ pub async fn mfa_login(
     let user = crate::users::fetch_public(&state.db, user_id).await?;
     crate::audit::log(&state.db, None, user.id, "auth.login_mfa", &user.email).await;
     let session = SessionMeta::fresh(&headers, ip, crate::sessions::AuthMethod::Mfa);
-    Ok(auth_ok(&state, issue_tokens(&state, user, session).await?))
+    Ok(auth_ok(&state, open_session(&state, user, session).await?))
 }
 
 /// Roda a sessão: consome o refresh token do cookie `dlx_refresh` (revoga-o)
@@ -930,37 +903,11 @@ pub async fn refresh(
 ) -> Result<Response, ApiError> {
     let ip = crate::rate_limit::client_ip(&headers, addr.ip(), state.config.trusted_proxy_hops);
     // O refresh token vem do cookie HttpOnly (não do corpo — imune a XSS).
-    let token = read_refresh_cookie(&headers).ok_or(ApiError::Unauthorized)?;
-    let hash = hash_refresh_token(&token);
-    // A sessão do token tem de estar activa: terminar uma sessão revoga os
-    // tokens dela, e esta junção é a segunda barreira.
-    let row: Option<(Uuid, Uuid, DateTime<Utc>)> = sqlx::query_as(
-        "SELECT t.user_id, t.session_id, t.session_started_at FROM refresh_tokens t
-           LEFT JOIN user_sessions s ON s.id = t.session_id
-         WHERE t.token_hash = $1 AND NOT t.revoked AND t.expires_at > now()
-           AND s.revoked_at IS NULL",
-    )
-    .bind(&hash)
-    .fetch_optional(&state.db)
-    .await?;
-    let (user_id, session_id, session_started_at) = row.ok_or(ApiError::Unauthorized)?;
-
-    // Rotate: revoke the used token, issue a fresh pair. Condicional: dois
-    // refresh simultâneos com o mesmo token — só um roda.
-    let rotated = sqlx::query(
-        "UPDATE refresh_tokens SET revoked = TRUE WHERE token_hash = $1 AND NOT revoked",
-    )
-    .bind(&hash)
-    .execute(&state.db)
-    .await?
-    .rows_affected();
-    if rotated == 0 {
-        return Err(ApiError::Unauthorized);
-    }
-
-    let user = crate::users::fetch_public(&state.db, user_id).await?;
-    let session = SessionMeta::continued(session_id, session_started_at, &headers, ip);
-    Ok(auth_ok(&state, issue_tokens(&state, user, session).await?))
+    let service = tokens(&state);
+    let session = service.spend(read_refresh_cookie(&headers)).await?;
+    let user = crate::users::fetch_public(&state.db, session.user_id).await?;
+    let issued = service.renew(session, device(&headers, ip)).await?;
+    Ok(auth_ok(&state, token_pair(issued, user)))
 }
 
 /// Termina a sessão: revoga o refresh token (se presente) e limpa o cookie.
@@ -978,21 +925,9 @@ pub async fn logout(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    if let Some(token) = read_refresh_cookie(&headers) {
-        let hash = hash_refresh_token(&token);
-        // Sair termina a SESSÃO do token (e os WebSockets dela), não só o token.
-        let owner: Option<(Uuid, Uuid)> = sqlx::query_as(
-            "UPDATE refresh_tokens SET revoked = TRUE WHERE token_hash = $1
-             RETURNING user_id, session_id",
-        )
-        .bind(&hash)
-        .fetch_optional(&state.db)
-        .await
-        .unwrap_or(None);
-        if let Some((user_id, sid)) = owner {
-            let _ = crate::sessions::revoke(&state, user_id, sid, "logout").await;
-        }
-    }
+    tokens(&state)
+        .sign_out(read_refresh_cookie(&headers))
+        .await?;
     let clear = refresh_cookie("", state.config.cookie_secure, 0);
     Ok((
         axum::http::StatusCode::NO_CONTENT,
@@ -1792,7 +1727,7 @@ async fn sso_callback_inner(
 
     // Emitir tokens nativos do Delonix e redirecionar para o frontend.
     let session = SessionMeta::fresh(&headers, ip, crate::sessions::AuthMethod::Sso);
-    let pair = issue_tokens(&state, user, session).await?;
+    let pair = open_session(&state, user, session).await?;
     let cookie = refresh_cookie(
         &pair.refresh_token,
         state.config.cookie_secure,
