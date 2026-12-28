@@ -29,6 +29,7 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
+use delonix_meet_application::segregation::SegregationService;
 use delonix_meet_core::{
     page::{Page, PageRequest},
     DomainError,
@@ -37,12 +38,21 @@ use delonix_meet_domain::identity::authorization::{
     self as authz, Capability, CapabilityValue, Decision, ProposedRole, ResourceScope, RoleDef,
     RoleLimits, RoleScope, RoleSet, Subject, SystemRole,
 };
+use delonix_meet_domain::identity::segregation::{self as rules, SegregationRepository};
+use delonix_meet_facade::segregation::{
+    RiskAcceptance, RiskAcceptanceReq, SegregationOfDuties, SodRule, SodRulePage, SodRuleReq,
+    SodViolation, SodViolationPage, SodViolationQuery, UpdateSodRuleReq,
+};
+use delonix_meet_facade::Caller;
+use delonix_meet_store::identity::segregation::PgSegregation;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, AppState};
+use crate::{
+    auth::AuthUser, error::ApiError, seiva_ports::AuditTrail, sessions::to_domain, AppState,
+};
 
 // ---------------------------------------------------------------------------
 //  Store
@@ -764,23 +774,23 @@ async fn sod_warnings(
     set: &RoleSet,
     role_id: Uuid,
 ) -> Result<Vec<SodWarning>, ApiError> {
-    let rules = load_sod_rules(&state.db, org_id).await?;
-    Ok(rules
+    let stored = PgSegregation::new(state.db.clone()).all(org_id).await?;
+    Ok(stored
         .into_iter()
-        .filter(|(rule, _)| {
+        .filter(|rule| {
             authz::violates(
                 set,
                 Subject {
                     role_id,
                     department_id: None,
                 },
-                rule,
+                &rule.policy(),
             )
         })
-        .map(|(rule, name)| SodWarning {
+        .map(|rule| SodWarning {
             code: "sod.role_grants_combination",
             rule_id: rule.id,
-            rule_name: name,
+            rule_name: rule.name,
         })
         .collect())
 }
@@ -1982,159 +1992,47 @@ pub(crate) async fn assign_role_as(
 //  Segregação de funções
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct SodRule {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    pub name: String,
-    pub description: String,
-    pub capabilities: Vec<String>,
-    pub exempt_role_ids: Vec<Uuid>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
+/// Os papéis e as pessoas, onde já viviam.
+struct Organization(Arc<AppState>);
 
-const SOD_COLUMNS: &str =
-    "id, org_id, name, description, capabilities, exempt_role_ids, created_at, updated_at";
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct SodRulePage {
-    pub items: Vec<SodRule>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct SodRuleReq {
-    pub name: String,
-    #[serde(default)]
-    pub description: String,
-    /// ≥ 2 códigos do catálogo.
-    pub capabilities: Vec<String>,
-    /// Papéis isentos; ausente = o Proprietário.
-    #[serde(default)]
-    pub exempt_role_ids: Option<Vec<Uuid>>,
-}
-
-#[derive(Deserialize, Default, utoipa::ToSchema)]
-pub struct UpdateSodRuleReq {
-    pub name: Option<String>,
-    pub description: Option<String>,
-    pub capabilities: Option<Vec<String>>,
-    pub exempt_role_ids: Option<Vec<Uuid>>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct RiskAcceptance {
-    pub rule_id: Uuid,
-    pub user_id: Uuid,
-    pub role_id: Uuid,
-    pub justification: String,
-    pub accepted_by: Option<Uuid>,
-    pub accepted_by_name: Option<String>,
-    pub accepted_at: DateTime<Utc>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct SodViolation {
-    pub rule_id: Uuid,
-    pub rule_name: String,
-    pub user_id: Uuid,
-    pub username: String,
-    pub email: String,
-    pub role_id: Uuid,
-    pub role_name: String,
-    /// Aceitação válida (a pessoa tem o mesmo papel de quando foi aceite).
-    pub accepted: Option<RiskAcceptance>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct SodViolationPage {
-    pub items: Vec<SodViolation>,
-    pub total: usize,
-    pub unaccepted: usize,
-}
-
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct SodViolationQuery {
-    pub rule_id: Option<Uuid>,
-    /// Só pessoas com este papel («Ver as três»).
-    pub role_id: Option<Uuid>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct RiskAcceptanceReq {
-    pub user_id: Uuid,
-    /// Obrigatória, ≥ 10 caracteres.
-    pub justification: String,
-}
-
-async fn load_sod_rules(
-    db: &sqlx::PgPool,
-    org_id: Uuid,
-) -> Result<Vec<(authz::SodRule, String)>, ApiError> {
-    let rows: Vec<SodRule> = sqlx::query_as(&format!(
-        "SELECT {SOD_COLUMNS} FROM sod_rules WHERE org_id = $1 ORDER BY lower(name), id"
-    ))
-    .bind(org_id)
-    .fetch_all(db)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| {
-            (
-                authz::SodRule {
-                    id: r.id,
-                    capabilities: r
-                        .capabilities
-                        .iter()
-                        .filter_map(|c| Capability::parse(c).ok())
-                        .collect(),
-                    exempt_roles: r.exempt_role_ids.into_iter().collect(),
-                },
-                r.name,
-            )
-        })
-        .collect())
-}
-
-fn parse_caps(raw: &[String]) -> Result<BTreeSet<Capability>, ApiError> {
-    let caps = raw
-        .iter()
-        .map(|c| Capability::parse(c))
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    authz::validate_sod_rule(&caps)?;
-    Ok(caps)
-}
-
-async fn check_exempt(state: &AppState, org_id: Uuid, ids: &[Uuid]) -> Result<(), ApiError> {
-    let n: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM org_roles WHERE org_id = $1 AND id = ANY($2)")
-            .bind(org_id)
-            .bind(ids)
-            .fetch_one(&state.db)
-            .await?;
-    if n as usize != ids.iter().collect::<BTreeSet<_>>().len() {
-        return Err(DomainError::invalid(
-            "sod.unknown_role",
-            "um papel isento não é desta organização",
-        )
-        .with_field("exempt_role_ids", "ids de papéis desta org")
-        .into());
+#[async_trait::async_trait]
+impl rules::RolesAndPeople for Organization {
+    async fn roles(&self, org_id: Uuid) -> Result<RoleSet, DomainError> {
+        let loaded = load_role_set_db(&self.0, org_id).await;
+        Ok(loaded.map_err(to_domain)?.0)
     }
-    Ok(())
+
+    async fn people(
+        &self,
+        org_id: Uuid,
+        role_id: Option<Uuid>,
+    ) -> Result<Vec<rules::Person>, DomainError> {
+        let found = crate::org::active_member_subjects(&self.0.db, org_id, role_id).await;
+        let person = |(user_id, username, email, role_id, department_id)| rules::Person {
+            user_id,
+            username,
+            email,
+            role_id,
+            department_id,
+        };
+        Ok(found.map_err(to_domain)?.into_iter().map(person).collect())
+    }
 }
 
-async fn get_sod(state: &AppState, org_id: Uuid, id: Uuid) -> Result<SodRule, ApiError> {
-    sqlx::query_as::<_, SodRule>(&format!(
-        "SELECT {SOD_COLUMNS} FROM sod_rules WHERE org_id = $1 AND id = $2"
-    ))
-    .bind(org_id)
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| DomainError::not_found("sod.not_found").into())
+fn segregation(
+    state: &Arc<AppState>,
+) -> SegregationService<PgSegregation, Organization, AuditTrail> {
+    SegregationService {
+        repository: PgSegregation::new(state.db.clone()),
+        organization: Organization(state.clone()),
+        audit: AuditTrail::new(state.db.clone()),
+    }
+}
+
+/// Quem gere os papéis desta organização.
+async fn roles_manager(state: &AppState, org_id: Uuid, user: Uuid) -> Result<Caller, ApiError> {
+    require_roles(state, org_id, user).await?;
+    Ok(Caller::verified(user, org_id))
 }
 
 /// Regras de segregação de funções.
@@ -2151,32 +2049,12 @@ pub async fn list_sod_rules(
     Path(org_id): Path<Uuid>,
     Query(q): Query<PageQuery>,
 ) -> Result<Json<SodRulePage>, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
     let page = PageRequest {
         page_size: q.page_size,
         page_token: q.page_token,
     };
-    let size = page.size();
-    let cursor: Option<NameCursor> = page.cursor()?;
-    let rows: Vec<SodRule> = sqlx::query_as(&format!(
-        "SELECT {SOD_COLUMNS} FROM sod_rules
-          WHERE org_id = $1 AND ($2::text IS NULL OR (lower(name), id) > ($2, $3))
-          ORDER BY lower(name), id LIMIT $4"
-    ))
-    .bind(org_id)
-    .bind(cursor.as_ref().map(|c| c.name.clone()))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let p = Page::from_overfetch(rows, size, |r| NameCursor {
-        name: r.name.to_lowercase(),
-        id: r.id,
-    });
-    Ok(Json(SodRulePage {
-        items: p.items,
-        next_page_token: p.next_page_token,
-    }))
+    Ok(Json(segregation(&state).list(&caller, page).await?))
 }
 
 /// Cria uma regra.
@@ -2196,65 +2074,15 @@ pub async fn create_sod_rule(
     Path(org_id): Path<Uuid>,
     Json(req): Json<SodRuleReq>,
 ) -> Result<Response, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
-    let name = sod_name(&req.name)?;
-    let caps = parse_caps(&req.capabilities)?;
-    let exempt = match req.exempt_role_ids {
-        Some(v) => v,
-        None => vec![
-            sqlx::query_scalar(
-                "SELECT id FROM org_roles WHERE org_id = $1 AND system_key = 'owner'",
-            )
-            .bind(org_id)
-            .fetch_one(&state.db)
-            .await?,
-        ],
-    };
-    check_exempt(&state, org_id, &exempt).await?;
-    let caps: Vec<String> = caps.iter().map(|c| c.as_str().to_string()).collect();
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO sod_rules (org_id, name, description, capabilities, exempt_role_ids, created_by)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
-    )
-    .bind(org_id)
-    .bind(&name)
-    .bind(req.description.trim())
-    .bind(&caps)
-    .bind(&exempt)
-    .bind(auth.user_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| {
-        if unique_violation(&e) {
-            DomainError::conflict("sod.duplicate_name", "já existe uma regra com esse nome").into()
-        } else {
-            ApiError::from(e)
-        }
-    })?;
-    crate::audit::log(&state.db, Some(org_id), auth.user_id, "sod.rule_created",
-        &audit_json(serde_json::json!({"rule_id": id, "name": name, "capabilities": caps, "exempt_role_ids": exempt}))).await;
-    let rule = get_sod(&state, org_id, id).await?;
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
+    let rule = segregation(&state).create(&caller, req).await?;
+    let location = format!("/api/orgs/{org_id}/sod-rules/{}", rule.id);
     Ok((
         StatusCode::CREATED,
-        [(
-            header::LOCATION,
-            format!("/api/orgs/{org_id}/sod-rules/{id}"),
-        )],
+        [(header::LOCATION, location)],
         Json(rule),
     )
         .into_response())
-}
-
-fn sod_name(raw: &str) -> Result<String, ApiError> {
-    let n = raw.trim();
-    if n.is_empty() || n.chars().count() > 80 {
-        return Err(
-            DomainError::invalid("sod.invalid_name", "nome com 1–80 caracteres")
-                .with_field("name", "1–80")
-                .into(),
-        );
-    }
-    Ok(n.to_string())
 }
 
 /// Uma regra.
@@ -2270,8 +2098,8 @@ pub async fn get_sod_rule(
     auth: AuthUser,
     Path((org_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<SodRule>, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
-    Ok(Json(get_sod(&state, org_id, id).await?))
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(segregation(&state).get(&caller, id).await?))
 }
 
 /// Altera uma regra.
@@ -2290,45 +2118,8 @@ pub async fn update_sod_rule(
     Path((org_id, id)): Path<(Uuid, Uuid)>,
     Json(req): Json<UpdateSodRuleReq>,
 ) -> Result<Json<SodRule>, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
-    let before = get_sod(&state, org_id, id).await?;
-    let name = req.name.as_deref().map(sod_name).transpose()?;
-    let caps = req
-        .capabilities
-        .as_deref()
-        .map(parse_caps)
-        .transpose()?
-        .map(|c| c.iter().map(|x| x.as_str().to_string()).collect::<Vec<_>>());
-    if let Some(ex) = &req.exempt_role_ids {
-        check_exempt(&state, org_id, ex).await?;
-    }
-    sqlx::query(
-        "UPDATE sod_rules SET name = COALESCE($3, name), description = COALESCE($4, description),
-                capabilities = COALESCE($5, capabilities), exempt_role_ids = COALESCE($6, exempt_role_ids),
-                updated_at = now()
-          WHERE org_id = $1 AND id = $2",
-    )
-    .bind(org_id)
-    .bind(id)
-    .bind(name)
-    .bind(req.description.as_deref().map(str::trim))
-    .bind(caps)
-    .bind(req.exempt_role_ids)
-    .execute(&state.db)
-    .await
-    .map_err(|e| {
-        if unique_violation(&e) {
-            DomainError::conflict("sod.duplicate_name", "já existe uma regra com esse nome").into()
-        } else {
-            ApiError::from(e)
-        }
-    })?;
-    let after = get_sod(&state, org_id, id).await?;
-    crate::audit::log(&state.db, Some(org_id), auth.user_id, "sod.rule_updated",
-        &audit_json(serde_json::json!({"rule_id": id,
-            "before": {"name": before.name, "capabilities": before.capabilities, "exempt_role_ids": before.exempt_role_ids},
-            "after": {"name": after.name, "capabilities": after.capabilities, "exempt_role_ids": after.exempt_role_ids}}))).await;
-    Ok(Json(after))
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(segregation(&state).update(&caller, id, req).await?))
 }
 
 /// Apaga uma regra (e as aceitações de risco dela).
@@ -2344,87 +2135,9 @@ pub async fn delete_sod_rule(
     auth: AuthUser,
     Path((org_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
-    let before = get_sod(&state, org_id, id).await?;
-    sqlx::query("DELETE FROM sod_rules WHERE org_id = $1 AND id = $2")
-        .bind(org_id)
-        .bind(id)
-        .execute(&state.db)
-        .await?;
-    crate::audit::log(&state.db, Some(org_id), auth.user_id, "sod.rule_deleted",
-        &audit_json(serde_json::json!({"rule_id": id, "name": before.name, "capabilities": before.capabilities}))).await;
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
+    segregation(&state).delete(&caller, id).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-#[derive(sqlx::FromRow)]
-struct AcceptanceRow {
-    rule_id: Uuid,
-    user_id: Uuid,
-    role_id: Uuid,
-    justification: String,
-    accepted_by: Option<Uuid>,
-    accepted_by_name: Option<String>,
-    accepted_at: DateTime<Utc>,
-}
-
-async fn compute_violations(
-    state: &AppState,
-    org_id: Uuid,
-    q: &SodViolationQuery,
-) -> Result<Vec<SodViolation>, ApiError> {
-    let (set, _) = load_role_set_db(state, org_id).await?;
-    let rules = load_sod_rules(&state.db, org_id).await?;
-    let people = crate::org::active_member_subjects(&state.db, org_id, q.role_id).await?;
-    let acceptances: Vec<AcceptanceRow> = sqlx::query_as(
-        "SELECT a.rule_id, a.user_id, a.role_id, a.justification, a.accepted_by, u.username AS accepted_by_name, a.accepted_at
-           FROM sod_risk_acceptances a JOIN sod_rules r ON r.id = a.rule_id
-      LEFT JOIN users u ON u.id = a.accepted_by
-          WHERE r.org_id = $1",
-    )
-    .bind(org_id)
-    .fetch_all(&state.db)
-    .await?;
-    let mut out = Vec::new();
-    for (rule, rule_name) in &rules {
-        if q.rule_id.is_some_and(|r| r != rule.id) {
-            continue;
-        }
-        for (user_id, username, email, role_id, dept) in &people {
-            let subject = Subject {
-                role_id: *role_id,
-                department_id: *dept,
-            };
-            if !authz::violates(&set, subject, rule) {
-                continue;
-            }
-            let accepted = acceptances
-                .iter()
-                .find(|a| a.rule_id == rule.id && a.user_id == *user_id && a.role_id == *role_id)
-                .map(|a| RiskAcceptance {
-                    rule_id: a.rule_id,
-                    user_id: a.user_id,
-                    role_id: a.role_id,
-                    justification: a.justification.clone(),
-                    accepted_by: a.accepted_by,
-                    accepted_by_name: a.accepted_by_name.clone(),
-                    accepted_at: a.accepted_at,
-                });
-            out.push(SodViolation {
-                rule_id: rule.id,
-                rule_name: rule_name.clone(),
-                user_id: *user_id,
-                username: username.clone(),
-                email: email.clone(),
-                role_id: *role_id,
-                role_name: set
-                    .get(*role_id)
-                    .map(|r| r.name.clone())
-                    .unwrap_or_default(),
-                accepted,
-            });
-        }
-    }
-    Ok(out)
 }
 
 /// Pessoas activas que violam as regras (com as aceitações de risco válidas).
@@ -2441,14 +2154,8 @@ pub async fn sod_violations(
     Path(org_id): Path<Uuid>,
     Query(q): Query<SodViolationQuery>,
 ) -> Result<Json<SodViolationPage>, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
-    let items = compute_violations(&state, org_id, &q).await?;
-    let unaccepted = items.iter().filter(|v| v.accepted.is_none()).count();
-    Ok(Json(SodViolationPage {
-        total: items.len(),
-        unaccepted,
-        items,
-    }))
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(segregation(&state).violations(&caller, q).await?))
 }
 
 /// «Aceitar risco» para uma pessoa que viola a regra, com justificação auditada.
@@ -2469,72 +2176,11 @@ pub async fn accept_risk(
     Path((org_id, rule_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<RiskAcceptanceReq>,
 ) -> Result<Response, ApiError> {
-    require_roles(&state, org_id, auth.user_id).await?;
-    get_sod(&state, org_id, rule_id).await?;
-    let justification = req.justification.trim().to_string();
-    if justification.chars().count() < 10 {
-        return Err(DomainError::invalid(
-            "sod.justification_required",
-            "a justificação tem pelo menos 10 caracteres",
-        )
-        .with_field("justification", "≥ 10 caracteres")
-        .into());
-    }
-    let violations = compute_violations(
-        &state,
-        org_id,
-        &SodViolationQuery {
-            rule_id: Some(rule_id),
-            role_id: None,
-        },
-    )
-    .await?;
-    let Some(v) = violations.into_iter().find(|v| v.user_id == req.user_id) else {
-        return Err(DomainError::precondition(
-            "sod.not_violating",
-            "esta pessoa não viola a regra",
-        )
-        .into());
-    };
-    let accepted_at: DateTime<Utc> = sqlx::query_scalar(
-        "INSERT INTO sod_risk_acceptances (rule_id, user_id, role_id, justification, accepted_by)
-         VALUES ($1, $2, $3, $4, $5)
-         ON CONFLICT (rule_id, user_id) DO UPDATE
-            SET role_id = EXCLUDED.role_id, justification = EXCLUDED.justification,
-                accepted_by = EXCLUDED.accepted_by, accepted_at = now()
-         RETURNING accepted_at",
-    )
-    .bind(rule_id)
-    .bind(req.user_id)
-    .bind(v.role_id)
-    .bind(&justification)
-    .bind(auth.user_id)
-    .fetch_one(&state.db)
-    .await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "sod.risk_accepted",
-        &audit_json(
-            serde_json::json!({"rule_id": rule_id, "user_id": req.user_id, "role_id": v.role_id,
-                                       "justification": justification}),
-        ),
-    )
-    .await;
-    Ok((
-        StatusCode::CREATED,
-        Json(RiskAcceptance {
-            rule_id,
-            user_id: req.user_id,
-            role_id: v.role_id,
-            justification,
-            accepted_by: Some(auth.user_id),
-            accepted_by_name: None,
-            accepted_at,
-        }),
-    )
-        .into_response())
+    let caller = roles_manager(&state, org_id, auth.user_id).await?;
+    let accepted = segregation(&state)
+        .accept_risk(&caller, rule_id, req)
+        .await?;
+    Ok((StatusCode::CREATED, Json(accepted)).into_response())
 }
 
 // ---------------------------------------------------------------------------

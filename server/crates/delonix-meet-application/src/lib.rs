@@ -28,6 +28,7 @@ pub mod password_reset;
 pub mod provisioning;
 pub mod registration;
 pub mod seats;
+pub mod segregation;
 pub mod session;
 pub mod session_tokens;
 pub mod sign_in;
