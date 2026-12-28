@@ -26,6 +26,7 @@ use delonix_meet_application::{
     directory::DirectoryService,
     entry_rules::EntryRulesService,
     invitation::{InvitationEntryService, InvitationService},
+    seats::{SeatService, DEFAULT_INACTIVE_DAYS},
     tenant::TenantService,
 };
 use delonix_meet_core::{page::PageRequest, DomainError};
@@ -34,6 +35,7 @@ use delonix_meet_domain::organization::directory::NAMED_FILTERS;
 use delonix_meet_domain::organization::invitation::{
     InvitationMailer, InvitationRepository, InvitingAuthority, MemberOnboarding,
 };
+use delonix_meet_facade::bulk::BulkItemResult;
 use delonix_meet_facade::department::{Department, DepartmentPage, DepartmentReq, Departments};
 use delonix_meet_facade::directory::{
     Directory, DirectoryCounts, DirectoryEntry, DirectoryGroup, DirectoryPage, ListDirectory,
@@ -43,6 +45,9 @@ use delonix_meet_facade::entry_rules::{AttendanceLog, EntryRules, EntryRulesAdmi
 use delonix_meet_facade::invitation::{
     AcceptInvitationReq, AcceptedInvitation, CreateInvitationReq, Invitation, InvitationEntry,
     InvitationPage, InvitationQuery, InvitationWithToken, Invitations,
+};
+use delonix_meet_facade::seats::{
+    ReleaseSeatsReq, ReleaseSeatsResult, SeatSummary, Seats, SeatsQuery,
 };
 use delonix_meet_facade::tenant::{
     ConcurrencyLimit, ConcurrencyLimitReq, OperatorOrgPage, OperatorOrgSummary, OperatorQuotasReq,
@@ -470,21 +475,6 @@ pub struct BulkActionReq {
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
-pub struct BulkItemResult {
-    /// `member` | `invitation`.
-    pub kind: &'static str,
-    pub id: Uuid,
-    pub ok: bool,
-    /// Houve mudança (um item já no estado pedido dá `ok` sem mudança).
-    pub changed: bool,
-    pub code: Option<String>,
-    pub message: Option<String>,
-    /// Só em `resend_invitation`: o token novo, esta única vez.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub token: Option<String>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
 pub struct BulkActionResult {
     pub action: String,
     pub succeeded: usize,
@@ -506,27 +496,7 @@ fn item_err(kind: &'static str, id: Uuid, e: ApiError) -> BulkItemResult {
             "erro interno".into()
         }),
     };
-    BulkItemResult {
-        kind,
-        id,
-        ok: false,
-        changed: false,
-        code: Some(code),
-        message: Some(message),
-        token: None,
-    }
-}
-
-fn item_ok(kind: &'static str, id: Uuid, changed: bool, token: Option<String>) -> BulkItemResult {
-    BulkItemResult {
-        kind,
-        id,
-        ok: true,
-        changed,
-        code: None,
-        message: None,
-        token,
-    }
+    BulkItemResult::failed(kind, id, code, message)
 }
 
 async fn member_action(
@@ -761,7 +731,7 @@ pub async fn bulk_actions(
     for u in users {
         results.push(
             match member_action(&state, org_id, auth.user_id, restricted, &req, u).await {
-                Ok(changed) => item_ok("member", u, changed, None),
+                Ok(changed) => BulkItemResult::done("member", u, changed, None),
                 Err(e) => item_err("member", u, e),
             },
         );
@@ -770,7 +740,7 @@ pub async fn bulk_actions(
     for i in invites {
         results.push(
             match invitation_action(&state, org_id, auth.user_id, &req, i).await {
-                Ok((changed, token)) => item_ok("invitation", i, changed, token),
+                Ok((changed, token)) => BulkItemResult::done("invitation", i, changed, token),
                 Err(e) => item_err("invitation", i, e),
             },
         );
@@ -1241,11 +1211,11 @@ pub async fn delete_department(
 //  Lugares
 // ---------------------------------------------------------------------------
 
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct SeatsQuery {
-    /// Omissão 60.
-    pub inactive_days: Option<i64>,
+fn seats_of(state: &AppState) -> SeatService<crate::org::PgSeats, AuditTrail> {
+    SeatService {
+        repository: crate::org::PgSeats(state.db.clone()),
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
 /// Lugares contratados vs usados, actividade do mês e inactivos.
@@ -1253,7 +1223,7 @@ pub struct SeatsQuery {
     get, path = "/api/orgs/{org_id}/seats", tag = "directory",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), SeatsQuery),
-    responses((status = 200, body = crate::org::SeatSummary), (status = 400, body = crate::openapi::ErrorBody),
+    responses((status = 200, body = SeatSummary), (status = 400, body = crate::openapi::ErrorBody),
               (status = 401, body = crate::openapi::ErrorBody), (status = 403, body = crate::openapi::ErrorBody),
               (status = 404, body = crate::openapi::ErrorBody))
 )]
@@ -1262,35 +1232,9 @@ pub async fn seats(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
     Query(q): Query<SeatsQuery>,
-) -> Result<Json<crate::org::SeatSummary>, ApiError> {
-    crate::org::require_capability(
-        &state,
-        org_id,
-        auth.user_id,
-        Capability::AdminManageAccounts,
-        ResourceScope::Organization,
-    )
-    .await?;
-    let days = delonix_meet_domain::organization::seats::validate_inactive_days(
-        q.inactive_days.unwrap_or(60),
-    )?;
-    Ok(Json(crate::org::seat_summary(&state, org_id, days).await?))
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct ReleaseSeatsReq {
-    pub inactive_days: i64,
-    /// Só lista quem seria suspenso.
-    #[serde(default)]
-    pub dry_run: bool,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct ReleaseSeatsResult {
-    pub dry_run: bool,
-    pub candidates: Vec<Uuid>,
-    pub results: Vec<BulkItemResult>,
-    pub seats: crate::org::SeatSummary,
+) -> Result<Json<SeatSummary>, ApiError> {
+    let caller = accounts_manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(seats_of(&state).summary(&caller, q).await?))
 }
 
 /// Liberta lugares suspendendo (razão `inactive`) quem não entra há N dias.
@@ -1310,54 +1254,8 @@ pub async fn release_seats(
     Path(org_id): Path<Uuid>,
     Json(req): Json<ReleaseSeatsReq>,
 ) -> Result<Json<ReleaseSeatsResult>, ApiError> {
-    crate::org::require_capability(
-        &state,
-        org_id,
-        auth.user_id,
-        Capability::AdminManageAccounts,
-        ResourceScope::Organization,
-    )
-    .await?;
-    let days = delonix_meet_domain::organization::seats::validate_inactive_days(req.inactive_days)?;
-    let candidates: Vec<Uuid> = crate::org::inactive_occupants(&state.db, org_id, days)
-        .await?
-        .into_iter()
-        .filter(|u| *u != auth.user_id)
-        .collect();
-    let mut results = Vec::new();
-    if !req.dry_run {
-        for u in &candidates {
-            let mut tx = state.db.begin().await?;
-            let r = match crate::org::archive_member_tx(
-                &mut tx,
-                org_id,
-                *u,
-                "inactive",
-                Some(auth.user_id),
-            )
-            .await
-            {
-                Ok(changed) => match tx.commit().await {
-                    Ok(()) => {
-                        if changed {
-                            crate::audit::log(&state.db, Some(org_id), auth.user_id, "member.suspended",
-                                &serde_json::json!({"user_id": u, "reason": "inactive", "inactive_days": days}).to_string()).await;
-                        }
-                        item_ok("member", *u, changed, None)
-                    }
-                    Err(e) => item_err("member", *u, crate::org::map_member_write_error(e)),
-                },
-                Err(e) => item_err("member", *u, e),
-            };
-            results.push(r);
-        }
-    }
-    Ok(Json(ReleaseSeatsResult {
-        dry_run: req.dry_run,
-        candidates,
-        results,
-        seats: crate::org::seat_summary(&state, org_id, days).await?,
-    }))
+    let caller = accounts_manager(&state, org_id, auth.user_id).await?;
+    Ok(Json(seats_of(&state).release(&caller, req).await?))
 }
 
 fn tenants(state: &AppState) -> TenantService<PgTenants, AuditTrail> {
@@ -1400,7 +1298,7 @@ pub async fn operator_set_concurrency(
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     request_body = SeatLimitReq,
-    responses((status = 200, body = crate::org::SeatSummary), (status = 400, body = crate::openapi::ErrorBody),
+    responses((status = 200, body = SeatSummary), (status = 400, body = crate::openapi::ErrorBody),
               (status = 401, body = crate::openapi::ErrorBody),
               (status = 403, body = crate::openapi::ErrorBody, description = "não é administrador da plataforma"),
               (status = 404, body = crate::openapi::ErrorBody), (status = 429, body = crate::openapi::ErrorBody))
@@ -1410,12 +1308,16 @@ pub async fn operator_set_seats(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
     Json(req): Json<SeatLimitReq>,
-) -> Result<Json<crate::org::SeatSummary>, ApiError> {
+) -> Result<Json<SeatSummary>, ApiError> {
     crate::storage::require_platform_admin(&state, auth.user_id)?;
     tenants(&state)
         .set_seat_limit(auth.user_id, org_id, req)
         .await?;
-    Ok(Json(crate::org::seat_summary(&state, org_id, 60).await?))
+    Ok(Json(
+        seats_of(&state)
+            .measure(org_id, DEFAULT_INACTIVE_DAYS)
+            .await?,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1427,7 +1329,7 @@ pub async fn operator_set_seats(
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct OperatorOrgDetail {
     pub org: OperatorOrgSummary,
-    pub seats: crate::org::SeatSummary,
+    pub seats: SeatSummary,
     pub storage: crate::usage::OrgStorageUsage,
 }
 
@@ -1475,7 +1377,9 @@ pub async fn get_operator_organization(
     crate::storage::require_platform_admin(&state, auth.user_id)?;
     let org = tenants(&state).get(org_id).await?;
     Ok(Json(OperatorOrgDetail {
-        seats: crate::org::seat_summary(&state, org_id, 60).await?,
+        seats: seats_of(&state)
+            .measure(org_id, DEFAULT_INACTIVE_DAYS)
+            .await?,
         storage: crate::usage::org_storage_usage_for(&state, org_id).await?,
         org,
     }))
@@ -1689,7 +1593,7 @@ pub async fn provisioning(
         IssuedPasswordReset,
         AcceptPasswordResetReq,
         AcceptedPasswordReset,
-        crate::org::SeatSummary,
+        SeatSummary,
     ))
 )]
 pub struct ApiDoc;

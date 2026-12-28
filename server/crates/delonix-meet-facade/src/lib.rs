@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod api_key;
+pub mod bulk;
 pub mod caller;
 pub mod department;
 pub mod directory;
@@ -24,6 +25,7 @@ pub mod mfa;
 pub mod passkeys;
 pub mod password_recovery;
 pub mod registration;
+pub mod seats;
 pub mod session;
 pub mod session_tokens;
 pub mod sign_in;
