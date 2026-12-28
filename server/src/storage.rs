@@ -8,24 +8,17 @@
 //! Gravar uma password nova sem `DATA_ENCRYPTION_KEYS` é `422`; guardar o resto
 //! da configuração sem mexer na password continua a funcionar sem chaves.
 
-use axum::{extract::State, Json};
-use serde::{Deserialize, Serialize};
+use axum::{extract::State, http::header, response::IntoResponse, Json};
+use delonix_meet_application::storage_settings::StorageSettingsService;
+use delonix_meet_core::DomainError;
+use delonix_meet_domain::operations::storage::{ObjectStore, StorageProbe};
+use delonix_meet_facade::storage_settings::{
+    ObjectStoreView, StorageConfigReq, StorageConfigView, StorageSettings, StorageTestResult,
+};
+use delonix_meet_store::operations::storage::PgStorage;
 use std::sync::Arc;
 
 use crate::{auth::AuthUser, error::ApiError, AppState};
-
-#[derive(Debug, Serialize, Deserialize, sqlx::FromRow)]
-pub struct StorageConfig {
-    pub storage_type: String,
-    pub nfs_server: Option<String>,
-    pub nfs_path: Option<String>,
-    pub webdav_url: Option<String>,
-    pub webdav_user: Option<String>,
-    /// Password mascarada na leitura (nunca devolver em claro ao cliente).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub webdav_password: Option<String>,
-    pub webdav_path: Option<String>,
-}
 
 /// Documentação OpenAPI das rotas deste módulo (`openapi.rs` junta-as).
 ///
@@ -43,61 +36,76 @@ pub struct StorageConfig {
 )]
 pub struct ApiDoc;
 
-/// Leitura da configuração de armazenamento, com a password WebDAV substituída
-/// por `webdav_password_set`.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct StorageConfigView {
-    /// `local` | `nfs` | `webdav` (`local` quando nunca foi configurado).
-    pub storage_type: String,
-    pub nfs_server: Option<String>,
-    pub nfs_path: Option<String>,
-    pub webdav_url: Option<String>,
-    pub webdav_user: Option<String>,
-    /// Há password WebDAV guardada? (a password nunca é devolvida).
-    pub webdav_password_set: bool,
-    pub webdav_path: String,
-    /// Armazenamento de objectos visto pelo AMBIENTE do servidor, quando existe.
-    /// Não é um `storage_type`: ver `ObjectStoreView`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub object_store: Option<ObjectStoreView>,
+struct Probe<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl StorageProbe for Probe<'_> {
+    fn seal_password(&self, plain: &str) -> Result<String, DomainError> {
+        let sealed = crate::secrets_at_rest::seal(&self.0.config, plain, &webdav_password_aad());
+        sealed.map_err(crate::sessions::to_domain)
+    }
+
+    async fn ensure_reachable_url(&self, url: &str) -> Result<(), DomainError> {
+        let checked = self.0.outbound.check_operator_config_url(url).await;
+        checked.map(|_| ()).map_err(crate::sessions::to_domain)
+    }
+
+    fn object_store(&self) -> Option<ObjectStore> {
+        crate::objectos::Definicoes::do_ambiente().map(|d| ObjectStore {
+            endpoint: d.endpoint,
+            bucket: d.bucket,
+            region: d.regiao,
+        })
+    }
+
+    async fn try_objects(&self) -> Result<(), DomainError> {
+        let Some(d) = crate::objectos::Definicoes::do_ambiente() else {
+            return Ok(());
+        };
+        let tried = crate::objectos::Objectos::novo(&d).testar().await;
+        tried.map_err(|e| {
+            refused(format!(
+                "Armazenamento de objectos («{}») recusou a escrita de prova: {e}",
+                d.bucket
+            ))
+        })
+    }
+
+    async fn try_webdav(&self, url: &str, user: &str, sealed: &str) -> Result<(), DomainError> {
+        let tried = propfind(self.0, url, user, sealed).await;
+        tried.map_err(crate::sessions::to_domain)
+    }
 }
 
-/// O armazenamento de objectos, como o operador o pode ver: endereço e bucket,
-/// **nunca** as chaves. Vem do ambiente (Secret do cluster), não da tabela.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct ObjectStoreView {
-    pub endpoint: String,
-    pub bucket: String,
-    pub region: String,
-    /// Hoje é sempre `false`: as gravações continuam a ser escritas em disco e
-    /// servidas de lá. O ADR-0020 diz porquê — ligar o gravador sem um MinIO
-    /// real onde medir deixaria o produto num estado que ninguém exercitou.
-    pub used_for_recordings: bool,
+fn refused(message: String) -> DomainError {
+    DomainError::invalid("invalid_argument", message)
 }
 
-/// Resultado do teste de ligação ao armazenamento.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct StorageTestResult {
-    /// Sempre `true` (as falhas são erros HTTP).
-    pub ok: bool,
-    /// `local` | `nfs` | `webdav`.
-    #[serde(rename = "type")]
-    pub kind: String,
-    pub message: String,
+/// Um `PROPFIND` na raiz do WebDAV.
+async fn propfind(state: &AppState, url: &str, user: &str, sealed: &str) -> Result<(), ApiError> {
+    let password = crate::secrets_at_rest::open(&state.config, sealed, &webdav_password_aad())?;
+    let url = state.outbound.check_operator_url(url).await?;
+    let method = reqwest::Method::from_bytes(b"PROPFIND").map_err(ApiError::internal)?;
+    let resp = state
+        .outbound
+        .operator()
+        .request(method, url.as_str())
+        .basic_auth(user, Some(&password))
+        .header("Depth", "0")
+        .send()
+        .await
+        .map_err(|e| ApiError::BadRequest(format!("Falha na ligação WebDAV: {e}")))?;
+    match resp.status() {
+        status if status.is_success() => Ok(()),
+        status => Err(refused(format!("WebDAV respondeu com HTTP {status}")).into()),
+    }
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct StorageConfigReq {
-    /// `local` | `nfs` | `webdav`.
-    pub storage_type: String,
-    pub nfs_server: Option<String>,
-    pub nfs_path: Option<String>,
-    pub webdav_url: Option<String>,
-    pub webdav_user: Option<String>,
-    /// Novo valor; se omitido ou vazio mantém o valor actual (nunca apaga por engano).
-    /// Guarda-se cifrado; não vazio sem `DATA_ENCRYPTION_KEYS` → `422`.
-    pub webdav_password: Option<String>,
-    pub webdav_path: Option<String>,
+fn service(state: &AppState) -> StorageSettingsService<PgStorage, Probe<'_>> {
+    StorageSettingsService {
+        settings: PgStorage::new(state.db.clone()),
+        probe: Probe(state),
+    }
 }
 
 /// `GET /api/operator/v1/storage` — lê a config actual (admin plataforma).
@@ -117,52 +125,7 @@ pub async fn get_storage(
     auth: AuthUser,
 ) -> Result<Json<StorageConfigView>, ApiError> {
     require_platform_admin(&state, auth.user_id)?;
-
-    let row: Option<StorageConfig> = sqlx::query_as(
-        "SELECT storage_type, nfs_server, nfs_path,
-                webdav_url, webdav_user, webdav_path,
-                NULL::TEXT AS webdav_password
-         FROM platform_storage WHERE id = 1",
-    )
-    .fetch_optional(&state.db)
-    .await?;
-
-    // Indica se há password guardada (sem a expor).
-    let has_password: Option<(bool,)> = sqlx::query_as(
-        "SELECT webdav_password IS NOT NULL AND webdav_password <> ''
-         FROM platform_storage WHERE id = 1",
-    )
-    .fetch_optional(&state.db)
-    .await?;
-
-    let has_pwd = has_password.map(|r| r.0).unwrap_or(false);
-    let cfg = row.unwrap_or(StorageConfig {
-        storage_type: "local".into(),
-        nfs_server: None,
-        nfs_path: None,
-        webdav_url: None,
-        webdav_user: None,
-        webdav_password: None,
-        webdav_path: None,
-    });
-
-    Ok(Json(StorageConfigView {
-        storage_type: cfg.storage_type,
-        nfs_server: cfg.nfs_server,
-        nfs_path: cfg.nfs_path,
-        webdav_url: cfg.webdav_url,
-        webdav_user: cfg.webdav_user,
-        webdav_password_set: has_pwd,
-        webdav_path: cfg
-            .webdav_path
-            .unwrap_or_else(|| "/remote.php/dav/files/{user}/Delonix".into()),
-        object_store: crate::objectos::Definicoes::do_ambiente().map(|d| ObjectStoreView {
-            endpoint: d.endpoint,
-            bucket: d.bucket,
-            region: d.regiao,
-            used_for_recordings: false,
-        }),
-    }))
+    Ok(Json(service(&state).show().await?))
 }
 
 /// `PUT /api/operator/v1/storage` — actualiza a config (admin plataforma).
@@ -186,66 +149,7 @@ pub async fn save_storage(
     Json(req): Json<StorageConfigReq>,
 ) -> Result<Json<StorageConfigView>, ApiError> {
     require_platform_admin(&state, auth.user_id)?;
-
-    let valid = ["local", "nfs", "webdav"];
-    if req.storage_type == "s3" {
-        // Aceitar isto em silêncio seria a pior resposta possível: o operador
-        // ficava a acreditar que as gravações iam para os objectos e elas
-        // continuavam em disco, para se descobrir quando se fosse buscar uma.
-        return Err(ApiError::BadRequest(
-            "o armazenamento de objectos configura-se no ambiente do servidor \
-             (OBJECT_STORE_*), não aqui; e as gravações ainda são escritas em \
-             disco — ver ADR-0020"
-                .into(),
-        ));
-    }
-    if !valid.contains(&req.storage_type.as_str()) {
-        return Err(ApiError::BadRequest("storage_type inválido".into()));
-    }
-    if let Some(u) = req.webdav_url.as_deref().filter(|u| !u.is_empty()) {
-        state.outbound.check_operator_config_url(u).await?;
-    }
-
-    // Se password vazia/omitida → manter a existente (COALESCE). Nova → cifrada.
-    let new_pwd = req
-        .webdav_password
-        .as_deref()
-        .filter(|p| !p.is_empty())
-        .map(|p| crate::secrets_at_rest::seal(&state.config, p, &webdav_password_aad()))
-        .transpose()?;
-
-    sqlx::query(
-        "INSERT INTO platform_storage (id, storage_type, nfs_server, nfs_path,
-                                       webdav_url, webdav_user, webdav_password, webdav_path, updated_at)
-         VALUES (1, $1, $2, $3, $4, $5,
-                 COALESCE($6, (SELECT webdav_password FROM platform_storage WHERE id=1)),
-                 $7, now())
-         ON CONFLICT (id) DO UPDATE
-         SET storage_type = EXCLUDED.storage_type,
-             nfs_server   = EXCLUDED.nfs_server,
-             nfs_path     = EXCLUDED.nfs_path,
-             webdav_url   = EXCLUDED.webdav_url,
-             webdav_user  = EXCLUDED.webdav_user,
-             webdav_password = COALESCE($6, platform_storage.webdav_password),
-             webdav_path  = EXCLUDED.webdav_path,
-             updated_at   = now()",
-    )
-    .bind(&req.storage_type)
-    .bind(req.nfs_server.as_deref().filter(|s| !s.is_empty()))
-    .bind(req.nfs_path.as_deref().filter(|s| !s.is_empty()))
-    .bind(req.webdav_url.as_deref().filter(|s| !s.is_empty()))
-    .bind(req.webdav_user.as_deref().filter(|s| !s.is_empty()))
-    .bind(new_pwd.as_deref())
-    .bind(
-        req.webdav_path
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("/remote.php/dav/files/{user}/Delonix"),
-    )
-    .execute(&state.db)
-    .await?;
-
-    get_storage(State(state), auth).await
+    Ok(Json(service(&state).save(req).await?))
 }
 
 /// `POST /api/operator/v1/storage/test` — testa a ligação ao storage configurado.
@@ -268,119 +172,7 @@ pub async fn test_storage(
     auth: AuthUser,
 ) -> Result<Json<StorageTestResult>, ApiError> {
     require_platform_admin(&state, auth.user_id)?;
-
-    // ADR-0020 (D2). Os objectos NÃO são um `storage_type` desta tabela: as
-    // credenciais são um Secret do cluster e guardá-las aqui punha-as na base da
-    // aplicação, que é o que a S5 mandou parar de fazer. Por isso o teste mede-os
-    // sempre que o AMBIENTE os tiver, ao lado do que estiver configurado — um
-    // MinIO que recusa escritas tem de aparecer a quem carrega em «testar», e não
-    // na primeira gravação que se perder.
-    let objectos = match crate::objectos::Definicoes::do_ambiente() {
-        None => None,
-        Some(d) => {
-            let bucket = d.bucket.clone();
-            crate::objectos::Objectos::novo(&d)
-                .testar()
-                .await
-                .map_err(|e| {
-                    ApiError::BadRequest(format!(
-                        "Armazenamento de objectos («{bucket}») recusou a escrita de prova: {e}"
-                    ))
-                })?;
-            Some(format!(
-                " Armazenamento de objectos: escrita e remoção no bucket «{bucket}» bem-sucedidas \
-                 (ainda NÃO é onde as gravações ficam — ver ADR-0020)."
-            ))
-        }
-    };
-    let juntar = |mut r: StorageTestResult| {
-        if let Some(extra) = &objectos {
-            r.message.push_str(extra);
-        }
-        Ok(Json(r))
-    };
-
-    let row: Option<(
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> = sqlx::query_as(
-        "SELECT storage_type, webdav_url, webdav_user, webdav_password, nfs_server
-             FROM platform_storage WHERE id = 1",
-    )
-    .fetch_optional(&state.db)
-    .await?;
-
-    let Some((stype, wurl, wuser, wpwd, nfs_srv)) = row else {
-        return juntar(StorageTestResult {
-            ok: true,
-            kind: "local".into(),
-            message: "Armazenamento local activo (sem configuração remota).".into(),
-        });
-    };
-
-    match stype.as_str() {
-        "local" => juntar(StorageTestResult {
-            ok: true,
-            kind: "local".into(),
-            message: "Armazenamento local activo.".into(),
-        }),
-        "nfs" => {
-            let srv = nfs_srv.unwrap_or_default();
-            if srv.is_empty() {
-                return Err(ApiError::BadRequest("nfs_server não configurado".into()));
-            }
-            juntar(StorageTestResult {
-                ok: true,
-                kind: "nfs".into(),
-                message: format!(
-                    "NFS configurado para {srv}. O volume é montado pelo K8s — verificar o PVC."
-                ),
-            })
-        }
-        "webdav" => {
-            let url = wurl.unwrap_or_default();
-            let user = wuser.unwrap_or_default();
-            let pwd = crate::secrets_at_rest::open(
-                &state.config,
-                wpwd.as_deref().unwrap_or_default(),
-                &webdav_password_aad(),
-            )?;
-            if url.is_empty() || user.is_empty() {
-                return Err(ApiError::BadRequest(
-                    "webdav_url e webdav_user são obrigatórios".into(),
-                ));
-            }
-            // Teste real: PROPFIND na raiz do WebDAV.
-            let url = state.outbound.check_operator_url(&url).await?;
-            let client = state.outbound.operator();
-            let resp = client
-                .request(
-                    reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
-                    url.as_str(),
-                )
-                .basic_auth(&user, Some(&pwd))
-                .header("Depth", "0")
-                .send()
-                .await
-                .map_err(|e| ApiError::BadRequest(format!("Falha na ligação WebDAV: {e}")))?;
-            if resp.status().is_success() || resp.status().as_u16() == 207 {
-                juntar(StorageTestResult {
-                    ok: true,
-                    kind: "webdav".into(),
-                    message: "Ligação WebDAV bem-sucedida.".into(),
-                })
-            } else {
-                Err(ApiError::BadRequest(format!(
-                    "WebDAV respondeu com HTTP {}",
-                    resp.status()
-                )))
-            }
-        }
-        _ => Err(ApiError::BadRequest("storage_type desconhecido".into())),
-    }
+    Ok(Json(service(&state).test().await?))
 }
 
 /// Gera o manifesto K8s do PVC para o tipo de storage configurado.
@@ -400,62 +192,15 @@ pub async fn pvc_manifest(
     auth: AuthUser,
 ) -> Result<axum::response::Response, ApiError> {
     require_platform_admin(&state, auth.user_id)?;
-
-    let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT storage_type, nfs_server, nfs_path FROM platform_storage WHERE id = 1",
-    )
-    .fetch_optional(&state.db)
-    .await?;
-
-    let yaml = match row {
-        Some((t, srv, path)) if t == "nfs" => {
-            let srv = srv.unwrap_or_default();
-            let path = path.unwrap_or_else(|| "/mnt/delonix/recordings".into());
-            format!(
-                r#"# PersistentVolume + PVC para gravações em TrueNAS NFS
-# kubectl apply -f delonix-recordings-pv.yaml
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: delonix-recordings-nfs
-spec:
-  capacity:
-    storage: 100Gi
-  accessModes: [ReadWriteMany]
-  nfs:
-    server: {srv}
-    path: {path}
-  persistentVolumeReclaimPolicy: Retain
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: delonix-recordings
-  namespace: delonix
-spec:
-  accessModes: [ReadWriteMany]
-  resources:
-    requests:
-      storage: 100Gi
-  volumeName: delonix-recordings-nfs
-  storageClassName: ""
-"#
-            )
-        }
-        _ => r#"# Armazenamento local (default) — nenhum PV externo necessário.
-# Para NFS ou WebDAV, configura primeiro em Settings > Armazenamento.
-"#
-        .to_string(),
-    };
-
-    Ok(axum::response::Response::builder()
-        .header("Content-Type", "text/plain; charset=utf-8")
-        .header(
-            "Content-Disposition",
+    let yaml = service(&state).volume_manifest().await?;
+    let headers = [
+        (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+        (
+            header::CONTENT_DISPOSITION,
             "attachment; filename=\"delonix-recordings-pv.yaml\"",
-        )
-        .body(axum::body::Body::from(yaml))
-        .unwrap())
+        ),
+    ];
+    Ok((headers, yaml).into_response())
 }
 
 /// `aad` da password WebDAV: a tabela tem um único registo, `id = 1`.
