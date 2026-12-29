@@ -94,14 +94,18 @@ use crate::{
     voice::check_media_secret,
     AppState,
 };
-use delonix_meet_application::extensions::{ExtensionService, JoinAssignment};
+use delonix_meet_application::{
+    extension_routing::{behind_number, CallRoutingService, Dialed, ExtensionNumberService},
+    extensions::{ExtensionService, JoinAssignment},
+};
 use delonix_meet_core::DomainError;
-use delonix_meet_domain::telephony::dial_in_access::AuthenticatedExtension;
 use delonix_meet_domain::telephony::{
-    extension as ext_rules,
+    dial_plan::{ResolutionOutcome, RuleAction},
     extension_registry::{NumberingPolicy, SipCredentials, SipPassword, Workforce},
+    extension_routing::{Destination, ExtensionRouting, OutboundPlan},
 };
 use delonix_meet_facade::{
+    extension_numbers::{AssignExtensionDidReq, ExtensionDidInfo, ExtensionNumbers},
     extensions::{
         AssignMissingResp, AssignedExtension, CreateExtensionReq, CreatedExtension, ExtensionRange,
         Extensions, PutExtensionRangeReq, SipServerInfo, UpdateExtensionReq, VoiceExtensionInfo,
@@ -109,6 +113,7 @@ use delonix_meet_facade::{
     Caller,
 };
 use delonix_meet_store::telephony::extension_registry::PgExtensions;
+use delonix_meet_store::telephony::extension_routing::PgExtensionRouting;
 
 // ---------- Helpers ----------
 
@@ -182,10 +187,8 @@ pub(crate) fn compute_ha1(username: &str, realm: &str, password: &str) -> String
 /// porque `extension` só é única DENTRO da org — o domínio é o que impede o
 /// ramal "101" da Acme de colidir com o "101" da Zeta no directório SIP.
 pub(crate) async fn sip_domain_for_org(state: &AppState, org_id: Uuid) -> Result<String, ApiError> {
-    let slug: String = sqlx::query_scalar("SELECT slug FROM organizations WHERE id = $1")
-        .bind(org_id)
-        .fetch_one(&state.db)
-        .await?;
+    let slug = extension_routing(state).org_slug(org_id).await?;
+    let slug = slug.ok_or(ApiError::NotFound)?;
     Ok(sip_domain_of_slug(state, &slug))
 }
 
@@ -195,12 +198,36 @@ pub(crate) async fn sip_domain_for_org(state: &AppState, org_id: Uuid) -> Result
 pub(crate) async fn org_id_by_sip_domain(state: &AppState, domain: &str) -> Option<Uuid> {
     let suffix = format!(".{}", state.config.voice_ramais_domain_suffix);
     let slug = domain.strip_suffix(&suffix)?;
-    sqlx::query_scalar("SELECT id FROM organizations WHERE slug = $1")
-        .bind(slug)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten()
+    let org = extension_routing(state).org_by_slug(slug).await;
+    org.ok().flatten()
+}
+
+pub(crate) fn extension_routing(state: &AppState) -> PgExtensionRouting {
+    PgExtensionRouting {
+        db: state.db.clone(),
+    }
+}
+
+fn extension_numbers(state: &AppState) -> ExtensionNumberService<PgExtensionRouting, AuditTrail> {
+    ExtensionNumberService {
+        routing: extension_routing(state),
+        audit: AuditTrail::new(state.db.clone()),
+    }
+}
+
+struct Plan<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl OutboundPlan for Plan<'_> {
+    async fn leaves(&self, org: Uuid, number: &str) -> Result<bool, DomainError> {
+        let resolved = crate::telephony_service::resolve_number(self.0, org, number).await;
+        let resolution = resolved.map_err(to_domain)?.resolution;
+        Ok(resolution.action == Some(RuleAction::External)
+            && matches!(
+                resolution.outcome,
+                ResolutionOutcome::Route | ResolutionOutcome::NoAvailableTrunk
+            ))
+    }
 }
 
 struct Installation<'a>(&'a AppState);
@@ -582,14 +609,9 @@ pub async fn ivr_directory(
         return Ok(xml_response(XML_NOT_FOUND.into()));
     };
 
-    let row: Option<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, sip_ha1 FROM voice_extensions
-          WHERE org_id = $1 AND sip_username = $2 AND active",
-    )
-    .bind(org_id)
-    .bind(user)
-    .fetch_optional(&state.db)
-    .await?;
+    let row = extension_routing(&state)
+        .sealed_credential(org_id, user)
+        .await?;
     let Some((ext_id, stored)) = row else {
         return Ok(xml_response(XML_NOT_FOUND.into()));
     };
@@ -684,90 +706,41 @@ pub async fn ivr_resolve_extension(
     Json(req): Json<ResolveExtensionReq>,
 ) -> Result<Json<ResolveExtensionResp>, ApiError> {
     check_media_secret(&state, &headers)?;
-    // O número de acesso às reuniões ganha a qualquer ramal (R273), e é igual
-    // em todas as orgs: responde-se antes de olhar para o domínio. Isto NÃO
-    // autoriza nada — só diz ao dialplan para onde ir; quem decide se o ramal
-    // entra numa sala é `voice::validate_pin_for_extension`.
-    if ext_rules::is_meeting_access_number(
-        req.extension.trim(),
-        &state.config.voice_meeting_access_number,
-    ) {
-        return Ok(Json(ResolveExtensionResp {
-            meeting_access: true,
-            ..Default::default()
-        }));
-    }
-    // A EMERGÊNCIA vem antes de procurar um ramal (R210): o 112 nunca toca
-    // num colega. Basta o ramal estar activo — nem a pessoa arquivada fica
-    // sem o 112.
-    let dialed = req.extension.trim();
-    let access = crate::voice::access(&state);
-    let caller = access
-        .authenticated_extension(&req.auth_user, &req.auth_realm)
-        .await?;
-    if state
-        .config
-        .telephony_emergency_numbers
-        .iter()
-        .any(|n| n == dialed)
-    {
-        return match caller {
-            Some(c) => Ok(Json(outbound_for(&c))),
-            None => Err(ApiError::NotFound),
-        };
-    }
-    let Some(org_id) = org_id_by_sip_domain(&state, req.domain.trim()).await else {
-        return Err(ApiError::NotFound);
+    let routing = CallRoutingService {
+        routing: extension_routing(&state),
+        access: crate::voice::access(&state),
+        plan: Plan(&state),
+        meeting_access_number: &state.config.voice_meeting_access_number,
+        emergency_numbers: &state.config.telephony_emergency_numbers,
     };
-    let sip_username: Option<String> = sqlx::query_scalar(
-        "SELECT sip_username FROM voice_extensions
-          WHERE org_id = $1 AND extension = $2 AND active",
-    )
-    .bind(org_id)
-    .bind(req.extension.trim())
-    .fetch_optional(&state.db)
-    .await?;
-    if let Some(sip_username) = sip_username {
-        return Ok(Json(ResolveExtensionResp {
-            sip_username: Some(sip_username),
-            ..Default::default()
-        }));
-    }
-    // Não é um ramal: sai para a rede pública SE o plano de marcação da
-    // organização de quem marca o mandar por um tronco. A organização é a do
-    // ramal autenticado, e a pessoa tem de continuar nela. Tudo o resto —
-    // sem regra, bloqueado, uma regra interna — responde como um número que
-    // não existe: o plano de marcação é uma lista do que se PODE marcar.
-    let Some(caller) = caller else {
-        return Err(ApiError::NotFound);
+    let call = Dialed {
+        number: req.extension.trim(),
+        org: org_id_by_sip_domain(&state, req.domain.trim()).await,
+        auth_user: &req.auth_user,
+        auth_realm: &req.auth_realm,
     };
-    if !access.owner_is_active(&caller).await? {
-        return Err(ApiError::NotFound);
-    }
-    let Ok(resolved) =
-        crate::telephony_service::resolve_number(&state, caller.org_id, dialed).await
-    else {
-        return Err(ApiError::NotFound);
-    };
-    use delonix_meet_domain::telephony::dial_plan::{ResolutionOutcome, RuleAction};
-    let leaves = resolved.resolution.action == Some(RuleAction::External)
-        && matches!(
-            resolved.resolution.outcome,
-            ResolutionOutcome::Route | ResolutionOutcome::NoAvailableTrunk
-        );
-    if leaves {
-        Ok(Json(outbound_for(&caller)))
-    } else {
-        Err(ApiError::NotFound)
-    }
+    Ok(Json(routing.resolve(&call).await?.into()))
 }
 
-fn outbound_for(caller: &AuthenticatedExtension) -> ResolveExtensionResp {
-    ResolveExtensionResp {
-        outbound: true,
-        org_id: Some(caller.org_id),
-        caller_extension: Some(caller.extension.clone()),
-        ..Default::default()
+impl From<Destination> for ResolveExtensionResp {
+    fn from(destination: Destination) -> Self {
+        let none = Self::default();
+        match destination {
+            Destination::MeetingAccess => Self {
+                meeting_access: true,
+                ..none
+            },
+            Destination::Extension(sip_username) => Self {
+                sip_username: Some(sip_username),
+                ..none
+            },
+            Destination::Outbound { org_id, extension } => Self {
+                outbound: true,
+                org_id: Some(org_id),
+                caller_extension: Some(extension),
+                ..none
+            },
+        }
     }
 }
 
@@ -777,11 +750,7 @@ fn outbound_for(caller: &AuthenticatedExtension) -> ResolveExtensionResp {
 /// entrega ao IVR da sala. Não se apagam nem se renumeram sozinhos.
 pub(crate) async fn warn_if_access_number_is_taken(state: &AppState) {
     let number = &state.config.voice_meeting_access_number;
-    match sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM voice_extensions WHERE extension = $1")
-        .bind(number)
-        .fetch_one(&state.db)
-        .await
-    {
+    match extension_routing(state).holders_of(number).await {
         Ok(0) => {}
         Ok(n) => tracing::warn!(
             ramais = n,
@@ -814,17 +783,6 @@ pub(crate) async fn warn_if_access_number_is_taken(state: &AppState) {
 // liga para esse número fala com a pessoa do ramal, não entra numa sala do
 // SFU. (O ramal ENTRA numa sala marcando o número de acesso: Fase 3, cabeçalho.)
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct AssignExtensionDidReq {
-    pub did_id: Uuid,
-}
-
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-pub struct ExtensionDidInfo {
-    pub did_id: Uuid,
-    pub e164: String,
-}
-
 /// `PUT /api/orgs/{org_id}/extensions/{id}/did` (admin) — atribui um DID
 /// dedicado da própria org a um ramal. A partir de agora quem ligar para
 /// `e164` cai DIRECTAMENTE neste ramal (ver `ivr_dialplan_did`), sem PIN e
@@ -850,89 +808,9 @@ pub async fn assign_extension_did(
     Path((org_id, id)): Path<(Uuid, Uuid)>,
     Json(req): Json<AssignExtensionDidReq>,
 ) -> Result<Json<ExtensionDidInfo>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-
-    let ext_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM voice_extensions WHERE id = $1 AND org_id = $2)",
-    )
-    .bind(id)
-    .bind(org_id)
-    .fetch_one(&state.db)
-    .await?;
-    if !ext_exists {
-        return Err(ApiError::NotFound);
-    }
-
-    #[derive(sqlx::FromRow)]
-    struct DidRow {
-        org_id: Option<Uuid>,
-        active: bool,
-        extension_id: Option<Uuid>,
-        e164: String,
-    }
-    let did: Option<DidRow> =
-        sqlx::query_as("SELECT org_id, active, extension_id, e164 FROM voice_did WHERE id = $1")
-            .bind(req.did_id)
-            .fetch_optional(&state.db)
-            .await?;
-    let Some(did) = did else {
-        return Err(ApiError::BadRequest("DID não encontrado".into()));
-    };
-    if !did.active {
-        return Err(ApiError::BadRequest("DID inactivo".into()));
-    }
-    if did.org_id != Some(org_id) {
-        return Err(ApiError::BadRequest(
-            "só um DID dedicado a esta organização pode ser atribuído a um ramal dela \
-             — números do pool partilhado ficam disponíveis para todas as orgs"
-                .into(),
-        ));
-    }
-    if did.extension_id.is_some() {
-        return Err(ApiError::Conflict(
-            "este número já está atribuído a outro ramal".into(),
-        ));
-    }
-    let room_active: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM voice_room WHERE did_id = $1 AND status = 'active')",
-    )
-    .bind(req.did_id)
-    .fetch_one(&state.db)
-    .await?;
-    if room_active {
-        return Err(ApiError::Conflict(
-            "este número está em uso por uma sala de voz activa".into(),
-        ));
-    }
-
-    let res = sqlx::query("UPDATE voice_did SET extension_id = $1 WHERE id = $2")
-        .bind(id)
-        .bind(req.did_id)
-        .execute(&state.db)
-        .await;
-    match res {
-        Ok(_) => {}
-        Err(sqlx::Error::Database(dbe)) if dbe.is_unique_violation() => {
-            return Err(ApiError::Conflict(
-                "este ramal já tem outro número atribuído (pedido concorrente)".into(),
-            ))
-        }
-        Err(e) => return Err(e.into()),
-    }
-
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "ramal.did_atribuido",
-        &format!("{} → ramal {}", did.e164, id),
-    )
-    .await;
-
-    Ok(Json(ExtensionDidInfo {
-        did_id: req.did_id,
-        e164: did.e164,
-    }))
+    let caller = crate::extension_pin::admin(&state, org_id, auth.user_id).await?;
+    let numbers = extension_numbers(&state);
+    Ok(Json(numbers.assign(&caller, id, req).await?))
 }
 
 /// `DELETE /api/orgs/{org_id}/extensions/{id}/did` (admin) — desatribui o DID
@@ -954,29 +832,8 @@ pub async fn unassign_extension_did(
     auth: AuthUser,
     Path((org_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let ext_exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM voice_extensions WHERE id = $1 AND org_id = $2)",
-    )
-    .bind(id)
-    .bind(org_id)
-    .fetch_one(&state.db)
-    .await?;
-    if !ext_exists {
-        return Err(ApiError::NotFound);
-    }
-    sqlx::query("UPDATE voice_did SET extension_id = NULL WHERE extension_id = $1")
-        .bind(id)
-        .execute(&state.db)
-        .await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "ramal.did_desatribuido",
-        &id.to_string(),
-    )
-    .await;
+    let caller = crate::extension_pin::admin(&state, org_id, auth.user_id).await?;
+    extension_numbers(&state).release(&caller, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1055,38 +912,9 @@ pub async fn ivr_dialplan_did(
         return Ok(xml_response(XML_NOT_FOUND.into()));
     };
 
-    // O dialplan estático aceita "+" opcional (`^\+?\d{6,15}$` em
-    // 00_delonix_dialin.xml); voice_did.e164 é sempre guardado COM "+"
-    // (voice.rs::create_did valida isso na criação). Tenta as duas formas em
-    // vez de assumir qual delas o FreeSWITCH envia — não encontrar aqui é
-    // sempre seguro (cai no estático), nunca é um erro.
-    let with_plus = if raw_number.starts_with('+') {
-        raw_number.to_string()
-    } else {
-        format!("+{raw_number}")
-    };
-    let without_plus = raw_number.trim_start_matches('+').to_string();
-    let candidates = [with_plus, without_plus];
-
-    #[derive(sqlx::FromRow)]
-    struct Row {
-        sip_username: String,
-        org_id: Uuid,
-    }
-    let mut row: Option<Row> = None;
-    for cand in &candidates {
-        row = sqlx::query_as(
-            "SELECT ve.sip_username, ve.org_id
-               FROM voice_did d JOIN voice_extensions ve ON ve.id = d.extension_id
-              WHERE d.e164 = $1 AND d.active AND ve.active",
-        )
-        .bind(cand)
-        .fetch_optional(&state.db)
-        .await?;
-        if row.is_some() {
-            break;
-        }
-    }
+    // O dialplan estático aceita "+" opcional; não encontrar aqui é sempre
+    // seguro (cai no estático), nunca é um erro.
+    let row = behind_number(&extension_routing(&state), raw_number).await?;
     let Some(row) = row else {
         return Ok(xml_response(XML_NOT_FOUND.into()));
     };
