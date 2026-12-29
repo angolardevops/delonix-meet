@@ -233,7 +233,9 @@ impl RoomRepository for PgRooms {
     }
 
     async fn delete_if_bare(&self, room: &Room) -> Result<Attached, DomainError> {
-        self.delete(room).await.map_err(DomainError::internal)
+        self.delete(room)
+            .await
+            .map_err(crate::legal_hold::delete_error)
     }
 
     /// Numa série, as ocorrências partilham o código: interessa a próxima.

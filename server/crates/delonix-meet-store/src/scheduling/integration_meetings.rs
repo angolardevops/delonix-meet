@@ -199,8 +199,12 @@ impl IntegrationMeetingRepository for PgIntegrationMeetings {
         )
         .bind(room_code)
         .execute(&self.db)
-        .await
-        .map_err(DomainError::internal)?;
-        Ok(deleted.rows_affected() > 0)
+        .await;
+        match deleted {
+            Ok(done) => Ok(done.rows_affected() > 0),
+            // Retida por ordem legal: fica, como a que tem gravações.
+            Err(e) if crate::legal_hold::refusal(&e).is_some() => Ok(false),
+            Err(e) => Err(DomainError::internal(e)),
+        }
     }
 }
