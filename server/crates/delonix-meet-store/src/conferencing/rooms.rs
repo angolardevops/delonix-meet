@@ -97,6 +97,17 @@ impl PgRooms {
         self.one(sqlx::query_as(&sql).bind(id)).await
     }
 
+    /// A sala com este id, para os outros adaptadores do contexto.
+    pub(super) async fn find(db: &PgPool, id: Uuid) -> Result<Option<Room>, DomainError> {
+        let sql = format!("SELECT {COLUMNS} FROM rooms WHERE id = $1");
+        let row: Option<RoomRow> = sqlx::query_as(&sql)
+            .bind(id)
+            .fetch_optional(db)
+            .await
+            .map_err(DomainError::internal)?;
+        Ok(row.map(Into::into))
+    }
+
     pub async fn insert(&self, new: &NewRoom) -> Result<Room, sqlx::Error> {
         let sql = format!(
             "INSERT INTO rooms (code, name, owner_id, topology, waiting_room, e2ee, format)

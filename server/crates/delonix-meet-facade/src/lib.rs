@@ -28,6 +28,7 @@ pub mod directory_sync;
 pub mod domain_proof;
 pub mod email_proof;
 pub mod entry_rules;
+pub mod entry_tickets;
 pub mod extension_access;
 pub mod extension_devices;
 pub mod extension_numbers;
