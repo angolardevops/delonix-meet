@@ -28,6 +28,7 @@
 //! existente em vez de duplicar. Sem isto, cada gravação do evento no Odoo
 //! criaria uma sala nova.
 
+use crate::webhooks::Attempt;
 use axum::{
     extract::{Path, State},
     Json,
@@ -35,6 +36,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use delonix_meet_application::{integration_meetings::IntegrationMeetingsService, meeting_options};
 use delonix_meet_core::DomainError;
+use delonix_meet_domain::scheduling::meeting_event::Moment;
 use delonix_meet_domain::scheduling::{
     integration_meetings::{usable_email, OrgPeople, Resolved, RoomLinks},
     meeting_booking::{NewMeeting, Recurrence, DESCRIPTION_MAX_CHARS},
@@ -390,6 +392,22 @@ pub async fn get_one(
     Ok(Json(service(&state).one(key.org_id, id).await?))
 }
 
+/// Regista um evento fora da transacção que o causou: uma falha perde o aviso, e
+/// não o pedido.
+async fn announce(state: &AppState, meeting: &Meeting, moment: Moment) -> Vec<Attempt> {
+    let audience = crate::meetings::event_audience(state, meeting.owner_id).await;
+    let registered = async {
+        let mut tx = state.db.begin().await?;
+        let queued = crate::meetings::register_event(&mut tx, &audience, meeting, moment).await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(queued)
+    };
+    registered.await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "v1: o registo das entregas falhou");
+        Vec::new()
+    })
+}
+
 /// `POST /api/v1/meetings` — cria (ou reencontra) uma reunião agendada com
 /// sala, anfitrião e convidados.
 #[utoipa::path(
@@ -595,28 +613,7 @@ pub async fn create(
     // O que ganha mesmo assim: as entregas das várias organizações nascem todas
     // ou nenhuma, e uma vez nascidas o varredor e o `retry_due` recuperam-nas.
     // O dono lê-se ANTES da transacção (as consultas usam a pool).
-    let dono = crate::meetings::dono_do_evento(&state, host_id).await;
-    let fila = match (dono, state.db.begin().await) {
-        (Some(d), Ok(mut tx)) => {
-            let ctx = crate::meetings::monta_meeting_webhook(d, &meeting, "meeting.created");
-            match crate::meetings::enqueue_meeting_webhook(&mut tx, ctx, "meeting.created").await {
-                Ok(f) if tx.commit().await.is_ok() => f,
-                Ok(_) => {
-                    tracing::warn!("v1: o registo das entregas não ficou");
-                    Vec::new()
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "v1: o registo das entregas falhou");
-                    Vec::new()
-                }
-            }
-        }
-        (None, _) => Vec::new(),
-        (_, Err(e)) => {
-            tracing::warn!(error = %e, "v1: sem transacção para registar as entregas");
-            Vec::new()
-        }
-    };
+    let fila = announce(&state, &meeting, Moment::Created).await;
     crate::webhooks::envia(&state, fila).await;
     crate::audit::log(
         &state.db,
@@ -733,28 +730,7 @@ pub async fn ring(
     // O que ganha mesmo assim: as entregas das várias organizações nascem todas
     // ou nenhuma, e uma vez nascidas o varredor e o `retry_due` recuperam-nas.
     // O dono lê-se ANTES da transacção (as consultas usam a pool).
-    let dono = crate::meetings::dono_do_evento(&state, meeting.owner_id).await;
-    let fila = match (dono, state.db.begin().await) {
-        (Some(d), Ok(mut tx)) => {
-            let ctx = crate::meetings::monta_meeting_webhook(d, &meeting, "meeting.started");
-            match crate::meetings::enqueue_meeting_webhook(&mut tx, ctx, "meeting.started").await {
-                Ok(f) if tx.commit().await.is_ok() => f,
-                Ok(_) => {
-                    tracing::warn!("v1: o registo das entregas não ficou");
-                    Vec::new()
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "v1: o registo das entregas falhou");
-                    Vec::new()
-                }
-            }
-        }
-        (None, _) => Vec::new(),
-        (_, Err(e)) => {
-            tracing::warn!(error = %e, "v1: sem transacção para registar as entregas");
-            Vec::new()
-        }
-    };
+    let fila = announce(&state, &meeting, Moment::Started).await;
     crate::webhooks::envia(&state, fila).await;
     tracing::info!(%id, ringing = ringing.len(), offline = offline.len(), "ring por API");
 
