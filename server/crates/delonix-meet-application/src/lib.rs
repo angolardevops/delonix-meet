@@ -42,6 +42,7 @@ pub mod own_account;
 pub mod passkeys;
 pub mod password_recovery;
 pub mod password_reset;
+pub mod personal_room;
 pub mod profile;
 pub mod provisioning;
 pub mod quarantine;

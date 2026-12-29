@@ -3,9 +3,12 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use delonix_meet_core::DomainError;
-use delonix_meet_domain::conferencing::{
-    personal_room::{DEFAULT_TOPOLOGY, DEFAULT_WAITING_ROOM},
-    room::{Attached, Booking, Cursor, NewRoom, Room, RoomRepository},
+use delonix_meet_domain::{
+    conferencing::{
+        personal_room::{PersonalRooms, DEFAULT_TOPOLOGY, DEFAULT_WAITING_ROOM},
+        room::{Attached, Booking, Cursor, NewRoom, Room, RoomRepository},
+    },
+    identity::own_account::not_found,
 };
 use sqlx::{postgres::PgArguments, query::QueryAs, PgPool, Postgres};
 use uuid::Uuid;
@@ -112,7 +115,7 @@ impl PgRooms {
         made.await?.ok_or(sqlx::Error::RowNotFound)
     }
 
-    pub async fn personal(&self, owner_id: Uuid) -> Result<Option<Room>, sqlx::Error> {
+    async fn personal(&self, owner_id: Uuid) -> Result<Option<Room>, sqlx::Error> {
         let sql = format!("SELECT {COLUMNS} FROM rooms WHERE owner_id = $1 AND is_personal");
         self.one(sqlx::query_as(&sql).bind(owner_id)).await
     }
@@ -120,7 +123,7 @@ impl PgRooms {
     /// A sala pessoal, criada na primeira chamada. O árbitro entre pedidos
     /// simultâneos é o índice único parcial `rooms_personal_owner_uidx`
     /// (migração 0047): um ganha, e o outro não insere nada e lê a do vencedor.
-    pub async fn ensure_personal(
+    async fn ensure_personal(
         &self,
         owner_id: Uuid,
         default_name: &str,
@@ -148,29 +151,6 @@ impl PgRooms {
                 winner.ok_or(sqlx::Error::RowNotFound)
             }
         }
-    }
-
-    pub async fn change_personal(
-        &self,
-        owner_id: Uuid,
-        name: Option<&str>,
-        waiting_room: Option<bool>,
-    ) -> Result<Option<Room>, sqlx::Error> {
-        let sql = format!(
-            "UPDATE rooms SET name = COALESCE($2, name), waiting_room = COALESCE($3, waiting_room)
-              WHERE owner_id = $1 AND is_personal RETURNING {COLUMNS}"
-        );
-        let query = sqlx::query_as(&sql).bind(owner_id).bind(name);
-        self.one(query.bind(waiting_room)).await
-    }
-
-    /// O código antigo deixa de existir no mesmo `UPDATE`.
-    pub async fn rotate_personal_code(&self, owner_id: Uuid) -> Result<Option<Room>, sqlx::Error> {
-        let sql = format!(
-            "UPDATE rooms SET code = $2 WHERE owner_id = $1 AND is_personal RETURNING {COLUMNS}"
-        );
-        let rotated = self.with_new_code(|code| sqlx::query_as(&sql).bind(owner_id).bind(code));
-        rotated.await
     }
 
     async fn delete(&self, room: &Room) -> Result<Attached, sqlx::Error> {
@@ -249,7 +229,7 @@ impl RoomRepository for PgRooms {
         let sql = format!("UPDATE rooms SET allow_guests = $1 WHERE id = $2 RETURNING {COLUMNS}");
         let changed = self.one(sqlx::query_as(&sql).bind(allow).bind(id)).await;
         let changed = changed.map_err(DomainError::internal)?;
-        changed.ok_or_else(delonix_meet_domain::identity::own_account::not_found)
+        changed.ok_or_else(not_found)
     }
 
     async fn delete_if_bare(&self, room: &Room) -> Result<Attached, DomainError> {
@@ -275,5 +255,48 @@ impl RoomRepository for PgRooms {
             duration_min,
             started,
         }))
+    }
+}
+
+#[async_trait]
+impl PersonalRooms for PgRooms {
+    async fn owner_name(&self, owner: Uuid) -> Result<String, DomainError> {
+        let name = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+            .bind(owner)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(DomainError::internal)?;
+        name.ok_or_else(not_found)
+    }
+
+    async fn ensure(&self, owner: Uuid, default_name: &str) -> Result<Room, DomainError> {
+        let room = self.ensure_personal(owner, default_name).await;
+        room.map_err(DomainError::internal)
+    }
+
+    async fn change(
+        &self,
+        owner: Uuid,
+        name: Option<&str>,
+        waiting_room: Option<bool>,
+    ) -> Result<Room, DomainError> {
+        let sql = format!(
+            "UPDATE rooms SET name = COALESCE($2, name), waiting_room = COALESCE($3, waiting_room)
+              WHERE owner_id = $1 AND is_personal RETURNING {COLUMNS}"
+        );
+        let query = sqlx::query_as(&sql).bind(owner).bind(name);
+        let changed = self.one(query.bind(waiting_room)).await;
+        changed
+            .map_err(DomainError::internal)?
+            .ok_or_else(not_found)
+    }
+
+    async fn rotate_code(&self, owner: Uuid) -> Result<Room, DomainError> {
+        let sql = format!(
+            "UPDATE rooms SET code = $2 WHERE owner_id = $1 AND is_personal RETURNING {COLUMNS}"
+        );
+        let rotated = self.with_new_code(|code| sqlx::query_as(&sql).bind(owner).bind(code));
+        let rotated = rotated.await.map_err(DomainError::internal)?;
+        rotated.ok_or_else(not_found)
     }
 }
