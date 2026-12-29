@@ -13,7 +13,6 @@
 //!
 //! O molde é o do `meetings::run_quarantine_sweeper`, que é o que está certo.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -116,6 +115,7 @@ impl Default for Filas {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     /// **O defeito que isto guarda.** Treze dos catorze ciclos de fundo não
     /// param no shutdown: são abortados a meio da volta. Este sai no topo do
