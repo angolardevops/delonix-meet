@@ -239,7 +239,7 @@ pub struct ApiDoc;
 
 /// Páginas de emissão da organização, por data de criação.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/live-pages", tag = "live-pages",
+    get, path = "/api/orgs/{org_id}/live-pages", operation_id = "list_live_pages", tag = "live-pages",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ListQuery),
     responses(
@@ -267,7 +267,7 @@ pub async fn list(
 
 /// Cria uma página. O endereço é sorteado pelo servidor.
 #[utoipa::path(
-    post, path = "/api/orgs/{org_id}/live-pages", tag = "live-pages",
+    post, path = "/api/orgs/{org_id}/live-pages", operation_id = "create_live_page", tag = "live-pages",
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     request_body = CreateLivePageReq,
@@ -294,7 +294,7 @@ pub async fn create(
 /// Muda o título ou quem pode ver. Fechar uma página corta os espectadores sem
 /// sessão em segundos.
 #[utoipa::path(
-    patch, path = "/api/orgs/{org_id}/live-pages/{page_id}", tag = "live-pages",
+    patch, path = "/api/orgs/{org_id}/live-pages/{page_id}", operation_id = "update_live_page", tag = "live-pages",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("page_id" = Uuid, Path)),
     request_body = UpdateLivePageReq,
@@ -323,7 +323,7 @@ pub async fn update(
 
 /// Apaga uma página que não esteja no ar.
 #[utoipa::path(
-    delete, path = "/api/orgs/{org_id}/live-pages/{page_id}", tag = "live-pages",
+    delete, path = "/api/orgs/{org_id}/live-pages/{page_id}", operation_id = "delete_live_page", tag = "live-pages",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("page_id" = Uuid, Path)),
     responses(

@@ -195,7 +195,7 @@ pub async fn issue(
 /// uso único, 60 segundos. Inexistente, usado, vencido ou de outra origem dão
 /// a mesma resposta.
 #[utoipa::path(
-    post, path = "/api/entry", tag = "rooms",
+    post, path = "/api/entry", operation_id = "redeem_entry", tag = "rooms",
     request_body = EntryReq,
     responses(
         (status = 200, body = EntryResp),

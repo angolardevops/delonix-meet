@@ -85,7 +85,7 @@ fn service(
 
 /// `GET /api/recordings/{id}/captions`.
 #[utoipa::path(
-    get, path = "/api/recordings/{recording_id}/captions", tag = "recordings",
+    get, path = "/api/recordings/{recording_id}/captions", operation_id = "list_recording_captions", tag = "recordings",
     security(("session" = [])),
     params(("recording_id" = Uuid, Path, description = "Gravação.")),
     responses(
@@ -105,7 +105,7 @@ pub async fn list(
 
 /// `GET /api/recordings/{id}/captions/{lang}` — metadados e o VTT.
 #[utoipa::path(
-    get, path = "/api/recordings/{recording_id}/captions/{lang}", tag = "recordings",
+    get, path = "/api/recordings/{recording_id}/captions/{lang}", operation_id = "get_recording_captions", tag = "recordings",
     security(("session" = [])),
     params(("recording_id" = Uuid, Path, description = "Gravação."), ("lang" = String, Path, description = "Língua BCP-47 (ex.: pt, en).")),
     responses(
@@ -176,7 +176,7 @@ pub async fn put(
 
 /// `PATCH /api/recordings/{id}/captions/{lang}` — publicar ou despublicar.
 #[utoipa::path(
-    patch, path = "/api/recordings/{recording_id}/captions/{lang}", tag = "recordings",
+    patch, path = "/api/recordings/{recording_id}/captions/{lang}", operation_id = "update_recording_captions", tag = "recordings",
     security(("session" = [])),
     params(("recording_id" = Uuid, Path, description = "Gravação."), ("lang" = String, Path, description = "Língua BCP-47 (ex.: pt, en).")),
     request_body = PatchCaptionReq,
@@ -200,7 +200,7 @@ pub async fn patch(
 
 /// `DELETE /api/recordings/{id}/captions/{lang}`.
 #[utoipa::path(
-    delete, path = "/api/recordings/{recording_id}/captions/{lang}", tag = "recordings",
+    delete, path = "/api/recordings/{recording_id}/captions/{lang}", operation_id = "delete_recording_captions", tag = "recordings",
     security(("session" = [])),
     params(("recording_id" = Uuid, Path, description = "Gravação."), ("lang" = String, Path, description = "Língua BCP-47 (ex.: pt, en).")),
     responses(
@@ -226,7 +226,7 @@ pub async fn delete(
 ///   plano — `202` + a legenda em `generating`; o progresso lê-se em
 ///   `GET …/captions/{lang}`.
 #[utoipa::path(
-    post, path = "/api/recordings/{recording_id}/captions/generate", tag = "recordings",
+    post, path = "/api/recordings/{recording_id}/captions/generate", operation_id = "generate_recording_captions", tag = "recordings",
     security(("session" = [])),
     params(("recording_id" = Uuid, Path, description = "Gravação.")),
     request_body = GenerateCaptionReq,

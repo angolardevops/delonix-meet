@@ -69,7 +69,7 @@ fn service(state: &Arc<AppState>) -> Service {
 
 /// Pede um email de reposição. **Pública**: quem a usa está fora da conta.
 #[utoipa::path(
-    post, path = "/api/password-resets/request", tag = "directory",
+    post, path = "/api/password-resets/request", operation_id = "request_password_reset", tag = "directory",
     request_body = PasswordRecoveryReq,
     responses(
         (status = 202, body = PasswordRecoveryAccepted, description = "Sempre o mesmo, exista a conta ou não: se o endereço for de uma conta com o email provado, sai um link."),

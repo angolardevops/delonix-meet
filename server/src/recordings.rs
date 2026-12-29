@@ -332,7 +332,7 @@ pub struct UploadQuery {
 /// multipart); o `Content-Type` não é verificado. Máximo 512 MiB. Só quem
 /// participou na sala pode carregar — senão **401**, não 403.
 #[utoipa::path(
-    post, path = "/api/rooms/{room_code}/recordings", tag = "recordings",
+    post, path = "/api/rooms/{room_code}/recordings", operation_id = "upload_room_recording", tag = "recordings",
     security(("session" = [])),
     params(("room_code" = String, Path, description = "Código da sala."), UploadQuery),
     request_body(content = inline(WebmBytes), content_type = "video/webm", description = "Ficheiro webm em bruto."),
@@ -378,7 +378,7 @@ pub async fn upload(
 // Antes devolvia seis campos sem estado, e o painel oferecia «descarregar»
 // sobre uma gravação a compor, falhada, ou que o `?dl=1` ia recusar (R59).
 #[utoipa::path(
-    get, path = "/api/rooms/{room_code}/recordings", tag = "recordings",
+    get, path = "/api/rooms/{room_code}/recordings", operation_id = "list_room_recordings", tag = "recordings",
     security(("session" = [])),
     params(("room_code" = String, Path, description = "Código da sala.")),
     responses(
@@ -500,7 +500,7 @@ pub struct DownloadQuery {
 /// caminho é o `src` do leitor de vídeo e o link de download do web, e não
 /// muda de representação.
 #[utoipa::path(
-    get, path = "/api/recordings/{recording_id}/content", tag = "recordings",
+    get, path = "/api/recordings/{recording_id}/content", operation_id = "download_recording", tag = "recordings",
     security(("session" = [])),
     params(("recording_id" = Uuid, Path), DownloadQuery),
     responses(
@@ -948,7 +948,7 @@ pub async fn get_metadata(
 /// Altera nome, descrição, etiquetas e tipo. Só o dono ou um admin activo da
 /// org do dono. A publicação NÃO se muda por aqui: é `POST …/publish`.
 #[utoipa::path(
-    patch, path = "/api/recordings/{recording_id}", tag = "recordings",
+    patch, path = "/api/recordings/{recording_id}", operation_id = "update_recording", tag = "recordings",
     security(("session" = [])),
     params(("recording_id" = Uuid, Path)),
     request_body = UpdateRecordingReq,

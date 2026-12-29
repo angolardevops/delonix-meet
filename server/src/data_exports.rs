@@ -196,7 +196,7 @@ pub async fn sweep_expired(state: &AppState) -> Result<usize, DomainError> {
 
 /// Pede uma exportação dos meus dados. Uma de cada vez e no máximo 3 por 24 h.
 #[utoipa::path(
-    post, path = "/api/users/me/data-exports", tag = "account",
+    post, path = "/api/users/me/data-exports", operation_id = "create_data_export", tag = "account",
     security(("session" = [])),
     responses(
         (status = 202, body = DataExport, headers(("Location" = String))),
@@ -222,7 +222,7 @@ pub async fn create(
 
 /// Os meus pedidos de exportação, mais recentes primeiro.
 #[utoipa::path(
-    get, path = "/api/users/me/data-exports", tag = "account",
+    get, path = "/api/users/me/data-exports", operation_id = "list_data_exports", tag = "account",
     security(("session" = [])),
     params(ListQuery),
     responses(
@@ -242,7 +242,7 @@ pub async fn list(
 
 /// Um pedido meu.
 #[utoipa::path(
-    get, path = "/api/users/me/data-exports/{export_id}", tag = "account",
+    get, path = "/api/users/me/data-exports/{export_id}", operation_id = "get_data_export", tag = "account",
     security(("session" = [])),
     params(("export_id" = Uuid, Path)),
     responses(
@@ -284,7 +284,7 @@ pub async fn download_link(
 /// O ZIP. Sem sessão: vale a assinatura. Assinatura errada, prazo expirado,
 /// ficheiro apagado ou inexistente dão todos `404`.
 #[utoipa::path(
-    get, path = "/api/users/me/data-exports/{export_id}/content", tag = "account",
+    get, path = "/api/users/me/data-exports/{export_id}/content", operation_id = "download_data_export", tag = "account",
     security(()),
     params(("export_id" = Uuid, Path), ContentQuery),
     responses(

@@ -96,7 +96,7 @@ async fn exige(state: &AppState, org_id: Uuid, user_id: Uuid) -> Result<(), ApiE
 
 /// `GET /api/orgs/{org_id}/legal-holds`
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/legal-holds", tag = "organizations",
+    get, path = "/api/orgs/{org_id}/legal-holds", operation_id = "list_legal_holds", tag = "organizations",
     security(("session" = [])),
     params(("org_id" = Uuid, Path, description = "Organização.")),
     responses(
@@ -123,7 +123,7 @@ pub async fn list(
 
 /// `POST /api/orgs/{org_id}/legal-holds`
 #[utoipa::path(
-    post, path = "/api/orgs/{org_id}/legal-holds", tag = "organizations",
+    post, path = "/api/orgs/{org_id}/legal-holds", operation_id = "create_legal_hold", tag = "organizations",
     security(("session" = [])),
     params(("org_id" = Uuid, Path, description = "Organização.")),
     request_body = CreateLegalHoldReq,

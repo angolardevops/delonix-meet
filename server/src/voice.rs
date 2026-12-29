@@ -117,7 +117,7 @@ pub(crate) fn dial_in(state: &AppState) -> DialInService<PgDialIn, People<'_>> {
 /// ACTIVO dessa organização; senão `404` (`voice.room_not_found`), a mesma
 /// resposta de um código inexistente.
 #[utoipa::path(
-    post, path = "/api/orgs/{org_id}/voice/rooms", tag = "voice",
+    post, path = "/api/orgs/{org_id}/voice/rooms", operation_id = "create_voice_room", tag = "voice",
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     request_body = CreateVoiceRoomReq,
@@ -141,7 +141,7 @@ pub async fn create_room(
 
 /// Detalhes de uma sala de voz (membro da org dona). Inclui o PIN.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/voice/rooms/{voice_room_id}", tag = "voice",
+    get, path = "/api/orgs/{org_id}/voice/rooms/{voice_room_id}", operation_id = "get_voice_room", tag = "voice",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("voice_room_id" = Uuid, Path)),
     responses(

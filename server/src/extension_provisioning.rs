@@ -154,7 +154,7 @@ struct ExtensionRow {
 /// com efeito (gasta o bilhete e troca a password SIP) porque é assim que o
 /// Linphone descarrega a configuração — não há outro verbo à escolha.
 #[utoipa::path(
-    get, path = "/api/public/extension-provisioning/{token}", tag = "voice",
+    get, path = "/api/public/extension-provisioning/{token}", operation_id = "redeem_extension_provisioning", tag = "voice",
     params(("token" = String, Path, description = "O bilhete do QR (64 hex).")),
     responses(
         (status = 200, body = String, content_type = "application/xml", description = "Configuração `lpconfig` do Linphone, com uma password SIP nova. `Cache-Control: no-store`."),

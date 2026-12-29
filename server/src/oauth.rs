@@ -163,7 +163,7 @@ pub struct RegisterResp {
 }
 
 #[utoipa::path(
-    post, path = "/api/oauth/register", tag = "oauth",
+    post, path = "/api/oauth/register", operation_id = "register_oauth_client", tag = "oauth",
     request_body = RegisterReq,
     responses(
         (status = 201, body = RegisterResp, description = "Cliente registado (RFC 7591)."),
@@ -843,7 +843,7 @@ pub struct RevokeReq {
 /// verificado contra a sessão em cada pedido — quem quer cortar JÁ termina a
 /// sessão, que é a porta que existe para isso.
 #[utoipa::path(
-    post, path = "/api/oauth/revoke", tag = "oauth",
+    post, path = "/api/oauth/revoke", operation_id = "revoke_oauth_token", tag = "oauth",
     request_body = RevokeReq,
     responses(
         (status = 200, description = "Revogado — ou nunca existiu; a resposta é a mesma (RFC 7009)."),

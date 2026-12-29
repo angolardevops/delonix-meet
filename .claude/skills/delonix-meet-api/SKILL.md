@@ -131,6 +131,9 @@ dentro de `/api/v1` — a catraca conta `rotas_v1_com_sessao`.
 12. **Documentação:** `#[utoipa::path]` no handler, em qualquer das quatro superfícies; o
     spec regenera-se e commita-se, e o `check-openapi.sh` falha se o gerado diferir do
     commitado ou se uma rota montada não tiver anotação.
+    Um handler com nome genérico (`list`, `create`, `get_one`…) leva
+    `operation_id = "list_webhooks"`: o nome é a chave por que o cliente gerado chama a
+    operação, e repetido apaga a outra. O teste `every_operation_has_its_own_id` recusa.
 13. **Chave de API (v1):** um `Scope` do catálogo, `key.require(…)?` na primeira linha do
     handler, e uma linha em `tests/api_key_scopes.rs::routes` (R170/R171).
 

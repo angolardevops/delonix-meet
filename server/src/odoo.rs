@@ -252,7 +252,7 @@ pub struct OdooTokenResp {
 ///
 /// Invalida o token anterior e ACTIVA a integração (`odoo_enabled = true`).
 #[utoipa::path(
-    post, path = "/api/orgs/{org_id}/integrations/odoo/rotate-token", tag = "odoo",
+    post, path = "/api/orgs/{org_id}/integrations/odoo/rotate-token", operation_id = "rotate_odoo_token", tag = "odoo",
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     responses(

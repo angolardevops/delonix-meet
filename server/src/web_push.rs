@@ -239,7 +239,7 @@ fn chaves_do_browser(p256dh: &str, auth: &str) -> Result<(PublicKey, Auth), ApiE
 
 /// `GET /api/users/me/push`
 #[utoipa::path(
-    get, path = "/api/users/me/push", tag = "notifications",
+    get, path = "/api/users/me/push", operation_id = "get_push_status", tag = "notifications",
     security(("session" = [])),
     responses(
         (status = 200, body = WebPushStatus, description = "Se o Web Push está ligado nesta instalação, a chave pública VAPID e quantos browsers desta pessoa estão subscritos."),

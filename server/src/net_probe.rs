@@ -66,7 +66,7 @@ fn clamp_bytes(pedido: Option<usize>) -> usize {
 }
 
 #[utoipa::path(
-    get, path = "/api/net-probe", tag = "platform",
+    get, path = "/api/net-probe", operation_id = "download_net_probe", tag = "platform",
     security(("session" = [])),
     params(("bytes" = Option<usize>, Query, description = "Quantos bytes de ruído devolver (limitado).")),
     responses(
@@ -90,7 +90,7 @@ pub async fn download(auth: AuthUser, Query(q): Query<ProbeQuery>) -> Result<Res
 }
 
 #[utoipa::path(
-    post, path = "/api/net-probe", tag = "platform",
+    post, path = "/api/net-probe", operation_id = "upload_net_probe", tag = "platform",
     security(("session" = [])),
     request_body(content = Vec<u8>, content_type = "application/octet-stream"),
     responses(

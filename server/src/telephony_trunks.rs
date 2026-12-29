@@ -190,7 +190,7 @@ fn service(
 
 /// Operadoras da org pela ordem de encaminhamento, com estado medido.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/telephony/trunks", tag = "telephony",
+    get, path = "/api/orgs/{org_id}/telephony/trunks", operation_id = "list_trunks", tag = "telephony",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), TrunkListQuery),
     responses(
@@ -220,7 +220,7 @@ pub async fn list(
 
 /// Cria uma operadora no FIM da ordem.
 #[utoipa::path(
-    post, path = "/api/orgs/{org_id}/telephony/trunks", tag = "telephony",
+    post, path = "/api/orgs/{org_id}/telephony/trunks", operation_id = "create_trunk", tag = "telephony",
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     request_body = CreateTrunkReq,
@@ -248,7 +248,7 @@ pub async fn create(
 
 /// Uma operadora, com estado medido.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/telephony/trunks/{trunk_id}", tag = "telephony",
+    get, path = "/api/orgs/{org_id}/telephony/trunks/{trunk_id}", operation_id = "get_trunk", tag = "telephony",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("trunk_id" = Uuid, Path), StatusQuery),
     responses(
@@ -273,7 +273,7 @@ pub async fn get_one(
 
 /// Alteração parcial. A password é write-only (`""` apaga-a).
 #[utoipa::path(
-    patch, path = "/api/orgs/{org_id}/telephony/trunks/{trunk_id}", tag = "telephony",
+    patch, path = "/api/orgs/{org_id}/telephony/trunks/{trunk_id}", operation_id = "update_trunk", tag = "telephony",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("trunk_id" = Uuid, Path)),
     request_body = UpdateTrunkReq,
@@ -336,7 +336,7 @@ fn refresh_gateway(state: &AppState, trunk_id: Uuid) {
 
 /// Apaga uma operadora. `409 telephony.trunk_in_use` se o plano de marcação a usa.
 #[utoipa::path(
-    delete, path = "/api/orgs/{org_id}/telephony/trunks/{trunk_id}", tag = "telephony",
+    delete, path = "/api/orgs/{org_id}/telephony/trunks/{trunk_id}", operation_id = "delete_trunk", tag = "telephony",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("trunk_id" = Uuid, Path)),
     responses(

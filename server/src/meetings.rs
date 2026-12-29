@@ -259,7 +259,7 @@ pub struct CreateMeetingResp {
 }
 
 #[utoipa::path(
-    post, path = "/api/meetings", tag = "meetings",
+    post, path = "/api/meetings", operation_id = "create_meeting", tag = "meetings",
     security(("session" = [])),
     request_body = CreateMeetingReq,
     responses(
@@ -394,7 +394,7 @@ fn agenda(state: &AppState) -> AgendaService<PgAgenda> {
 
 /// Reuniões do utilizador: as que criou + aquelas para que foi convidado.
 #[utoipa::path(
-    get, path = "/api/meetings", tag = "meetings",
+    get, path = "/api/meetings", operation_id = "list_meetings", tag = "meetings",
     security(("session" = [])),
     params(crate::search::SearchParams),
     responses(
@@ -485,7 +485,7 @@ fn changes(
 }
 
 #[utoipa::path(
-    delete, path = "/api/meetings/{meeting_id}", tag = "meetings",
+    delete, path = "/api/meetings/{meeting_id}", operation_id = "delete_meeting", tag = "meetings",
     security(("session" = [])),
     params(("meeting_id" = Uuid, Path, description = "Id da reunião")),
     responses(
@@ -878,7 +878,7 @@ pub async fn start(
 
 /// Uma reunião (dono ou convidado). Recurso completo: existe `DELETE`, existe `GET`.
 #[utoipa::path(
-    get, path = "/api/meetings/{meeting_id}", tag = "meetings",
+    get, path = "/api/meetings/{meeting_id}", operation_id = "get_meeting", tag = "meetings",
     security(("session" = [])),
     params(("meeting_id" = Uuid, Path, description = "Id da reunião")),
     responses(
@@ -900,7 +900,7 @@ pub async fn get_one(
 /// seguintes, e a gravação automática para a próxima vez que o anfitrião
 /// entrar numa sala ainda sem gravação.
 #[utoipa::path(
-    patch, path = "/api/meetings/{meeting_id}", tag = "meetings",
+    patch, path = "/api/meetings/{meeting_id}", operation_id = "update_meeting", tag = "meetings",
     security(("session" = [])),
     params(("meeting_id" = Uuid, Path, description = "Id da reunião")),
     request_body = PatchMeetingOptionsReq,

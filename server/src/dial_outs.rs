@@ -179,7 +179,7 @@ fn bridge_target(state: &AppState) -> Option<std::net::SocketAddr> {
 
 /// Faz tocar um ramal e põe a perna na sala.
 #[utoipa::path(
-    post, path = "/api/rooms/{room_code}/dial-outs", tag = "dial-outs",
+    post, path = "/api/rooms/{room_code}/dial-outs", operation_id = "create_dial_out", tag = "dial-outs",
     security(("session" = [])),
     params(("room_code" = String, Path, description = "Código da sala."), ("room" = Option<String>, Query, description = "O mesmo código: chave de afinidade do balanceador.")),
     request_body = CreateDialOutReq,
@@ -309,7 +309,7 @@ async fn aguardar_aparelho(state: &Arc<AppState>, calls: &Service, call: &Placed
 
 /// Os pedidos da sala, do mais recente para o mais antigo.
 #[utoipa::path(
-    get, path = "/api/rooms/{room_code}/dial-outs", tag = "dial-outs",
+    get, path = "/api/rooms/{room_code}/dial-outs", operation_id = "list_dial_outs", tag = "dial-outs",
     security(("session" = [])),
     params(("room_code" = String, Path, description = "Código da sala."), ("room" = Option<String>, Query, description = "O mesmo código: chave de afinidade do balanceador."), ListQuery),
     responses(

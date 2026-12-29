@@ -119,7 +119,7 @@ fn service(state: &AppState) -> RecordingClipsService<PgShelf, PgClips, DiskFile
 /// `POST /api/recordings/{id}/clips` — pede um recorte. `202`: a composição é
 /// em segundo plano, e o estado lê-se no próprio recorte.
 #[utoipa::path(
-    post, path = "/api/recordings/{recording_id}/clips", tag = "recordings",
+    post, path = "/api/recordings/{recording_id}/clips", operation_id = "create_recording_clip", tag = "recordings",
     security(("session" = [])),
     params(("recording_id" = Uuid, Path, description = "Gravação de origem.")),
     request_body = CreateClipReq,
@@ -144,7 +144,7 @@ pub async fn create(
 
 /// `GET /api/recordings/{id}/clips` — os recortes desta gravação.
 #[utoipa::path(
-    get, path = "/api/recordings/{recording_id}/clips", tag = "recordings",
+    get, path = "/api/recordings/{recording_id}/clips", operation_id = "list_recording_clips", tag = "recordings",
     security(("session" = [])),
     params(("recording_id" = Uuid, Path, description = "Gravação."), PageQuery),
     responses(
@@ -169,7 +169,7 @@ pub async fn list(
 
 /// `GET /api/recordings/{id}/clips/{clip_id}` — um recorte, com o estado.
 #[utoipa::path(
-    get, path = "/api/recordings/{recording_id}/clips/{clip_id}", tag = "recordings",
+    get, path = "/api/recordings/{recording_id}/clips/{clip_id}", operation_id = "get_recording_clip", tag = "recordings",
     security(("session" = [])),
     params(
         ("recording_id" = Uuid, Path, description = "Gravação."),
@@ -192,7 +192,7 @@ pub async fn get_one(
 
 /// `GET /api/recordings/{id}/clips/{clip_id}/content` — o ficheiro.
 #[utoipa::path(
-    get, path = "/api/recordings/{recording_id}/clips/{clip_id}/content", tag = "recordings",
+    get, path = "/api/recordings/{recording_id}/clips/{clip_id}/content", operation_id = "download_recording_clip", tag = "recordings",
     security(("session" = [])),
     params(
         ("recording_id" = Uuid, Path, description = "Gravação."),
@@ -256,7 +256,7 @@ pub async fn captions(
 
 /// `DELETE /api/recordings/{id}/clips/{clip_id}` — apaga o recorte e o ficheiro.
 #[utoipa::path(
-    delete, path = "/api/recordings/{recording_id}/clips/{clip_id}", tag = "recordings",
+    delete, path = "/api/recordings/{recording_id}/clips/{clip_id}", operation_id = "delete_recording_clip", tag = "recordings",
     security(("session" = [])),
     params(
         ("recording_id" = Uuid, Path, description = "Gravação."),

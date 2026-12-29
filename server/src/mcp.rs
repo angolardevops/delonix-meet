@@ -254,7 +254,7 @@ pub async fn post(State(state): State<Arc<AppState>>, auth: McpAuth, body: Strin
 
 /// `GET /api/mcp` — o fluxo de eventos do servidor para o cliente.
 #[utoipa::path(
-    get, path = "/api/mcp", tag = "mcp",
+    get, path = "/api/mcp", operation_id = "mcp_get", tag = "mcp",
     security(("mcp" = [])),
     responses(
         (status = 405, description = "Não há fluxo: nenhuma tool emite notificações por iniciativa do servidor."),
@@ -267,7 +267,7 @@ pub async fn get(_auth: McpAuth) -> Response {
 
 /// `DELETE /api/mcp` — terminar a sessão MCP.
 #[utoipa::path(
-    delete, path = "/api/mcp", tag = "mcp",
+    delete, path = "/api/mcp", operation_id = "mcp_delete", tag = "mcp",
     security(("mcp" = [])),
     responses(
         (status = 405, description = "Não há sessão MCP para terminar: quem corta o agente termina a SESSÃO em «A minha conta», ou retira o consentimento."),
