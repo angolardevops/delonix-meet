@@ -58,6 +58,7 @@ pub mod recording_upload;
 pub mod registration;
 pub mod role;
 pub mod role_conflict;
+pub mod room_activity;
 pub mod rooms;
 pub mod seats;
 pub mod segregation;

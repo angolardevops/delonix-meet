@@ -8557,7 +8557,7 @@
         "type": "object"
       },
       "QosSample": {
-        "description": "Amostra de qualidade reportada pelo CLIENTE.\n\nTudo aqui vem de fora e é tratado como tal: cada campo é limitado a um\nintervalo plausível antes de ser gravado (ver `clamp_opt`/`clamp_pct`). Um\ncliente alterado que mandasse `nack: 2_000_000_000` não pode envenenar as\nmédias do painel do administrador nem rebentar um `INT`.\n\nTodos os campos novos são `Option` com `#[serde(default)]`: um cliente com a\napp em cache antiga continua a reportar só os três originais, e a amostra\ndele continua a contar. Exigi-los perderia exactamente as amostras das\nsessões mais problemáticas.",
+        "description": "Amostra de qualidade reportada pelo CLIENTE.\n\nTudo aqui vem de fora e é tratado como tal: cada campo é limitado a um\nintervalo plausível antes de ser gravado. Um\ncliente alterado que mandasse `nack: 2_000_000_000` não pode envenenar as\nmédias do painel do administrador nem rebentar um `INT`.\n\nTodos os campos novos são `Option` com `#[serde(default)]`: um cliente com a\napp em cache antiga continua a reportar só os três originais, e a amostra\ndele continua a contar. Exigi-los perderia exactamente as amostras das\nsessões mais problemáticas.",
         "properties": {
           "candidate_pair": {
             "type": [
@@ -40932,7 +40932,7 @@
         "operationId": "invite_to_room",
         "parameters": [
           {
-            "description": "Código da sala (sensível a maiúsculas).",
+            "description": "Código da sala.",
             "in": "path",
             "name": "room_code",
             "required": true,
@@ -41008,7 +41008,7 @@
             "session": []
           }
         ],
-        "summary": "Faz tocar os dispositivos de colegas de organização para a sala em curso.\nSem acesso à sala devolve **403**. O código NÃO é normalizado.",
+        "summary": "Faz tocar os dispositivos de colegas de organização para a sala em curso.\nSem acesso à sala devolve **403**.",
         "tags": [
           "rooms"
         ]
@@ -41074,11 +41074,11 @@
     },
     "/api/rooms/{room_code}/join-timings": {
       "post": {
-        "description": "Valores limitados a 10 minutos (`ice_restarts`/`reconnects` a 1000) antes\nde gravar. Sem acesso à sala devolve **401**, não 403.",
+        "description": "Valores limitados a 10 minutos (`ice_restarts`/`reconnects` a 1000) antes\nde gravar. Sem acesso à sala devolve **403**.",
         "operationId": "post_timings",
         "parameters": [
           {
-            "description": "Código da sala (sensível a maiúsculas).",
+            "description": "Código da sala.",
             "in": "path",
             "name": "room_code",
             "required": true,
@@ -41206,7 +41206,7 @@
         "operationId": "room_chat",
         "parameters": [
           {
-            "description": "Código da sala (sensível a maiúsculas).",
+            "description": "Código da sala.",
             "in": "path",
             "name": "room_code",
             "required": true,
@@ -41478,7 +41478,7 @@
         "operationId": "post_qos",
         "parameters": [
           {
-            "description": "Código da sala (sensível a maiúsculas).",
+            "description": "Código da sala.",
             "in": "path",
             "name": "room_code",
             "required": true,
@@ -41537,7 +41537,7 @@
             "session": []
           }
         ],
-        "summary": "Recebe uma amostra de qualidade (QoS) do cliente durante a chamada (~1/30s).\nAlimenta o cartão \"Qualidade das chamadas\" do admin (org_stats). Valores\nclampados; autorização igual à do resto da sala (can_access_room).\nSem acesso à sala devolve **401**, não 403.",
+        "summary": "Recebe uma amostra de qualidade (QoS) do cliente durante a chamada (~1/30s).\nAlimenta o cartão \"Qualidade das chamadas\" do admin (org_stats). Valores\nclampados; autorização igual à do resto da sala (can_access_room).\nSem acesso à sala devolve **403**.",
         "tags": [
           "rooms"
         ]
