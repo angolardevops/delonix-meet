@@ -28,13 +28,21 @@ use uuid::Uuid;
 use crate::{
     auth::AuthUser,
     error::ApiError,
+    seiva_ports::AuditTrail,
     sms_codec::{self, CodecError},
     sms_smpp::SmppLink,
     AppState,
 };
+use delonix_meet_application::sms_gateways::SmsGatewayService;
+use delonix_meet_domain::telephony::sms_gateways::{
+    GatewayToken, GatewayTokens, OperatorLink, ONLINE_WINDOW_SECS,
+};
+use delonix_meet_facade::sms_gateways::{
+    CreateGatewayReq, CreatedGateway, DeviceInfo, GatewayInfo, OperatorInfo, PutRouteReq,
+    RouteInfo, SmsChannel, SmsGateways, SmsOverview, SmsTotals,
+};
+use delonix_meet_store::telephony::sms_gateways::PgSmsGateways;
 
-/// Um dispositivo ou gateway sem relatório há mais do que isto está desligado.
-const ONLINE_WINDOW_SECS: i64 = 30;
 /// Intervalo de relatório pedido ao agente.
 const AGENT_POLL_SECS: u64 = 5;
 /// Uma mensagem USB não reclamada ou não confirmada ao fim disto falha.
@@ -203,39 +211,39 @@ fn operator_link(state: &AppState, op: Operator) -> Option<SmppLink> {
     Some(SmppLink::parse(raw).ok()?.with_ca_file(ca_file))
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct OperatorInfo {
-    operator: &'static str,
-    label: &'static str,
-    prefixes: Vec<&'static str>,
-    configured: bool,
+fn operator_links(state: &AppState) -> Vec<OperatorLink> {
+    let link = |(op, label, prefixes): &(Operator, &'static str, &[&'static str])| OperatorLink {
+        operator: op.as_str(),
+        label,
+        prefixes: prefixes.to_vec(),
+        configured: operator_link(state, *op).is_some(),
+    };
+    NUMBERING_PLAN.iter().map(link).collect()
 }
 
-fn operators_info(state: &AppState) -> Vec<OperatorInfo> {
-    NUMBERING_PLAN
-        .iter()
-        .map(|(op, label, prefixes)| OperatorInfo {
-            operator: op.as_str(),
-            label,
-            prefixes: prefixes.to_vec(),
-            configured: operator_link(state, *op).is_some(),
-        })
-        .collect()
+struct Tokens;
+
+impl GatewayTokens for Tokens {
+    fn new_token(&self) -> GatewayToken {
+        let plain = crate::crypto::random_token("dlxg_");
+        let hash = crate::crypto::sha256_hex(&plain);
+        GatewayToken { plain, hash }
+    }
+}
+
+fn gateways(state: &AppState) -> SmsGatewayService<PgSmsGateways, Tokens, AuditTrail> {
+    let db = &state.db;
+    SmsGatewayService {
+        gateways: PgSmsGateways { db: db.clone() },
+        tokens: Tokens,
+        operators: operator_links(state),
+        audit: AuditTrail::new(db.clone()),
+    }
 }
 
 // ============================================================
 //  Consola — gateways
 // ============================================================
-
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct GatewayInfo {
-    id: Uuid,
-    name: String,
-    prefix: String,
-    created_at: DateTime<Utc>,
-    last_seen_at: Option<DateTime<Utc>>,
-    online: bool,
-}
 
 #[derive(utoipa::OpenApi)]
 #[openapi(
@@ -306,33 +314,8 @@ pub async fn list_gateways(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<Vec<GatewayInfo>>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let rows = sqlx::query_as::<_, GatewayInfo>(
-        "SELECT id, name, token_prefix AS prefix, created_at, last_seen_at,
-                COALESCE(last_seen_at > now() - make_interval(secs => $2), false) AS online
-         FROM sms_gateway WHERE org_id = $1 AND revoked_at IS NULL
-         ORDER BY created_at",
-    )
-    .bind(org_id)
-    .bind(ONLINE_WINDOW_SECS as f64)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(rows))
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateGatewayReq {
-    #[serde(default)]
-    name: String,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct CreatedGateway {
-    id: Uuid,
-    name: String,
-    prefix: String,
-    /// Só devolvido AGORA; guarda-se o SHA-256.
-    token: String,
+    let caller = crate::extension_pin::admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(gateways(&state).gateways(&caller).await?))
 }
 
 #[utoipa::path(
@@ -354,47 +337,11 @@ pub async fn create_gateway(
     Path(org_id): Path<Uuid>,
     Json(req): Json<CreateGatewayReq>,
 ) -> Result<impl IntoResponse, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let name: String = req.name.trim().chars().take(60).collect();
-    let name = if name.is_empty() {
-        "Gateway USB".to_string()
-    } else {
-        name
-    };
-    let token = crate::crypto::random_token("dlxg_");
-    let prefix: String = token.chars().take(13).collect();
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO sms_gateway (org_id, name, token_prefix, token_hash, created_by)
-         VALUES ($1, $2, $3, $4, $5) RETURNING id",
-    )
-    .bind(org_id)
-    .bind(&name)
-    .bind(&prefix)
-    .bind(crate::crypto::sha256_hex(&token))
-    .bind(auth.user_id)
-    .fetch_one(&state.db)
-    .await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "sms.gateway.created",
-        &id.to_string(),
-    )
-    .await;
-    Ok((
-        StatusCode::CREATED,
-        [(
-            header::LOCATION,
-            format!("/api/orgs/{org_id}/sms/gateways/{id}"),
-        )],
-        Json(CreatedGateway {
-            id,
-            name,
-            prefix,
-            token,
-        }),
-    ))
+    let caller = crate::extension_pin::admin(&state, org_id, auth.user_id).await?;
+    let created = gateways(&state).create(&caller, req).await?;
+    let location = format!("/api/orgs/{org_id}/sms/gateways/{}", created.id);
+    let headers = [(header::LOCATION, location)];
+    Ok((StatusCode::CREATED, headers, Json(created)))
 }
 
 #[utoipa::path(
@@ -413,63 +360,14 @@ pub async fn revoke_gateway(
     auth: AuthUser,
     Path((org_id, gateway_id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let mut tx = state.db.begin().await?;
-    let done = sqlx::query(
-        "UPDATE sms_gateway SET revoked_at = now()
-         WHERE id = $1 AND org_id = $2 AND revoked_at IS NULL",
-    )
-    .bind(gateway_id)
-    .bind(org_id)
-    .execute(&mut *tx)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
-    // Os dispositivos saem com ele: a rota da org deixa de apontar para um
-    // telefone que já ninguém pode alcançar (ON DELETE SET NULL).
-    sqlx::query("DELETE FROM sms_device WHERE gateway_id = $1")
-        .bind(gateway_id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "sms.gateway.revoked",
-        &gateway_id.to_string(),
-    )
-    .await;
+    let caller = crate::extension_pin::admin(&state, org_id, auth.user_id).await?;
+    gateways(&state).revoke(&caller, gateway_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 // ============================================================
 //  Consola — dispositivos e rota
 // ============================================================
-
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct DeviceInfo {
-    id: Uuid,
-    gateway_id: Uuid,
-    gateway_name: String,
-    device_key: String,
-    vendor_id: String,
-    product_id: String,
-    manufacturer: Option<String>,
-    product: Option<String>,
-    serial: Option<String>,
-    kind: String,
-    transport: String,
-    port: Option<String>,
-    capable: bool,
-    reason: Option<String>,
-    operator_name: Option<String>,
-    signal_percent: Option<i32>,
-    last_seen_at: DateTime<Utc>,
-    online: bool,
-    selected: bool,
-}
 
 #[utoipa::path(
     get, path = "/api/orgs/{org_id}/sms/devices", tag = "sms",
@@ -487,44 +385,8 @@ pub async fn list_devices(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<Vec<DeviceInfo>>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let rows = sqlx::query_as::<_, DeviceInfo>(
-        "SELECT d.id, d.gateway_id, g.name AS gateway_name, d.device_key, d.vendor_id,
-                d.product_id, d.manufacturer, d.product, d.serial, d.kind, d.transport,
-                d.port, d.capable, d.reason, d.operator_name, d.signal_percent,
-                d.last_seen_at,
-                d.last_seen_at > now() - make_interval(secs => $2) AS online,
-                COALESCE(r.device_id = d.id, false) AS selected
-         FROM sms_device d
-         JOIN sms_gateway g ON g.id = d.gateway_id AND g.revoked_at IS NULL
-         LEFT JOIN sms_org_route r ON r.org_id = d.org_id
-         WHERE d.org_id = $1
-         ORDER BY d.last_seen_at DESC",
-    )
-    .bind(org_id)
-    .bind(ONLINE_WINDOW_SECS as f64)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(rows))
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct RouteInfo {
-    device_id: Option<Uuid>,
-    operators: Vec<OperatorInfo>,
-}
-
-async fn route_info(state: &AppState, org_id: Uuid) -> Result<RouteInfo, ApiError> {
-    let device_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT device_id FROM sms_org_route WHERE org_id = $1")
-            .bind(org_id)
-            .fetch_optional(&state.db)
-            .await?
-            .flatten();
-    Ok(RouteInfo {
-        device_id,
-        operators: operators_info(state),
-    })
+    let caller = crate::extension_pin::admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(gateways(&state).devices(&caller).await?))
 }
 
 #[utoipa::path(
@@ -543,13 +405,8 @@ pub async fn get_route(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<RouteInfo>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    Ok(Json(route_info(&state, org_id).await?))
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct PutRouteReq {
-    device_id: Option<Uuid>,
+    let caller = crate::extension_pin::admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(gateways(&state).route(&caller).await?))
 }
 
 #[utoipa::path(
@@ -572,53 +429,8 @@ pub async fn put_route(
     Path(org_id): Path<Uuid>,
     Json(req): Json<PutRouteReq>,
 ) -> Result<Json<RouteInfo>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    if let Some(device_id) = req.device_id {
-        // Só um dispositivo DESTA org, de um gateway não revogado. De outra org
-        // é 404: não se confirma que existe.
-        let capable: Option<(bool, Option<String>)> = sqlx::query_as(
-            "SELECT d.capable, d.reason FROM sms_device d
-             JOIN sms_gateway g ON g.id = d.gateway_id AND g.revoked_at IS NULL
-             WHERE d.id = $1 AND d.org_id = $2",
-        )
-        .bind(device_id)
-        .bind(org_id)
-        .fetch_optional(&state.db)
-        .await?;
-        match capable {
-            None => return Err(ApiError::NotFound),
-            Some((false, reason)) => {
-                return Err(ApiError::Unprocessable(reason.unwrap_or_else(|| {
-                    "este dispositivo não consegue enviar SMS".into()
-                })))
-            }
-            Some((true, _)) => {}
-        }
-    }
-    sqlx::query(
-        "INSERT INTO sms_org_route (org_id, device_id, updated_by, updated_at)
-         VALUES ($1, $2, $3, now())
-         ON CONFLICT (org_id) DO UPDATE
-         SET device_id = EXCLUDED.device_id, updated_by = EXCLUDED.updated_by, updated_at = now()",
-    )
-    .bind(org_id)
-    .bind(req.device_id)
-    .bind(auth.user_id)
-    .execute(&state.db)
-    .await?;
-    let target = req
-        .device_id
-        .map(|d| d.to_string())
-        .unwrap_or_else(|| "nenhum".into());
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "sms.route.updated",
-        &target,
-    )
-    .await;
-    Ok(Json(route_info(&state, org_id).await?))
+    let caller = crate::extension_pin::admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(gateways(&state).set_route(&caller, req).await?))
 }
 
 // ============================================================
@@ -2294,49 +2106,6 @@ mod tests {
 //  Consola — resumo para o ecrã de telefonia (ADR-0009 §8)
 // ============================================================
 
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct SmsChannel {
-    /// `usb_modem` | `phone_gateway` | `operator_api`.
-    kind: &'static str,
-    /// Dispositivo (`usb_modem`/`phone_gateway`); `null` para `operator_api`.
-    device_id: Option<Uuid>,
-    /// `Huawei E3372`, nome do gateway, ou o operador.
-    name: String,
-    gateway_name: Option<String>,
-    /// Operador do SIM, como o modem o reporta; ou o operador da ligação SMPP.
-    operator_name: Option<String>,
-    /// `active` | `offline` | `not_capable` | `not_configured`.
-    state: &'static str,
-    reason: Option<String>,
-    /// É o ponto de envio seleccionado da org.
-    selected: bool,
-    sent_today: i64,
-    failed_today: i64,
-    /// `null` quando o agente não a reporta (`battery_reason`).
-    battery_percent: Option<i32>,
-    battery_reason: Option<&'static str>,
-    /// Saldo como o agente o reportou pela última vez; `null` sem relatório.
-    balance: Option<crate::telephony_service::MoneyDto>,
-    balance_at: Option<DateTime<Utc>>,
-    /// `not_reported_by_gateway` | `not_reported_by_operator`.
-    balance_reason: Option<&'static str>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct SmsTotals {
-    sent_today: i64,
-    failed_today: i64,
-    queued: i64,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct SmsOverview {
-    /// Início do dia usado nas contagens (fuso `Africa/Luanda`).
-    day_start: DateTime<Utc>,
-    channels: Vec<SmsChannel>,
-    totals: SmsTotals,
-}
-
 /// Estado dos canais de envio de SMS e contagens do dia. Nada estimado: a
 /// bateria e o saldo só aparecem quando o agente os reporta.
 #[utoipa::path(
@@ -2355,156 +2124,6 @@ pub async fn overview(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<SmsOverview>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let day_start: DateTime<Utc> = sqlx::query_scalar(
-        "SELECT date_trunc('day', now() AT TIME ZONE 'Africa/Luanda') AT TIME ZONE 'Africa/Luanda'",
-    )
-    .fetch_one(&state.db)
-    .await?;
-    #[derive(sqlx::FromRow)]
-    struct Dev {
-        id: Uuid,
-        gateway_name: String,
-        manufacturer: Option<String>,
-        product: Option<String>,
-        kind: String,
-        capable: bool,
-        reason: Option<String>,
-        operator_name: Option<String>,
-        online: bool,
-        selected: bool,
-        battery_percent: Option<i32>,
-        balance_e4: Option<i64>,
-        balance_currency: Option<String>,
-        balance_at: Option<DateTime<Utc>>,
-        sent_today: i64,
-        failed_today: i64,
-    }
-    let devices: Vec<Dev> = sqlx::query_as(
-        "SELECT d.id, g.name AS gateway_name, d.manufacturer, d.product, d.kind, d.capable, d.reason,
-                d.operator_name,
-                d.last_seen_at > now() - make_interval(secs => $2) AS online,
-                COALESCE(r.device_id = d.id, false) AS selected,
-                d.battery_percent, d.balance_e4, d.balance_currency, d.balance_at,
-                (SELECT COUNT(*) FROM sms_message m WHERE m.device_id = d.id AND m.status = 'sent' AND m.created_at >= $3) AS sent_today,
-                (SELECT COUNT(*) FROM sms_message m WHERE m.device_id = d.id AND m.status = 'failed' AND m.created_at >= $3) AS failed_today
-           FROM sms_device d
-           JOIN sms_gateway g ON g.id = d.gateway_id AND g.revoked_at IS NULL
-           LEFT JOIN sms_org_route r ON r.org_id = d.org_id
-          WHERE d.org_id = $1
-          ORDER BY selected DESC, d.last_seen_at DESC
-          LIMIT 50",
-    )
-    .bind(org_id)
-    .bind(ONLINE_WINDOW_SECS as f64)
-    .bind(day_start)
-    .fetch_all(&state.db)
-    .await?;
-    let mut channels: Vec<SmsChannel> = devices
-        .into_iter()
-        .map(|d| {
-            let phone = d.kind.starts_with("android");
-            let name = match (d.manufacturer, d.product) {
-                (Some(m), Some(p)) => format!("{m} {p}"),
-                (None, Some(p)) | (Some(p), None) => p,
-                (None, None) => d.gateway_name.clone(),
-            };
-            let balance = match (d.balance_e4, d.balance_currency.as_deref()) {
-                (Some(e4), Some(c)) => delonix_meet_domain::telephony::money::Currency::parse(c)
-                    .ok()
-                    .map(|cur| {
-                        crate::telephony_service::money_dto(
-                            delonix_meet_domain::telephony::money::Money::new(e4, cur),
-                        )
-                    }),
-                _ => None,
-            };
-            SmsChannel {
-                kind: if phone { "phone_gateway" } else { "usb_modem" },
-                device_id: Some(d.id),
-                name,
-                gateway_name: Some(d.gateway_name),
-                operator_name: d.operator_name,
-                state: if !d.capable {
-                    "not_capable"
-                } else if d.online {
-                    "active"
-                } else {
-                    "offline"
-                },
-                reason: d.reason,
-                selected: d.selected,
-                sent_today: d.sent_today,
-                failed_today: d.failed_today,
-                battery_reason: d
-                    .battery_percent
-                    .is_none()
-                    .then_some("not_reported_by_gateway"),
-                battery_percent: d.battery_percent,
-                balance_reason: balance.is_none().then_some("not_reported_by_gateway"),
-                balance,
-                balance_at: d.balance_at,
-            }
-        })
-        .collect();
-    let op_counts: Vec<(String, i64, i64)> = sqlx::query_as(
-        "SELECT operator,
-                COUNT(*) FILTER (WHERE status = 'sent'),
-                COUNT(*) FILTER (WHERE status = 'failed')
-           FROM sms_message
-          WHERE org_id = $1 AND route = 'operator' AND created_at >= $2 AND operator IS NOT NULL
-          GROUP BY operator",
-    )
-    .bind(org_id)
-    .bind(day_start)
-    .fetch_all(&state.db)
-    .await?;
-    for info in operators_info(&state) {
-        let (sent, failed) = op_counts
-            .iter()
-            .find(|(o, _, _)| o == info.operator)
-            .map(|(_, s, f)| (*s, *f))
-            .unwrap_or((0, 0));
-        channels.push(SmsChannel {
-            kind: "operator_api",
-            device_id: None,
-            name: info.label.to_string(),
-            gateway_name: None,
-            operator_name: Some(info.label.to_string()),
-            state: if info.configured {
-                "active"
-            } else {
-                "not_configured"
-            },
-            reason: (!info.configured)
-                .then(|| "sem contrato SMPP configurado na plataforma".into()),
-            selected: false,
-            sent_today: sent,
-            failed_today: failed,
-            battery_percent: None,
-            battery_reason: None,
-            balance: None,
-            balance_at: None,
-            balance_reason: Some("not_reported_by_operator"),
-        });
-    }
-    let totals: (i64, i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*) FILTER (WHERE status = 'sent' AND created_at >= $2),
-                COUNT(*) FILTER (WHERE status = 'failed' AND created_at >= $2),
-                COUNT(*) FILTER (WHERE status IN ('queued','claimed'))
-           FROM sms_message WHERE org_id = $1",
-    )
-    .bind(org_id)
-    .bind(day_start)
-    .fetch_one(&state.db)
-    .await?;
-    Ok(Json(SmsOverview {
-        day_start,
-        channels,
-        totals: SmsTotals {
-            sent_today: totals.0,
-            failed_today: totals.1,
-            queued: totals.2,
-        },
-    }))
+    let caller = crate::extension_pin::admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(gateways(&state).overview(&caller).await?))
 }
