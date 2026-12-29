@@ -45,6 +45,9 @@
 #      que se aplicam com `kubectl apply -f`) têm recursos, largam as
 #      capacidades, não permitem escalada e correm non-root. Nenhum render os
 #      cobria, e foi por aí que entraram as lacunas que isto fecha.
+#  13. a rede: nenhum Deployment fica fechado pela `fecha-a-entrada` sem uma
+#      NetworkPolicy que lhe abra a entrada, as portas dos Services estão abertas
+#      e os caminhos do produto passam (scripts/k8s-rede-entrada.py).
 #
 #  Opcional (DRYRUN=1): `kubectl apply --dry-run=client` sobre o renderizado.
 #  Precisa de um API server acessível (o client dry-run faz discovery dos
@@ -101,6 +104,9 @@ fi
 #  reinícios, e a readiness já a tira do Service. Onde a liveness faz falta é
 #  num worker que se pendura — e isso precisa de código no worker, não de YAML.
 python3 scripts/k8s-optin-higiene.py deploy/k8s || fail=1
+
+# ---- 13. quem a política de omissão fecha tem de ter por onde entrar -------
+python3 scripts/k8s-rede-entrada.py "$OUT"/*.yaml || fail=1
 
 OUT="$OUT" HPA_SRC=deploy/k8s/21-server-hpa.yaml python3 - <<'PYEOF' || fail=1
 import os, re, sys, yaml
