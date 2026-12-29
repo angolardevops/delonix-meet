@@ -96,6 +96,7 @@ use crate::{
 };
 use delonix_meet_application::extensions::{ExtensionService, JoinAssignment};
 use delonix_meet_core::DomainError;
+use delonix_meet_domain::telephony::dial_in_access::AuthenticatedExtension;
 use delonix_meet_domain::telephony::{
     extension as ext_rules,
     extension_registry::{NumberingPolicy, SipCredentials, SipPassword, Workforce},
@@ -700,8 +701,10 @@ pub async fn ivr_resolve_extension(
     // num colega. Basta o ramal estar activo — nem a pessoa arquivada fica
     // sem o 112.
     let dialed = req.extension.trim();
-    let caller =
-        crate::voice::authenticated_extension(&state, &req.auth_user, &req.auth_realm).await?;
+    let access = crate::voice::access(&state);
+    let caller = access
+        .authenticated_extension(&req.auth_user, &req.auth_realm)
+        .await?;
     if state
         .config
         .telephony_emergency_numbers
@@ -738,7 +741,7 @@ pub async fn ivr_resolve_extension(
     let Some(caller) = caller else {
         return Err(ApiError::NotFound);
     };
-    if !caller.owner_is_active(&state).await? {
+    if !access.owner_is_active(&caller).await? {
         return Err(ApiError::NotFound);
     }
     let Ok(resolved) =
@@ -759,7 +762,7 @@ pub async fn ivr_resolve_extension(
     }
 }
 
-fn outbound_for(caller: &crate::voice::AuthenticatedExtension) -> ResolveExtensionResp {
+fn outbound_for(caller: &AuthenticatedExtension) -> ResolveExtensionResp {
     ResolveExtensionResp {
         outbound: true,
         org_id: Some(caller.org_id),

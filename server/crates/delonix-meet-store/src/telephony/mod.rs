@@ -3,6 +3,7 @@
 pub mod call_log;
 pub mod cdr;
 pub mod dial_in;
+pub mod dial_in_access;
 pub mod extension_access;
 pub mod extension_devices;
 pub mod extension_pin_check;
