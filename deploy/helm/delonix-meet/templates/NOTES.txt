@@ -19,7 +19,7 @@ O que este chart NÃO faz (README §«Fora do chart»):
     pela versão por regras e as legendas pelo motor do browser — que no Chrome
     é a Web Speech, e essa ENVIA O ÁUDIO PARA A GOOGLE.
 {{- end }}
-{{- if or .Values.ollama.enabled .Values.whisper.enabled }}
+{{- if or .Values.ollama.enabled .Values.whisper.enabled .Values.tts.enabled }}
 
 IA in-cluster:
 {{- if .Values.ollama.enabled }}
@@ -41,6 +41,13 @@ IA in-cluster:
     com `make image`.
       kubectl -n {{ .Release.Namespace }} port-forward deploy/delonix-whisper 8000:8000 &
       curl -s localhost:8000/health
+{{- end }}
+{{- if .Values.tts.enabled }}
+  Dobragem ao vivo: {{ printf "%s:%s" .Values.tts.image.repository (toString .Values.tts.image.tag) }}
+    Voz sintética de português de PORTUGAL. Só o servidor chega a este pod, e
+    ele não chega a lado nenhum (NetworkPolicy «delonix-tts» — só vale se o CNI
+    do cluster aplicar NetworkPolicy).
+    A imagem é GPL-3.0: quem a redistribui leva a fonte que ela traz dentro.
 {{- end }}
 {{- end }}
 {{- if .Values.voice.enabled }}

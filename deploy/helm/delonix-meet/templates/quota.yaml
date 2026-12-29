@@ -23,10 +23,14 @@
   plataforma, não estimada à mão:
 
                                         limits         requests        pods  PVCs
-    chart, HPA no máximo, com rollout   44,60 CPU 44,06Gi   7,31 CPU 11,26Gi   17    2
+    chart, HPA no máximo, com rollout   46,60 CPU 45,06Gi   7,56 CPU 11,76Gi   18    2
     Postgres: 3 instâncias              12    CPU 24   Gi   3    CPU 12   Gi    3    3
     Redis: 3 × (redis+exporter)          3,60 CPU  6,38Gi   0,45 CPU  1,69Gi    3    3
-    pico                                60,20 CPU 74,44Gi  10,76 CPU 24,95Gi   23    8
+    pico                                62,20 CPU 75,44Gi  11,01 CPU 25,45Gi   24    8
+
+  A SUBIDA DE 2026-12-28 é a voz da dobragem (`tts.enabled`, ADR-0030): 2 CPU /
+  1Gi de limits, 250m / 512Mi de requests, 1 pod, sem PVC.
+  A quota não mudou: a folga cobre-a.
 
   A SUBIDA DE 2026-10-13 (segunda do dia) é o servidor alinhado com a medição:
   4 CPU / 4Gi de limits por pod em vez de 2 / 2Gi, e o HPA a 6 réplicas em vez de
@@ -50,7 +54,7 @@
   (coturn, voz e dados do chart são `Recreate`; o CNPG e o StatefulSet do
   Redis actualizam pod a pod: nenhum soma surge.)
 
-  A quota leva ~20% de folga sobre o pico: limits 72 CPU / 90Gi, requests
+  A quota leva 16% a 19% de folga sobre o pico: limits 72 CPU / 90Gi, requests
   13 CPU / 30Gi, 40 pods, 12 PVCs. Dimensionar sobre o pico sem rollout
   rebenta o primeiro deploy, que é o momento exacto em que se descobre o erro.
 

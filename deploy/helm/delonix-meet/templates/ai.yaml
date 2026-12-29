@@ -302,3 +302,126 @@ spec:
   ports:
     - { name: http, port: 8000, targetPort: http }
 {{- end }}
+{{- if $v.tts.enabled }}
+---
+# A voz da dobragem ao vivo (`tts-server/`, ADR-0030). O servidor traduz a
+# frase com o Ollama e pede-a aqui; o `TTS_URL` sai deste mesmo valor
+# (templates/configmap.yaml).
+#
+# A IMAGEM É GPL-3.0-or-later e vive sozinha por isso: leva a fonte do Piper
+# dentro (`tts-server/LICENCAS.md`). A voz vem embutida, logo não há PVC.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: delonix-tts
+  labels:
+    app: delonix-tts
+    {{- include "dm.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $v.tts.replicas }}
+  # Recreate, como o Whisper: a conta da quota não leva um segundo pod.
+  strategy: { type: Recreate }
+  selector:
+    matchLabels:
+      app: delonix-tts
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app: delonix-tts
+        {{- include "dm.labels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with $v.tts.priorityClassName | default $v.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- include "dm.imagePullSecrets" . | nindent 6 }}
+      {{- with $v.tts.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $v.tts.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # O uid é o da imagem (`tts-server/Dockerfile`: `USER 65532:65532`).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ $v.tts.runAsUser }}
+        runAsGroup: {{ $v.tts.runAsUser }}
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: tts
+          image: {{ printf "%s:%s" $v.tts.image.repository (toString $v.tts.image.tag) | quote }}
+          imagePullPolicy: {{ $v.tts.image.pullPolicy }}
+          ports:
+            - { name: http, containerPort: 8000 }
+          env:
+            # O servidor assina cada pedido com esta chave; sem ela o serviço
+            # recusa todos (`tts-server/app.py`). Por chave, nunca por envFrom:
+            # é a única que este pod precisa de ver.
+            - name: JWT_SECRET
+              valueFrom: { secretKeyRef: { name: {{ include "dm.secretName" . }}, key: JWT_SECRET } }
+          startupProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 5
+            failureThreshold: 24
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            periodSeconds: 30
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml $v.tts.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: tmp, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: delonix-tts
+  labels:
+    app: delonix-tts
+    {{- include "dm.labels" . | nindent 4 }}
+spec:
+  selector:
+    app: delonix-tts
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - { name: http, port: 8000, targetPort: http }
+---
+# Só o servidor do Meet entra, e nada sai. O que aqui chega é o que se disse na
+# reunião. NÃO depende de `networkPolicy.enabled`, que governa a política do
+# servidor: esta nasce com o serviço. As sondas são do kubelet e as respostas
+# seguem a ligação que as pediu, por isso não precisam de regra.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: delonix-tts
+  labels:
+    {{- include "dm.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: delonix-tts
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: delonix-server
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - { protocol: TCP, port: 8000 }
+  egress: []
+{{- end }}

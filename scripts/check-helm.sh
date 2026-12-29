@@ -21,6 +21,9 @@
 #      servidor pede são os que o pod puxa; OLLAMA_URL sem Ollama é recusado;
 #   5c. o ASR: Whisper instalado ⇒ /asr encaminhado para ele, e o JWT_SECRET por
 #      secretKeyRef (sem a chave o /asr recusa tudo em silêncio);
+#   5d. a dobragem: com `tts.enabled` há TTS_URL para o Service do chart, JWT_SECRET
+#      por secretKeyRef, e uma NetworkPolicy que só deixa entrar o servidor e não
+#      deixa sair nada; sem ele não há nem uma coisa nem outra;
 #   5. em todos: nenhum Ingress chega ao Service interno nem às portas
 #      8181/9180; o /ws vai para o Service dedicado com
 #      upstream-hash-by:$arg_room; ninguém liga DELONIX_ALLOW_INSECURE;
@@ -185,6 +188,13 @@ recusa "ESL com o FreeSWITCH em hostNetwork e sem redes declaradas" "voice.frees
 recusa "ESL em produção sem política de rede nem redes declaradas" "server.telephony.eslAddr em produção" \
   "${VOZ[@]}" --set server.telephony.eslAddr=freeswitch.ngolacloud-meet.svc.cluster.local:8021 --set networkPolicy.enabled=false
 
+recusa "dobragem sem LLM que traduza" "tts.enabled exige um LLM" \
+  "${PROD[@]}" --set ollama.enabled=false
+recusa "dobragem em produção com latest" "tts.image.tag=latest" \
+  "${PROD[@]}" --set tts.image.tag=latest
+recusa "dobragem com o TTS_URL escrito à mão" "tts.enabled e server.config.TTS_URL" \
+  "${PROD[@]}" --set server.config.TTS_URL=http://tts.exemplo.invalid:8000
+
 # ---- 4. render --------------------------------------------------------
 render() { # nome, args…
   local nome=$1; shift
@@ -196,6 +206,8 @@ render() { # nome, args…
 }
 render production "${PROD[@]}"
 render production-voz "${VOZ[@]}"
+# Sem a dobragem, que é como o chart vem.
+render production-sem-tts "${PROD[@]}" --set tts.enabled=false
 render production-voz-esl "${VOZ[@]}" --set server.telephony.eslAddr=freeswitch.ngolacloud-meet.svc.cluster.local:8021
 render production-voz-esl-cidrs "${VOZ[@]}" --set server.telephony.eslAddr=freeswitch.ngolacloud-meet.svc.cluster.local:8021 \
   --set 'voice.freeswitch.eslCidrs={10.244.0.0/16}'
@@ -520,7 +532,7 @@ for p in fontes:
         if c in txt:
             erros.append(f"{p}: contém um segredo de desenvolvimento conhecido ({c[:6]}…)")
 
-for nome in ("production", "production-voz", "local"):
+for nome in ("production", "production-voz", "production-sem-tts", "local"):
     docs = carregar(nome)
     bruto = open(f"{out}/{nome}.yaml").read()
 
@@ -722,6 +734,46 @@ for nome in ("production", "production-voz", "local"):
         if any("configMapRef" in e for e in wc.get("envFrom", [])):
             erros.append(f"[{nome}] o Whisper lê um ConfigMap por envFrom — foi assim que o "
                          "09-whisper.yaml ficou sem JWT_SECRET quando ele saiu do ConfigMap (2026-10-04)")
+
+    # 5d. A dobragem (ADR-0030): as peças andam juntas, e o serviço está fechado.
+    tts = um(docs, "Deployment", "delonix-tts")
+    tts_url = (cm.get("data") or {}).get("TTS_URL", "")
+    if bool(tts) != (nome in ("production", "production-voz")):
+        erros.append(f"[{nome}] o delonix-tts tem de seguir `tts.enabled`: "
+                     f"{'está' if tts else 'não está'} no render")
+    if not tts:
+        if tts_url or um(docs, "Service", "delonix-tts") or um(docs, "NetworkPolicy", "delonix-tts"):
+            erros.append(f"[{nome}] sem `tts.enabled` não pode haver TTS_URL, Service nem política do TTS")
+    else:
+        if tts_url != "http://delonix-tts.ngolacloud-meet.svc.cluster.local:8000":
+            erros.append(f"[{nome}] TTS_URL «{tts_url}» não aponta para o Service do chart — "
+                         "a dobragem fica desligada, ou liga-se e cala-se")
+        svc_tts = um(docs, "Service", "delonix-tts")
+        etiquetas = tts["spec"]["template"]["metadata"]["labels"]
+        if not svc_tts or not svc_tts["spec"]["selector"].items() <= etiquetas.items():
+            erros.append(f"[{nome}] o Service delonix-tts falta ou não selecciona os pods do TTS")
+        tc = tts["spec"]["template"]["spec"]["containers"][0]
+        chave = [e for e in tc.get("env", []) if e["name"] == "JWT_SECRET"]
+        if tc.get("envFrom") or not chave or not (chave[0].get("valueFrom") or {}).get("secretKeyRef"):
+            erros.append(f"[{nome}] o TTS tem de receber só o JWT_SECRET, por secretKeyRef")
+        for sonda in ("startupProbe", "readinessProbe", "livenessProbe"):
+            if tc.get(sonda, {}).get("httpGet", {}).get("path") != "/health":
+                erros.append(f"[{nome}] {sonda} do TTS tem de ser /health")
+        pol_tts = um(docs, "NetworkPolicy", "delonix-tts")
+        if not pol_tts:
+            erros.append(f"[{nome}] falta a NetworkPolicy do TTS")
+        else:
+            sp = pol_tts["spec"]
+            if not sp["podSelector"].get("matchLabels", {}).items() <= etiquetas.items():
+                erros.append(f"[{nome}] a NetworkPolicy do TTS não selecciona os pods dele")
+            if set(sp.get("policyTypes", [])) != {"Ingress", "Egress"} or sp.get("egress"):
+                erros.append(f"[{nome}] o TTS não pode ter saída: o texto da reunião não sai dali")
+            servidor = um(docs, "Deployment", "delonix-server")["spec"]["template"]["metadata"]["labels"]
+            origens = [o for r in sp.get("ingress") or [] for o in (r.get("from") or [{}])]
+            if len(origens) != 1 or set(origens[0]) != {"podSelector"} \
+               or origens[0]["podSelector"].get("matchLabels", {}).get("app") != "delonix-server" \
+               or not origens[0]["podSelector"]["matchLabels"].items() <= servidor.items():
+                erros.append(f"[{nome}] só os pods do servidor podem entrar no TTS")
 
     # 8b. nenhum segredo conhecido no render (em claro ou em base64)
     valores = []

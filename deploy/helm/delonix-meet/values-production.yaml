@@ -273,6 +273,15 @@ ollama:
 #   --set whisper.image.tag=<tag>
 #
 # Com `whisper.enabled` a rota `/asr` sai sozinha — não há segunda maçaneta.
+#
+# A voz da dobragem ao vivo (ADR-0030) liga-se da mesma maneira, e pela mesma
+# razão não está ligada aqui (`BUILD_TTS=1 deploy/build-images.sh`):
+#
+#   --set tts.enabled=true \
+#   --set tts.image.repository=<registo>/delonix-tts \
+#   --set tts.image.tag=<tag>
+#
+# O `TTS_URL` sai sozinho, e a NetworkPolicy do serviço também.
 
 # Rastos por OTLP (ADR-0020, fase 5). Vazio = o servidor arranca sem rastos,
 # exactamente como antes. Com endereço, exporta para o colector — e se ele

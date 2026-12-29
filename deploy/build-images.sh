@@ -73,6 +73,12 @@ fi
 if [ "${BUILD_WHISPER:-0}" = 1 ]; then
   build_one whisper-server/Dockerfile delonix-whisper whisper-server
 fi
+# Voz da dobragem ao vivo (opcional, ADR-0030). GPL-3.0-or-later, confinada a
+# esta imagem: publicá-la é distribuí-la, e a fonte do Piper vai lá dentro
+# (tts-server/LICENCAS.md). O contexto é a pasta dele, como no whisper.
+if [ "${BUILD_TTS:-0}" = 1 ]; then
+  build_one tts-server/Dockerfile delonix-tts tts-server
+fi
 echo "✔ imagens prontas: $REGISTRY/delonix-{server,web}:$TAG"
 echo "  Apontar a kustomization:  ( cd deploy/k8s && kustomize edit set image \\"
 echo "    ghcr.io/OWNER/delonix-server=$REGISTRY/delonix-server:$TAG \\"

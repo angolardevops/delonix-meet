@@ -168,6 +168,7 @@ capabilities:
 {{- if $v.postgresql.enabled -}}{{- $_ := set $imgs "postgresql.image" $v.postgresql.image.tag -}}{{- end -}}
 {{- if $v.ollama.enabled -}}{{- $_ := set $imgs "ollama.image" $v.ollama.image.tag -}}{{- end -}}
 {{- if $v.whisper.enabled -}}{{- $_ := set $imgs "whisper.image" $v.whisper.image.tag -}}{{- end -}}
+{{- if $v.tts.enabled -}}{{- $_ := set $imgs "tts.image" $v.tts.image.tag -}}{{- end -}}
 {{- if $v.redis.enabled -}}{{- $_ := set $imgs "redis.image" $v.redis.image.tag -}}{{- end -}}
 {{- range $nome, $tag := $imgs -}}
 {{- if not $tag -}}
@@ -233,6 +234,18 @@ capabilities:
    browser cai em silêncio para o motor local — pior do que não o instalar. */ -}}
 {{- if and $v.whisper.enabled (not $v.secrets.existingSecret) (not $v.secrets.create) -}}
 {{- $e = append $e "whisper.enabled exige um Secret com a chave JWT_SECRET: o /asr valida o mesmo access token do /rtc e sem a chave recusa todas as ligações (fail-closed)" -}}
+{{- end -}}
+
+{{- /* A dobragem é frase → tradução (Ollama) → voz (TTS): sem uma das peças, ou
+   sem a chave que o tts-server valida, cala-se sem um erro. */ -}}
+{{- if and $v.tts.enabled (not $v.ollama.enabled) (not (index $v.server.config "OLLAMA_URL")) -}}
+{{- $e = append $e "tts.enabled exige um LLM que traduza: a dobragem diz a frase já traduzida (ADR-0030). Liga ollama.enabled, ou indica um OLLAMA_URL em server.config" -}}
+{{- end -}}
+{{- if and $v.tts.enabled (index $v.server.config "TTS_URL") -}}
+{{- $e = append $e "tts.enabled e server.config.TTS_URL são exclusivos: com o TTS do chart o endereço é derivado" -}}
+{{- end -}}
+{{- if and $v.tts.enabled (not $v.secrets.existingSecret) (not $v.secrets.create) -}}
+{{- $e = append $e "tts.enabled exige um Secret com a chave JWT_SECRET: sem ela o tts-server recusa todas as frases (fail-closed)" -}}
 {{- end -}}
 
 {{- /* media */ -}}

@@ -361,6 +361,77 @@ O overlay pressupõe o cert-manager instalado (emite o mTLS do gRPC) e um
 namespace `monitoring` para o scrape do `:8181/metrics`. Com o FreeSWITCH fora
 do cluster, a NetworkPolicy precisa de uma regra `ipBlock` para o IP dele.
 
+### Dobragem ao vivo (ADR-0030)
+
+Desligada por omissão. Precisa de duas peças no cluster: o **Ollama**, que
+traduz a frase, e o **`delonix-tts`**, que a diz. Há uma voz só, de português de
+**Portugal**.
+
+1. Construir a imagem e publicá-la no registo da instalação. Não sai do `make image`:
+
+   ```bash
+   BUILD_TTS=1 deploy/build-images.sh --push <registo> <tag>
+   ```
+
+   É **GPL-3.0-or-later**. Publicá-la é distribuí-la; a fonte do Piper já vai
+   dentro, em `/usr/share/piper-src` (`tts-server/LICENCAS.md`). A mesma linha
+   constrói e publica também o servidor e a web.
+
+2. Ligar.
+
+   **Chart Helm (produção)** — juntar ao `helm upgrade`:
+
+   ```bash
+   --set tts.enabled=true \
+   --set tts.image.repository=<registo>/delonix-tts \
+   --set tts.image.tag=<tag>
+   ```
+
+   O `TTS_URL` é derivado e os pods do servidor reiniciam sozinhos. O chart
+   recusa `tts.enabled` sem `ollama.enabled` (ou sem um `OLLAMA_URL` em
+   `server.config`).
+
+   **Kustomize** — na kustomization do ambiente:
+
+   ```yaml
+   components:
+     - ../components/tts
+   images:
+     - name: delonix-tts
+       newName: <registo>/delonix-tts
+       newTag: <tag>
+   ```
+
+   Aqui o servidor não reinicia sozinho quando o ConfigMap muda:
+
+   ```bash
+   kubectl -n ngolacloud-meet rollout restart deploy/delonix-server
+   ```
+
+3. Confirmar que o serviço responde:
+
+   ```bash
+   kubectl -n ngolacloud-meet rollout status deploy/delonix-tts
+   kubectl -n ngolacloud-meet exec deploy/delonix-tts -- curl -s localhost:8000/health
+   ```
+
+   O `/health` diz que o serviço está de pé, não que o servidor lhe chega: isso
+   prova-se numa sala, a ligar a dobragem e a ouvi-la.
+
+O `JWT_SECRET` vem do Secret da aplicação: o servidor assina com ele cada pedido,
+e sem ele o serviço recusa todos. Depois de rodar o segredo, reiniciar também o
+`delonix-tts`. A NetworkPolicy `delonix-tts` só deixa entrar os pods do servidor
+e não deixa sair nada — mas só vale num cluster cujo CNI aplique NetworkPolicy.
+
+Recursos por omissão: 250m / 512Mi de requests e 2 CPU / 1Gi de limits, sem GPU.
+A síntese leva cerca de um terço da duração da fala com esses 2 CPU (medido em
+arm64), e a primeira frase depois do arranque uns 2 s a mais. Em produção cabem
+na quota do namespace tal como está.
+
+Para desligar: `--set tts.enabled=false`, ou tirar o componente e apagar o
+Deployment, o Service e a NetworkPolicy `delonix-tts` (um `kubectl apply` não
+apaga o que saiu).
+
 ---
 
 ## 7. Integração Odoo

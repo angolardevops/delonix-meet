@@ -109,6 +109,10 @@ data:
   MOM_WINDOW_CHARS: {{ $v.ollama.momWindowChars | quote }}
   MOM_SUMMARY_TIMEOUT_SECS: {{ $v.ollama.momSummaryTimeoutSeconds | quote }}
   {{- end }}
+  {{- /* A dobragem ao vivo (ADR-0030): derivado pela mesma razão. */}}
+  {{- if $v.tts.enabled }}
+  TTS_URL: {{ printf "http://delonix-tts.%s.svc.cluster.local:8000" .Release.Namespace | quote }}
+  {{- end }}
   {{- range $k, $val := $v.server.config }}
   {{ $k }}: {{ $val | toString | quote }}
   {{- end }}
