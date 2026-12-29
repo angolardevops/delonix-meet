@@ -868,11 +868,14 @@ impl crate::phone_bridge::sip::BridgeAdmission for DialInAdmission {
         room_code: &str,
         _call_id: Option<Uuid>,
     ) -> Option<crate::phone_bridge::sip::Admitted> {
-        let doors = PgDialInAccess {
-            db: self.db.clone(),
-        };
-        let sala = doors.conference(room_code).await.ok().flatten()?;
-        if sala.e2ee {
+        let (room_id, e2ee): (Uuid, bool) =
+            sqlx::query_as("SELECT id, e2ee FROM rooms WHERE code = $1")
+                .bind(room_code)
+                .fetch_optional(&self.db)
+                .await
+                .ok()
+                .flatten()?;
+        if e2ee {
             tracing::warn!(
                 room_code,
                 "INVITE para sala cifrada de ponta a ponta RECUSADO: a ponte não decifra"
@@ -880,7 +883,7 @@ impl crate::phone_bridge::sip::BridgeAdmission for DialInAdmission {
             return None;
         }
         Some(crate::phone_bridge::sip::Admitted {
-            room_id: sala.id,
+            room_id,
             leg_id: Uuid::new_v4(),
         })
     }
