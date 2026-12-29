@@ -43,6 +43,37 @@ impl seiva_core::ports::AuditSink for AuditTrail {
     }
 }
 
+/// A mesma trilha, a contar nas métricas as linhas que não se conseguiram
+/// gravar.
+pub(crate) struct CountedAuditTrail<'a>(pub(crate) &'a crate::AppState);
+
+#[async_trait::async_trait]
+impl seiva_core::ports::AuditSink for CountedAuditTrail<'_> {
+    async fn record(
+        &self,
+        entry: &seiva_core::ports::AuditEntry,
+    ) -> seiva_core::ports::PortResult<()> {
+        let org = entry.tenant.as_deref().and_then(|t| t.parse().ok());
+        let actor: Uuid = entry.actor.parse()?;
+        let detail = entry
+            .details
+            .iter()
+            .find(|(k, _)| k == "summary")
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        crate::audit::log_com_metricas(
+            &self.0.db,
+            Some(&self.0.metrics),
+            org,
+            actor,
+            &entry.operation,
+            &detail,
+        )
+        .await;
+        Ok(())
+    }
+}
+
 /// O DLP da plataforma, sobre o texto que as pessoas escrevem.
 pub struct Dlp;
 
