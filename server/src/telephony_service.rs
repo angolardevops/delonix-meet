@@ -117,7 +117,6 @@ impl Adapters {
 //  Tipos de fronteira
 // ============================================================
 
-pub(crate) use delonix_meet_application::call_log::money_dto;
 pub use delonix_meet_facade::call_log::MoneyDto;
 
 pub(crate) fn port_error(e: PortError) -> ApiError {
