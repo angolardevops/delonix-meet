@@ -20,48 +20,31 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use delonix_meet_application::call_log::CallHistoryService;
-use delonix_meet_core::page::{Page, PageRequest};
-use delonix_meet_domain::telephony::{call_log::NumberMask, ports::AfterAnswer};
+use delonix_meet_core::page::PageRequest;
+use delonix_meet_domain::telephony::{
+    call_log::NumberMask, outbound_calls::CallPurpose, ports::AfterAnswer,
+};
 use delonix_meet_facade::{
     call_log::{CallHistory, CallRecord, CallRecordPage, CallRecordSearch, Usage, UsageByTrunk},
+    outbound_calls::{OutboundCall, OutboundCallPage, TestCallReq},
     Caller,
 };
 use delonix_meet_store::telephony::call_log::PgCallLog;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
     auth::AuthUser,
     error::ApiError,
-    telephony_service::{
-        finish_stale, mask_number, masked, place_call, CallPurpose, OutboundCall, OUTBOUND_COLUMNS,
-    },
+    telephony_service::{mask_number, outbound_calls, place_call},
     AppState,
 };
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct TestCallReq {
-    pub number: String,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct OutboundCallPage {
-    pub items: Vec<OutboundCall>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
 
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct PageQuery {
     pub page_size: Option<u32>,
     pub page_token: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Cursor {
-    at: DateTime<Utc>,
-    id: Uuid,
 }
 
 #[derive(utoipa::OpenApi)]
@@ -144,33 +127,11 @@ pub async fn list_test_calls(
     Query(q): Query<PageQuery>,
 ) -> Result<Json<OutboundCallPage>, ApiError> {
     crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    finish_stale(&state, org_id).await?;
     let page = PageRequest {
         page_size: q.page_size,
         page_token: q.page_token,
     };
-    let size = page.size();
-    let cursor: Option<Cursor> = page.cursor()?;
-    let rows: Vec<OutboundCall> = sqlx::query_as(&format!(
-        "SELECT {OUTBOUND_COLUMNS} FROM telephony_outbound_calls
-          WHERE org_id = $1 AND purpose = 'quick_test'
-            AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
-          ORDER BY created_at DESC, id DESC LIMIT $4"
-    ))
-    .bind(org_id)
-    .bind(cursor.as_ref().map(|c| c.at))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let p = Page::from_overfetch(rows, size, |c| Cursor {
-        at: c.created_at,
-        id: c.id,
-    });
-    Ok(Json(OutboundCallPage {
-        items: p.items.into_iter().map(|c| masked(&state, c)).collect(),
-        next_page_token: p.next_page_token,
-    }))
+    Ok(Json(outbound_calls(&state).tests(org_id, page).await?))
 }
 
 /// Um teste rápido.
@@ -191,17 +152,7 @@ pub async fn get_test_call(
     Path((org_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<OutboundCall>, ApiError> {
     crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    finish_stale(&state, org_id).await?;
-    let c: OutboundCall = sqlx::query_as(&format!(
-        "SELECT {OUTBOUND_COLUMNS} FROM telephony_outbound_calls
-          WHERE id = $1 AND org_id = $2 AND purpose = 'quick_test'"
-    ))
-    .bind(id)
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    Ok(Json(masked(&state, c)))
+    Ok(Json(outbound_calls(&state).test(org_id, id).await?))
 }
 
 // ============================================================

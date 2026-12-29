@@ -49,6 +49,7 @@ pub mod meeting_start;
 pub mod meeting_summary;
 pub mod member;
 pub mod mfa;
+pub mod outbound_calls;
 pub mod own_account;
 pub mod passkeys;
 pub mod password_recovery;

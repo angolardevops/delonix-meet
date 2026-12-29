@@ -7,7 +7,8 @@ use delonix_meet_domain::telephony::{
     cost::PricePoint,
     dial_plan::{DialRule, DialRuleInput},
     money::{Currency, Money},
-    routing::{RoutingRepository, SavedPlan, Trunk},
+    routing::{GatewayDirectory, GatewayRecord, RoutingRepository, SavedPlan, Trunk},
+    trunk::MAX_TRUNKS_PER_ORG,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -156,5 +157,50 @@ impl RoutingRepository for PgRouting {
             })
         });
         points.collect()
+    }
+}
+
+#[derive(sqlx::FromRow)]
+struct GatewayRow {
+    id: Uuid,
+    org_id: Uuid,
+    host: String,
+    port: i32,
+    transport: String,
+    srtp: String,
+    register: bool,
+    username: String,
+    password_sealed: String,
+}
+
+#[async_trait]
+impl GatewayDirectory for PgRouting {
+    async fn gateways(&self) -> Result<Vec<GatewayRecord>, DomainError> {
+        // Os troncos de TODAS as organizações vão num só documento, e o
+        // mod_xml_curl deita fora a resposta inteira acima do seu limite: o
+        // tecto por organização vale também aqui, para as linhas que já lá
+        // estavam antes de ele existir.
+        let rows: Vec<GatewayRow> = sqlx::query_as(
+            "SELECT id, org_id, host, port, transport, srtp, register, username, password_sealed
+               FROM (SELECT t.*, row_number() OVER (PARTITION BY org_id ORDER BY position, id) AS n
+                       FROM telephony_trunks t WHERE enabled) t
+              WHERE n <= $1 ORDER BY org_id, position, id",
+        )
+        .bind(MAX_TRUNKS_PER_ORG)
+        .fetch_all(&self.db)
+        .await
+        .map_err(DomainError::internal)?;
+        let record = |r: GatewayRow| GatewayRecord {
+            id: r.id,
+            org_id: r.org_id,
+            host: r.host,
+            port: r.port,
+            transport: r.transport,
+            srtp: r.srtp,
+            register: r.register,
+            username: r.username,
+            password_sealed: r.password_sealed,
+        };
+        Ok(rows.into_iter().map(record).collect())
     }
 }

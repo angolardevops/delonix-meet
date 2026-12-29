@@ -60,6 +60,27 @@ pub fn readable(rule: &DialRuleInput) -> Option<DialRule> {
     })
 }
 
+/// Um tronco activo, como o servidor de media o precisa para se registar.
+/// Sem `Debug`: leva um segredo (cifrado).
+#[derive(Clone)]
+pub struct GatewayRecord {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub host: String,
+    pub port: i32,
+    pub transport: String,
+    pub srtp: String,
+    pub register: bool,
+    pub username: String,
+    pub password_sealed: String,
+}
+
+/// Os troncos activos de TODAS as organizações, por organização e ordem.
+#[async_trait]
+pub trait GatewayDirectory: Send + Sync {
+    async fn gateways(&self) -> Result<Vec<GatewayRecord>, DomainError>;
+}
+
 #[async_trait]
 pub trait RoutingRepository: Send + Sync {
     /// Pela ordem de encaminhamento.

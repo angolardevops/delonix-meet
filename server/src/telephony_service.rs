@@ -8,23 +8,26 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use delonix_meet_application::dial_plan::{self, ResolvedNumber};
+use delonix_meet_application::{
+    dial_plan::{self, ResolvedNumber},
+    outbound_calls::{never_left, CallAllowance, OutboundCallService},
+};
 use delonix_meet_core::DomainError;
 use delonix_meet_domain::telephony::{
-    dial_plan::ResolutionOutcome,
-    money::{Currency, Money},
+    money::Money,
     number::mask,
+    outbound_calls::{CallPurpose, CallStep, OutboundCallRepository},
     ports::{
-        gateway_name, AfterAnswer, CallEvent, CallEventSink, CallOriginator, DialLeg,
-        OriginateRequest, PortError, SipControl, SmsGateways, SmsQueued, SmsSendRequest,
+        AfterAnswer, CallEvent, CallEventSink, CallOriginator, PortError, SipControl, SmsGateways,
+        SmsQueued, SmsSendRequest,
     },
     routing::{Numbering, RoutingRepository, Trunk},
 };
-use delonix_meet_store::telephony::routing::PgRouting;
-use serde::Serialize;
+use delonix_meet_facade::outbound_calls::OutboundCall;
+use delonix_meet_store::telephony::{outbound_calls::PgOutboundCalls, routing::PgRouting};
 use uuid::Uuid;
 
-use crate::{error::ApiError, AppState};
+use crate::{error::ApiError, seiva_ports::AuditTrail, AppState};
 
 /// Os adaptadores montados a partir da configuração. `None` = infraestrutura
 /// não configurada nesta instalação.
@@ -173,57 +176,32 @@ pub(crate) async fn estimate_price_per_min(
 //  Ligar para fora
 // ============================================================
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(dead_code)] // RoomInvite: consumidor frente D
-pub enum CallPurpose {
-    QuickTest,
-    RoomInvite { room_code: String },
+fn outbound_rows(db: &sqlx::PgPool) -> PgOutboundCalls {
+    PgOutboundCalls { db: db.clone() }
 }
 
-#[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct OutboundCall {
-    pub id: Uuid,
-    /// `quick_test` | `room_invite`.
-    pub purpose: String,
-    pub room_code: Option<String>,
-    /// Mascarado (`+244 923 ***108`).
-    #[sqlx(rename = "to_number")]
-    pub to_masked: String,
-    /// `dialing` → `ringing` → `answered` (fica, com `finished_at` no fim) |
-    /// `no_answer` | `busy` | `failed`.
-    pub status: String,
-    /// Troncos tentados, por ordem.
-    pub trunk_ids: Vec<Uuid>,
-    pub rule_position: Option<i32>,
-    pub record: bool,
-    pub emergency: bool,
-    /// Do pedido ao atendimento, medido no ESL. `null` se não atendeu.
-    pub answer_latency_ms: Option<i64>,
-    /// Causa Q.850 do FreeSWITCH.
-    pub hangup_cause: Option<String>,
-    /// Porque falhou antes de chegar à operadora (media server em baixo…).
-    pub error: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub answered_at: Option<DateTime<Utc>>,
-    /// Segundos falados, quando a chamada acabou atendida.
-    pub billsec: Option<i32>,
-    /// Fim da chamada (ou da tentativa). `null` enquanto decorre.
-    pub finished_at: Option<DateTime<Utc>>,
+pub(crate) struct Allowance(Arc<AppState>);
+
+impl CallAllowance for Allowance {
+    fn count_call(&self, org: Uuid) -> Result<(), u64> {
+        let slot = self.0.telephony_call_limiter.acquire(&org.to_string());
+        slot.map_err(|wait| wait.as_secs().max(1))
+    }
 }
 
-pub(crate) const OUTBOUND_COLUMNS: &str = "id, purpose, room_code, to_number, status, trunk_ids, rule_position, record, emergency, answer_latency_ms, hangup_cause, error, created_at, answered_at, billsec, finished_at";
+pub(crate) type OutboundCalls =
+    OutboundCallService<PgOutboundCalls, PgRouting, Allowance, AuditTrail>;
 
-pub(crate) fn masked(state: &AppState, mut c: OutboundCall) -> OutboundCall {
-    c.to_masked = mask_number(state, &c.to_masked);
-    c
+pub(crate) fn outbound_calls(state: &Arc<AppState>) -> OutboundCalls {
+    OutboundCallService {
+        calls: outbound_rows(&state.db),
+        routing: routing(state),
+        allowance: Allowance(state.clone()),
+        audit: AuditTrail::new(state.db.clone()),
+        numbering: numbering(state),
+        sip: state.telephony.sip.clone(),
+    }
 }
-
-fn refuse(code: &'static str, msg: impl Into<String>) -> ApiError {
-    DomainError::precondition(code, msg).into()
-}
-
-/// Tempo máximo a tocar.
-const ANSWER_TIMEOUT_SECS: u32 = 30;
 
 /// Liga para fora pelo plano de marcação. Devolve logo a linha `dialing`; a
 /// chamada corre numa tarefa e o resultado fica na mesma linha (e, no fim, no
@@ -238,156 +216,15 @@ pub(crate) async fn place_call(
     listener: Option<Arc<dyn CallEventSink>>,
 ) -> Result<OutboundCall, ApiError> {
     let originator = state.telephony.originator.clone().ok_or_else(|| {
-        refuse(
+        DomainError::precondition(
             "telephony.not_configured",
             "sem servidor de media (TELEPHONY_ESL_ADDR) — nenhuma chamada sai desta instalação",
         )
     })?;
-    let r = resolve_number(state, org_id, number).await?;
-    if r.resolution.emergency {
-        return Err(match purpose {
-            CallPurpose::QuickTest => refuse(
-                "telephony.test_call_emergency_refused",
-                "um teste nunca liga para um número de emergência",
-            ),
-            CallPurpose::RoomInvite { .. } => refuse(
-                "telephony.emergency_not_invitable",
-                "um número de emergência não se convida para uma reunião",
-            ),
-        });
-    }
-    match r.resolution.outcome {
-        ResolutionOutcome::Route => {}
-        ResolutionOutcome::Blocked => {
-            return Err(refuse(
-                "telephony.number_blocked",
-                "o plano de marcação bloqueia este número",
-            ))
-        }
-        ResolutionOutcome::NoMatch => {
-            return Err(refuse(
-                "telephony.no_matching_rule",
-                "nenhuma regra do plano de marcação casa este número",
-            ))
-        }
-        ResolutionOutcome::Internal => {
-            return Err(refuse(
-                "telephony.destination_not_external",
-                "este número é interno (sala por PIN ou ramal) — não sai por uma operadora",
-            ))
-        }
-        ResolutionOutcome::NoAvailableTrunk => {
-            return Err(refuse(
-                "telephony.no_available_trunk",
-                "nenhuma das operadoras desta regra está activa",
-            ))
-        }
-    }
-    // Limite por org ANTES de gastar canais: uma chamada custa dinheiro.
-    if let Err(wait) = state.telephony_call_limiter.acquire(&org_id.to_string()) {
-        return Err(DomainError::new(
-            delonix_meet_core::ErrorKind::ResourceExhausted,
-            "telephony.call_rate_limited",
-            format!(
-                "demasiadas chamadas desta organização; tenta daqui a {} s",
-                wait.as_secs().max(1)
-            ),
-        )
-        .into());
-    }
-
-    // Canais: tira os troncos cheios, medidos agora no media server. Sem
-    // medida (media server não responde) não se inventa: segue, e o
-    // FreeSWITCH recusa se estiver cheio.
-    let trunks = load_trunks(state, org_id).await?;
-    let mut legs_ids = r.resolution.legs.clone();
-    if let Some(sip) = &state.telephony.sip {
-        let names: Vec<String> = legs_ids.iter().map(|t| gateway_name(*t)).collect();
-        if let Ok(snap) = sip.snapshot(&names).await {
-            legs_ids.retain(|id| {
-                let max = trunks
-                    .iter()
-                    .find(|t| t.id == *id)
-                    .map(|t| t.max_channels)
-                    .unwrap_or(0);
-                let used = snap
-                    .gateways
-                    .iter()
-                    .find(|g| g.name == gateway_name(*id))
-                    .and_then(|g| g.channels_in_use);
-                used.is_none_or(|u| (u as i64) < max as i64)
-            });
-            if legs_ids.is_empty() {
-                return Err(refuse(
-                    "telephony.channels_exhausted",
-                    "todas as operadoras desta regra estão sem canais livres",
-                ));
-            }
-        }
-    }
-    // O número como a operadora o quer: E.164 sem `+` quando é público.
-    let wire_number = r
-        .dialed
-        .e164
-        .as_deref()
-        .map(|e| e.trim_start_matches('+').to_string())
-        .unwrap_or_else(|| r.dialed.digits.clone());
-    let legs: Vec<DialLeg> = legs_ids
-        .iter()
-        .map(|t| DialLeg {
-            trunk_id: *t,
-            gateway_name: gateway_name(*t),
-            number: wire_number.clone(),
-        })
-        .collect();
-
-    let call_id = Uuid::new_v4();
-    let (purpose_str, room_code) = match &purpose {
-        CallPurpose::QuickTest => ("quick_test", None),
-        CallPurpose::RoomInvite { room_code } => ("room_invite", Some(room_code.clone())),
-    };
-    let row: OutboundCall = sqlx::query_as(&format!(
-        "INSERT INTO telephony_outbound_calls
-            (id, org_id, created_by, purpose, room_code, to_number, status, trunk_ids, rule_position, record, emergency)
-         VALUES ($1,$2,$3,$4,$5,$6,'dialing',$7,$8,$9,false)
-         RETURNING {OUTBOUND_COLUMNS}"
-    ))
-    .bind(call_id)
-    .bind(org_id)
-    .bind(actor_id)
-    .bind(purpose_str)
-    .bind(&room_code)
-    .bind(r.dialed.e164.as_deref().unwrap_or(&r.dialed.digits))
-    .bind(&legs_ids)
-    .bind(r.resolution.rule_position.map(|p| p as i32))
-    .bind(r.resolution.record)
-    .fetch_one(&state.db)
-    .await?;
-    // O alvo é o id: o número é dado pessoal e a auditoria é imutável.
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        actor_id,
-        match purpose {
-            CallPurpose::QuickTest => "telephony.test_call.placed",
-            CallPurpose::RoomInvite { .. } => "telephony.call.placed",
-        },
-        &call_id.to_string(),
-    )
-    .await;
-
-    let req = OriginateRequest {
-        call_id,
-        org_id,
-        legs,
-        internal: None,
-        caller_id: None,
-        record: r.resolution.record,
-        emergency: false,
-        rule_position: r.resolution.rule_position,
-        answer_timeout_secs: ANSWER_TIMEOUT_SECS,
-        after_answer,
-    };
+    let (placed, req) = outbound_calls(state)
+        .place(org_id, actor_id, number, purpose, after_answer)
+        .await?;
+    let call_id = req.call_id;
     let st = state.clone();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CallEvent>();
     let sink: Arc<dyn CallEventSink> = Arc::new(RowSink {
@@ -395,11 +232,13 @@ pub(crate) async fn place_call(
         extra: listener,
     });
     // Os eventos gravam-se pela ordem, numa só tarefa.
-    let db = state.db.clone();
+    let calls = outbound_rows(&state.db);
     tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {
-            if let Err(e) = apply_event(&db, call_id, &ev).await {
-                tracing::error!(call = %call_id, "não consegui gravar o evento da chamada: {e}");
+            if let Some(step) = CallStep::of(&ev) {
+                if let Err(e) = calls.apply(call_id, &step).await {
+                    tracing::error!(call = %call_id, "não consegui gravar o evento da chamada: {e}");
+                }
             }
             if matches!(ev, CallEvent::Ended { .. }) {
                 break;
@@ -410,18 +249,10 @@ pub(crate) async fn place_call(
     // `finish_stale` fecha-a.
     tokio::spawn(async move {
         if let Err(e) = originator.originate(&req, sink).await {
-            let _ = sqlx::query(
-                "UPDATE telephony_outbound_calls
-                    SET status = 'failed', error = $2, finished_at = now()
-                  WHERE id = $1 AND status IN ('dialing','ringing')",
-            )
-            .bind(req.call_id)
-            .bind(e.to_string())
-            .execute(&st.db)
-            .await;
+            never_left(&outbound_rows(&st.db), call_id, e.to_string()).await;
         }
     });
-    Ok(masked(state, row))
+    Ok(placed)
 }
 
 /// Encaminha os eventos para a fila da linha e para quem mais os quiser.
@@ -439,83 +270,14 @@ impl CallEventSink for RowSink {
     }
 }
 
-/// Estado da linha a partir de um evento. Só avança (nunca volta atrás).
-async fn apply_event(db: &sqlx::PgPool, id: Uuid, ev: &CallEvent) -> Result<(), sqlx::Error> {
-    match ev {
-        CallEvent::Dialing { .. } | CallEvent::AttemptFailed { .. } => Ok(()),
-        CallEvent::Ringing { .. } => sqlx::query(
-            "UPDATE telephony_outbound_calls SET status = 'ringing' WHERE id = $1 AND status = 'dialing'",
-        )
-        .bind(id)
-        .execute(db)
-        .await
-        .map(|_| ()),
-        CallEvent::Answered { latency_ms, .. } => sqlx::query(
-            "UPDATE telephony_outbound_calls
-                SET status = 'answered', answer_latency_ms = $2, answered_at = now()
-              WHERE id = $1 AND status IN ('dialing','ringing')",
-        )
-        .bind(id)
-        .bind(*latency_ms as i64)
-        .execute(db)
-        .await
-        .map(|_| ()),
-        CallEvent::Ended { answered, cause, billsec } => {
-            let status = if *answered {
-                "answered"
-            } else {
-                match cause.as_str() {
-                    "USER_BUSY" | "CALL_REJECTED" => "busy",
-                    "NO_ANSWER" | "NO_USER_RESPONSE" | "ALLOTTED_TIMEOUT" | "ORIGINATOR_CANCEL" => "no_answer",
-                    _ => "failed",
-                }
-            };
-            sqlx::query(
-                "UPDATE telephony_outbound_calls
-                    SET status = $2, hangup_cause = $3, billsec = $4, finished_at = now()
-                  WHERE id = $1 AND finished_at IS NULL",
-            )
-            .bind(id)
-            .bind(status)
-            .bind(cause)
-            .bind(billsec.map(|b| b as i32))
-            .execute(db)
-            .await
-            .map(|_| ())
-        }
-    }
-}
-
 /// Linhas `dialing` com mais de 5 minutos: o processo que as seguia morreu.
 /// Fecha as chamadas penduradas de TODAS as organizações (trabalho nº5).
 ///
 /// A versão por organização abaixo só corre de handlers de LEITURA: uma chamada
 /// que ficou `dialing` sem ninguém abrir o ecrã daquela org ficava assim para
 /// sempre, a contar para os limites. Isto corre de um ciclo.
-pub(crate) async fn finish_stale_all(db: &sqlx::PgPool) -> Result<u64, sqlx::Error> {
-    let n = sqlx::query(
-        "UPDATE telephony_outbound_calls
-            SET status = 'failed', error = 'o servidor reiniciou antes do resultado', finished_at = now()
-          WHERE status IN ('dialing','ringing') AND created_at < now() - interval '5 minutes'",
-    )
-    .execute(db)
-    .await?
-    .rows_affected();
-    Ok(n)
-}
-
-/// Como o `finish_stale_all`, mas só NESTA organização. Fica porque quem abre o
-/// ecrã vê o estado certo já, sem esperar pela volta do ciclo.
-pub(crate) async fn finish_stale(state: &AppState, org_id: Uuid) -> Result<(), ApiError> {
-    sqlx::query(
-        "UPDATE telephony_outbound_calls
-            SET status = 'failed', error = 'o servidor reiniciou antes do resultado', finished_at = now()
-          WHERE org_id = $1 AND status IN ('dialing','ringing') AND created_at < now() - interval '5 minutes'",
-    )
-    .bind(org_id)
-    .execute(&state.db)
-    .await?;
-    Ok(())
+pub(crate) async fn finish_stale_all(db: &sqlx::PgPool) -> Result<u64, DomainError> {
+    outbound_rows(db).finish_stale(None).await
 }
 
 // ============================================================
@@ -530,21 +292,8 @@ pub(crate) async fn room_call_costs(
     room_code: &str,
     since: DateTime<Utc>,
 ) -> Result<Vec<Money>, ApiError> {
-    let rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT SUM(cost_e4)::bigint, cost_currency FROM telephony_call_records
-          WHERE org_id = $1 AND room_code = $2 AND started_at >= $3 AND cost_e4 IS NOT NULL
-          GROUP BY cost_currency",
-    )
-    .bind(org_id)
-    .bind(room_code)
-    .bind(since)
-    .fetch_all(&state.db)
-    .await?;
-    let mut out = Vec::new();
-    for (e4, cur) in rows {
-        out.push(Money::new(e4, Currency::parse(&cur)?));
-    }
-    Ok(delonix_meet_domain::telephony::cost::sum_by_currency(out))
+    let calls = outbound_rows(&state.db);
+    Ok(calls.room_costs(org_id, room_code, since).await?)
 }
 
 // ============================================================
