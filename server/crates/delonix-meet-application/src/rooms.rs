@@ -37,6 +37,22 @@ pub fn to_dto(r: room::Room) -> Room {
     }
 }
 
+#[must_use]
+pub fn from_dto(r: &Room) -> room::Room {
+    room::Room {
+        id: r.id,
+        code: r.code.clone(),
+        name: r.name.clone(),
+        owner_id: r.owner_id,
+        topology: r.topology.clone(),
+        waiting_room: r.waiting_room,
+        e2ee: r.e2ee,
+        format: r.format.clone(),
+        allow_guests: r.allow_guests,
+        created_at: r.created_at,
+    }
+}
+
 impl<R: RoomRepository, H, A> RoomsService<R, H, A> {
     async fn find(&self, code: &str) -> Result<room::Room, DomainError> {
         self.rooms.by_code(code).await?.ok_or_else(not_found)

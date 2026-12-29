@@ -847,6 +847,18 @@ pub(crate) fn sql_active_member_with(viewer: &str, subject: &str) -> String {
     )
 }
 
+/// `a` e `b` são membros ACTIVOS da mesma organização: a regra de
+/// [`org_co_members`] dentro de uma consulta. Sem o filtro dos dois lados, um
+/// funcionário arquivado continuava a ler chat, notas e gravações das salas da
+/// ex-empresa (auditoria 2026-09-16, S3).
+pub(crate) fn sql_active_colleagues(a: &str, b: &str) -> String {
+    format!(
+        "EXISTS(SELECT 1 FROM org_members a JOIN org_members b ON a.org_id = b.org_id \
+         WHERE a.user_id = {a} AND b.user_id = {b} \
+           AND a.archived_at IS NULL AND b.archived_at IS NULL)"
+    )
+}
+
 /// O limite de reuniões da organização e quantas têm por dono alguém que é, ou
 /// foi, membro dela.
 pub(crate) async fn meeting_quota(
