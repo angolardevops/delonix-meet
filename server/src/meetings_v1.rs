@@ -35,6 +35,7 @@ use axum::{
 };
 use delonix_meet_application::integration_meetings::IntegrationMeetingsService;
 use delonix_meet_core::DomainError;
+use delonix_meet_domain::conferencing::ringing::{RingCall, RingRepository, Rung};
 use delonix_meet_domain::scheduling::meeting_event::Moment;
 use delonix_meet_domain::scheduling::{
     integration_meetings::{usable_email, IntegrationBooking, OrgPeople, Resolved, RoomLinks},
@@ -534,15 +535,13 @@ pub async fn ring(
         ));
     };
 
-    let owner_name: String = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
-        .bind(meeting.owner_id)
-        .fetch_optional(&state.db)
-        .await?
-        .unwrap_or_default();
-
     // Mesma mecânica do arranque manual (meetings::start) e do auto-ring por
     // cron (meetings::ring_upcoming_meetings) — ver ADR-0004, Fase 3.
-    let targets = crate::meetings::invitees_to_ring(&state, id, meeting.owner_id, &room_code).await;
+    let service = crate::presence::ringing(&state);
+    let owner_name = service.repository.username(meeting.owner_id).await?;
+    let targets = service
+        .invitees_to_ring(id, meeting.owner_id, &room_code)
+        .await;
 
     if targets.is_empty() {
         return Ok(Json(serde_json::json!({
@@ -552,16 +551,14 @@ pub async fn ring(
         })));
     }
 
-    let (ringing, offline) = crate::meetings::register_and_ring(
-        &state,
-        &room_code,
-        meeting.owner_id,
-        &owner_name,
-        targets,
-        &meeting.kind,
-        &meeting.title,
-    )
-    .await;
+    let call = RingCall {
+        room_code: room_code.clone(),
+        kind: meeting.kind.clone(),
+        caller: meeting.owner_id,
+        caller_name: owner_name.unwrap_or_default(),
+        title: meeting.title.clone(),
+    };
+    let Rung { ringing, offline } = service.ring(&call, targets).await;
 
     // NOTA DE ÂMBITO (trabalho nº3): aqui a transacção agrupa só o REGISTO das
     // entregas, não a escrita de negócio. A `/api/v1` cria a sala e marca o arranque

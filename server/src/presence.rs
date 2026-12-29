@@ -13,9 +13,15 @@ use axum::{
     response::Response,
 };
 use dashmap::DashMap;
+use delonix_meet_application::ringing::RingService;
+use delonix_meet_domain::conferencing::ringing::{
+    is_call_kind, RingCall, RingGate, StartingMeeting,
+};
+pub use delonix_meet_facade::ringing::{MissedCall, MissedCallsAck};
+use delonix_meet_store::conferencing::ringing::PgRinging;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -114,16 +120,6 @@ pub enum CallServerMsg {
     Error {
         message: String,
     },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-pub struct MissedCall {
-    pub id: Uuid,
-    pub room_code: String,
-    pub caller_id: Uuid,
-    pub caller_name: String,
-    pub kind: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 // ---------- Hub ----------
@@ -428,14 +424,7 @@ async fn handle(
     }
 
     // Chamadas perdidas enquanto esteve offline (não vistas).
-    if let Ok(calls) = sqlx::query_as::<_, MissedCall>(
-        "SELECT id, room_code, caller_id, caller_name, kind, created_at
-         FROM missed_calls WHERE user_id = $1 AND NOT seen ORDER BY created_at DESC LIMIT 50",
-    )
-    .bind(user_id)
-    .fetch_all(&state.db)
-    .await
-    {
+    if let Ok(calls) = ringing(&state).missed(user_id).await {
         if !calls.is_empty() {
             let _ = tx.send(CallServerMsg::MissedCalls { calls });
         }
@@ -573,27 +562,23 @@ async fn handle_call_start(
     title: Option<String>,
     tx: &ConnTx,
 ) {
-    if !matches!(kind.as_str(), "video" | "voice") {
+    if !is_call_kind(&kind) {
         let _ = tx.send(CallServerMsg::Error {
             message: "tipo de chamada inválido".into(),
         });
         return;
     }
     // Resolver alvos (união de targets + membros do grupo), sem o próprio.
-    let mut set: std::collections::HashSet<Uuid> = targets.into_iter().collect();
+    let mut wanted = targets;
     if let Some(gid) = group_id {
         if let Ok(ids) = crate::org::group_member_ids(state, gid).await {
-            set.extend(ids);
+            wanted.extend(ids);
         }
     }
-    set.remove(&caller);
     // Isolamento multi-tenant: só se pode tocar em colegas da(s) mesma(s) org(s)
     // — impede spam/phishing cross-org e criação de sala com alvos arbitrários.
-    let co: std::collections::HashSet<Uuid> = crate::org::org_co_members(state, caller)
-        .await
-        .into_iter()
-        .collect();
-    set.retain(|u| co.contains(u));
+    let calls = ringing(state);
+    let set = calls.only_colleagues(caller, wanted).await;
     if set.is_empty() {
         let _ = tx.send(CallServerMsg::Error {
             message: "sem destinatários válidos".into(),
@@ -614,86 +599,84 @@ async fn handle_call_start(
                 return;
             }
         };
-    state
-        .presence
-        .register_call(room.code.clone(), caller, set.clone());
-
-    let (ringing, offline) =
-        ring_users(state, caller, caller_name, set, &room.code, &kind, &title).await;
-    let _ = tx.send(CallServerMsg::Ringing {
+    let call = RingCall {
         room_code: room.code,
         kind,
-        ringing,
-        offline,
+        caller,
+        caller_name: caller_name.to_string(),
+        title,
+    };
+    let rung = calls.ring(&call, set).await;
+    let _ = tx.send(CallServerMsg::Ringing {
+        room_code: call.room_code,
+        kind: call.kind,
+        ringing: rung.ringing,
+        offline: rung.offline,
     });
 }
 
-/// Faz tocar uma chamada nos alvos: online recebem o ring (UI de chamada a
-/// tocar); offline ficam com chamada perdida. Usado nas chamadas diretas/de
-/// grupo E ao iniciar reuniões agendadas (estilo Teams: a reunião começou
-/// no canal → os convidados são "despertados").
-pub async fn ring_users(
-    state: &Arc<AppState>,
-    caller: Uuid,
-    caller_name: &str,
-    targets: std::collections::HashSet<Uuid>,
-    room_code: &str,
-    kind: &str,
-    title: &str,
-) -> (Vec<Uuid>, Vec<Uuid>) {
-    // Pré-alocar strings uma vez fora do loop — dentro seria N alocações por campo.
-    let room_code_s = room_code.to_string();
-    let kind_s = kind.to_string();
-    let caller_name_s = caller_name.to_string();
-    let title_s = title.to_string();
+/// Quem está ligado, e por onde se lhe toca.
+pub(crate) struct Doorbell(Arc<AppState>);
 
-    let (mut ringing, mut sem_socket) = (Vec::new(), Vec::new());
-    for uid in targets {
-        if uid == caller {
-            continue;
-        }
+#[async_trait::async_trait]
+impl RingGate for Doorbell {
+    fn in_room(&self, room: Uuid) -> HashSet<Uuid> {
+        self.0.hub.users_in_room(room)
+    }
+
+    async fn colleagues(&self, user: Uuid) -> HashSet<Uuid> {
+        let colleagues = crate::org::org_co_members(&self.0, user).await;
+        colleagues.into_iter().collect()
+    }
+
+    fn register(&self, room_code: &str, caller: Uuid, targets: HashSet<Uuid>) {
+        let presence = &self.0.presence;
+        presence.register_call(room_code.to_string(), caller, targets);
+    }
+
+    async fn ring_connected(&self, user: Uuid, call: &RingCall) -> bool {
         let msg = CallServerMsg::IncomingCall {
-            room_code: room_code_s.clone(),
-            kind: kind_s.clone(),
-            caller_id: caller,
-            caller_name: caller_name_s.clone(),
-            title: title_s.clone(),
+            room_code: call.room_code.clone(),
+            kind: call.kind.clone(),
+            caller_id: call.caller,
+            caller_name: call.caller_name.clone(),
+            title: call.title.clone(),
         };
-        if state.presence.is_online_any(uid).await && state.presence.send_or_publish(uid, msg) {
-            ringing.push(uid);
-        } else {
-            sem_socket.push(uid);
-        }
+        let presence = &self.0.presence;
+        presence.is_online_any(user).await && presence.send_or_publish(user, msg)
     }
-    // Quem não tem socket é avisado pelo Web Push do browser (A-03), em
-    // paralelo e com prazo curto. Um aviso ACEITE por um serviço de push conta
-    // como «a tocar»: é o que o servidor pode saber, tal como o envio pelo
-    // socket. Quem nenhum serviço aceitou fica `offline`, como antes.
-    let avisados = crate::web_push::ring(state, &sem_socket, room_code).await;
-    let mut offline = Vec::new();
-    for uid in sem_socket {
-        if avisados.contains(&uid) {
-            ringing.push(uid);
-        } else {
-            offline.push(uid);
-        }
-        // Sem socket: regista a chamada perdida (vê ao voltar online). Também
-        // para quem recebeu o aviso por push — receber não é atender, e a
-        // chamada perdida é o que fica se não atender.
-        let _ = sqlx::query(
-            "INSERT INTO missed_calls (user_id, room_code, caller_id, caller_name, kind)
-                 VALUES ($1, $2, $3, $4, $5)",
+
+    /// O Web Push do browser (A-03), em paralelo e com prazo curto.
+    async fn push(&self, users: &[Uuid], room_code: &str) -> HashSet<Uuid> {
+        crate::web_push::ring(&self.0, users, room_code).await
+    }
+
+    async fn notify_missed(&self, user: Uuid, call: &RingCall) {
+        crate::notifications::call_missed(
+            &self.0,
+            user,
+            call.caller,
+            &call.caller_name,
+            &call.room_code,
+            &call.kind,
         )
-        .bind(uid)
-        .bind(room_code)
-        .bind(caller)
-        .bind(caller_name)
-        .bind(kind)
-        .execute(&state.db)
         .await;
-        crate::notifications::call_missed(state, uid, caller, caller_name, room_code, kind).await;
     }
-    (ringing, offline)
+
+    async fn notify_starting(&self, m: &StartingMeeting, targets: &HashSet<Uuid>) {
+        crate::notifications::meeting_starting(&self.0, m.id, &m.title, &m.room_code, targets)
+            .await;
+    }
+}
+
+/// O toque, igual para chamadas, convites para a sala e reuniões que começam.
+pub(crate) fn ringing(state: &Arc<AppState>) -> RingService<PgRinging, Doorbell> {
+    RingService {
+        repository: PgRinging {
+            db: state.db.clone(),
+        },
+        gate: Doorbell(state.clone()),
+    }
 }
 
 // ---------- endpoints REST (ack de chamadas perdidas) ----------
@@ -702,13 +685,6 @@ pub async fn ring_users(
 #[derive(utoipa::OpenApi)]
 #[openapi(paths(ack_missed_calls))]
 pub struct ApiDoc;
-
-/// Resposta do acknowledge (a mesma forma do `mark-all-read` das notificações).
-#[derive(serde::Serialize, utoipa::ToSchema)]
-pub struct MissedCallsAck {
-    /// Quantas passaram de não vistas a vistas.
-    pub updated: u64,
-}
 
 /// Marca todas as chamadas perdidas do utilizador como vistas.
 #[utoipa::path(
@@ -723,13 +699,7 @@ pub async fn ack_missed_calls(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     auth: crate::auth::AuthUser,
 ) -> Result<axum::Json<MissedCallsAck>, crate::error::ApiError> {
-    let res = sqlx::query("UPDATE missed_calls SET seen = TRUE WHERE user_id = $1 AND NOT seen")
-        .bind(auth.user_id)
-        .execute(&state.db)
-        .await?;
-    Ok(axum::Json(MissedCallsAck {
-        updated: res.rows_affected(),
-    }))
+    Ok(axum::Json(ringing(&state).acknowledge(auth.user_id).await?))
 }
 
 #[cfg(test)]
