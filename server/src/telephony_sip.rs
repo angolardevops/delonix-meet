@@ -482,7 +482,7 @@ pub async fn registration(
 ) -> Result<Json<SipRegistration>, ApiError> {
     crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
     let settings = to_dto(read_row(&state, org_id).await?);
-    let trunks = crate::telephony_trunks::all_with_status(&state, org_id, 24).await?;
+    let trunks = crate::telephony_trunks::all_with_status(&state, org_id).await?;
     let ids: Vec<Uuid> = trunks.iter().map(|t| t.id).collect();
     // Uma segunda fotografia só para media/SBC; os gateways já vieram nos troncos.
     let (snap, _) = crate::telephony_trunks::snapshot_for(&state, &ids[..0]).await;
