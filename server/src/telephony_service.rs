@@ -11,7 +11,6 @@ use chrono::{DateTime, Utc};
 use delonix_meet_application::dial_plan::{self, ResolvedNumber};
 use delonix_meet_core::DomainError;
 use delonix_meet_domain::telephony::{
-    cost::PricePoint,
     dial_plan::ResolutionOutcome,
     money::{Currency, Money},
     number::mask,
@@ -171,29 +170,6 @@ pub(crate) async fn load_trunks(state: &AppState, org_id: Uuid) -> Result<Vec<Tr
 
 pub(crate) fn mask_number(state: &AppState, number: &str) -> String {
     mask(number, &state.config.telephony_country_code)
-}
-
-/// Preços de todos os troncos da org, por tronco.
-pub(crate) async fn prices_by_trunk(
-    state: &AppState,
-    org_id: Uuid,
-) -> Result<std::collections::HashMap<Uuid, Vec<PricePoint>>, ApiError> {
-    let rows: Vec<(Uuid, Uuid, DateTime<Utc>, i64, String)> = sqlx::query_as(
-        "SELECT trunk_id, id, valid_from, price_per_min_e4, currency
-           FROM telephony_trunk_prices WHERE org_id = $1",
-    )
-    .bind(org_id)
-    .fetch_all(&state.db)
-    .await?;
-    let mut map: std::collections::HashMap<Uuid, Vec<PricePoint>> = Default::default();
-    for (trunk, id, valid_from, e4, cur) in rows {
-        map.entry(trunk).or_default().push(PricePoint {
-            id,
-            valid_from,
-            price_per_min: Money::new(e4, Currency::parse(&cur)?),
-        });
-    }
-    Ok(map)
 }
 
 // ============================================================

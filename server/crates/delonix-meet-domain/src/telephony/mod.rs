@@ -39,3 +39,4 @@ pub mod ports;
 pub mod pricing;
 pub mod routing;
 pub mod trunk;
+pub mod trunk_config;
