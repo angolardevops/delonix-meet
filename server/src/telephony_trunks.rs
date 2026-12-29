@@ -22,16 +22,28 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
+use delonix_meet_application::telephony_pricing::{parse_price, TelephonyPricingService};
 use delonix_meet_core::{
     page::{Page, PageRequest},
     DomainError,
 };
 use delonix_meet_domain::telephony::{
     cost::{asr, price_at, trunk_health, TrunkState},
-    money::{format_e6, parse_amount_e4, parse_rate_e6, Currency, Money},
     ports::{gateway_name, SipSnapshot},
+    pricing::NewPrice,
     trunk as rules,
+};
+use delonix_meet_facade::{
+    telephony_pricing::{
+        CreatePriceReq, CreateRateReq, ExchangeRate, ExchangeRatePage, Price, PriceInput,
+        PricePage, TelephonyPricing,
+    },
+    Caller,
+};
+use delonix_meet_store::telephony::{
+    pricing::{insert_price, PgPricing},
+    routing::PgRouting,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -39,6 +51,7 @@ use uuid::Uuid;
 use crate::{
     auth::AuthUser,
     error::ApiError,
+    seiva_ports::{AuditTrail, RandomIds},
     telephony_service::{prices_by_trunk, MoneyDto},
     AppState,
 };
@@ -136,14 +149,6 @@ pub struct TrunkPage {
     pub items: Vec<Trunk>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_page_token: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct PriceInput {
-    /// Decimal, até 4 casas (`"9.40"`).
-    pub amount: String,
-    /// `AOA` | `USD`.
-    pub currency: String,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -514,13 +519,6 @@ fn seal_password(state: &AppState, id: &Uuid, plain: &str) -> Result<String, Api
     crate::secrets_at_rest::seal(&state.config, plain, &rules::password_aad(id))
 }
 
-fn parse_price(p: &PriceInput) -> Result<Money, ApiError> {
-    Ok(Money::new(
-        parse_amount_e4(&p.amount)?,
-        Currency::parse(&p.currency)?,
-    ))
-}
-
 fn unique_name(e: sqlx::Error) -> ApiError {
     match e {
         sqlx::Error::Database(d) if d.is_unique_violation() => DomainError::conflict(
@@ -628,7 +626,15 @@ pub async fn create(
     .await
     .map_err(unique_name)?;
     if let Some(p) = price {
-        insert_price(&mut tx, org_id, id, p, Utc::now(), auth.user_id).await?;
+        let first = NewPrice {
+            id: Uuid::new_v4(),
+            org_id,
+            trunk_id: id,
+            price_per_min: p,
+            valid_from: Utc::now(),
+            created_by: auth.user_id,
+        };
+        insert_price(&mut tx, &first).await?;
     }
     tx.commit().await?;
     crate::audit::log(
@@ -675,11 +681,6 @@ async fn fetch_one(
         .pop()
         .ok_or(ApiError::NotFound)
 }
-
-/// Uma linha do histórico de preços de um tronco, como o SQL a devolve.
-type LinhaPreco = (Uuid, DateTime<Utc>, i64, String, DateTime<Utc>);
-/// Uma linha do histórico de câmbios, como o SQL a devolve.
-type LinhaCambio = (Uuid, String, i64, DateTime<Utc>, DateTime<Utc>);
 
 /// Uma operadora, com estado medido.
 #[utoipa::path(
@@ -1044,33 +1045,6 @@ pub async fn put_order(
 //  Preços (histórico)
 // ============================================================
 
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
-pub struct Price {
-    pub id: Uuid,
-    pub trunk_id: Uuid,
-    pub price_per_min: MoneyDto,
-    pub valid_from: DateTime<Utc>,
-    /// Se é o preço em vigor agora.
-    pub in_force: bool,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct PricePage {
-    pub items: Vec<Price>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreatePriceReq {
-    pub price_per_min: PriceInput,
-    /// Omissão: agora. Nunca no passado (um preço não reescreve chamadas já
-    /// taxadas); tolerância de 60 s para relógios.
-    #[serde(default)]
-    pub valid_from: Option<DateTime<Utc>>,
-}
-
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct HistoryQuery {
@@ -1078,55 +1052,31 @@ pub struct HistoryQuery {
     pub page_token: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct HistCursor {
-    at: DateTime<Utc>,
-    id: Uuid,
+fn pricing(
+    state: &AppState,
+) -> TelephonyPricingService<PgPricing, PgRouting, RandomIds, AuditTrail> {
+    TelephonyPricingService {
+        pricing: PgPricing {
+            db: state.db.clone(),
+        },
+        routing: crate::telephony_service::routing(state),
+        ids: RandomIds,
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
-async fn insert_price(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    org_id: Uuid,
-    trunk_id: Uuid,
-    price: Money,
-    valid_from: DateTime<Utc>,
-    actor: Uuid,
-) -> Result<Uuid, ApiError> {
-    let id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO telephony_trunk_prices (id, org_id, trunk_id, currency, price_per_min_e4, valid_from, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7)",
-    )
-    .bind(id)
-    .bind(org_id)
-    .bind(trunk_id)
-    .bind(price.currency.as_str())
-    .bind(price.amount_e4)
-    .bind(valid_from)
-    .bind(actor)
-    .execute(&mut **tx)
-    .await
-    .map_err(|e| match e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => ApiError::from(DomainError::conflict(
-            "telephony.price_exists",
-            "já há um preço com esse início",
-        )),
-        other => other.into(),
-    })?;
-    Ok(id)
+/// Só um administrador da organização passa daqui (`org.administer`).
+async fn admin(state: &AppState, org_id: Uuid, user_id: Uuid) -> Result<Caller, ApiError> {
+    crate::org::require_admin_pub(state, org_id, user_id).await?;
+    Ok(Caller::verified(user_id, org_id))
 }
 
-fn not_backdated(valid_from: Option<DateTime<Utc>>) -> Result<DateTime<Utc>, ApiError> {
-    let now = Utc::now();
-    match valid_from {
-        None => Ok(now),
-        Some(v) if v >= now - Duration::seconds(60) => Ok(v),
-        Some(_) => Err(DomainError::invalid(
-            "telephony.price_backdated",
-            "um preço ou taxa não pode começar no passado — as chamadas já taxadas não mudam",
-        )
-        .with_field("valid_from", "agora ou no futuro")
-        .into()),
+impl From<HistoryQuery> for PageRequest {
+    fn from(q: HistoryQuery) -> Self {
+        Self {
+            page_size: q.page_size,
+            page_token: q.page_token,
+        }
     }
 }
 
@@ -1149,55 +1099,9 @@ pub async fn list_prices(
     Path((org_id, trunk_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<HistoryQuery>,
 ) -> Result<Json<PricePage>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    fetch_record(&state, org_id, trunk_id).await?;
-    let page = PageRequest {
-        page_size: q.page_size,
-        page_token: q.page_token,
-    };
-    let size = page.size();
-    let cursor: Option<HistCursor> = page.cursor()?;
-    let rows: Vec<LinhaPreco> = sqlx::query_as(
-        "SELECT id, valid_from, price_per_min_e4, currency, created_at FROM telephony_trunk_prices
-          WHERE trunk_id = $1 AND org_id = $2
-            AND ($3::timestamptz IS NULL OR (valid_from, id) < ($3, $4))
-          ORDER BY valid_from DESC, id DESC LIMIT $5",
-    )
-    .bind(trunk_id)
-    .bind(org_id)
-    .bind(cursor.as_ref().map(|c| c.at))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let in_force = crate::telephony_cdr::trunk_prices(&state, trunk_id)
-        .await?
-        .iter()
-        .filter(|p| p.valid_from <= Utc::now())
-        .max_by_key(|p| (p.valid_from, p.id))
-        .map(|p| p.id);
-    let p = Page::from_overfetch(rows, size, |r| HistCursor { at: r.1, id: r.0 });
-    let items = p
-        .items
-        .into_iter()
-        .map(|(id, valid_from, e4, cur, created_at)| {
-            Ok(Price {
-                id,
-                trunk_id,
-                price_per_min: crate::telephony_service::money_dto(Money::new(
-                    e4,
-                    Currency::parse(&cur)?,
-                )),
-                valid_from,
-                in_force: in_force == Some(id),
-                created_at,
-            })
-        })
-        .collect::<Result<Vec<_>, DomainError>>()?;
-    Ok(Json(PricePage {
-        items,
-        next_page_token: p.next_page_token,
-    }))
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    let found = pricing(&state).prices(&caller, trunk_id, q.into()).await?;
+    Ok(Json(found))
 }
 
 /// Preço novo (histórico: não substitui o anterior, sucede-lhe).
@@ -1221,78 +1125,15 @@ pub async fn create_price(
     Path((org_id, trunk_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<CreatePriceReq>,
 ) -> Result<Response, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    fetch_record(&state, org_id, trunk_id).await?;
-    let price = parse_price(&req.price_per_min)?;
-    let valid_from = not_backdated(req.valid_from)?;
-    let before = crate::telephony_cdr::trunk_prices(&state, trunk_id).await?;
-    let old = price_at(&before, valid_from).map(|p| p.price_per_min);
-    let mut tx = state.db.begin().await?;
-    let id = insert_price(&mut tx, org_id, trunk_id, price, valid_from, auth.user_id).await?;
-    tx.commit().await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "telephony.trunk_price.created",
-        &format!(
-            "{trunk_id} {} → {} {} desde {valid_from}",
-            old.map(|m| format!("{} {}", m.amount_string(), m.currency.as_str()))
-                .unwrap_or_else(|| "sem preço".into()),
-            price.amount_string(),
-            price.currency.as_str()
-        ),
-    )
-    .await;
-    Ok((
-        StatusCode::CREATED,
-        [(
-            LOCATION,
-            format!("/api/orgs/{org_id}/telephony/trunks/{trunk_id}/prices"),
-        )],
-        Json(Price {
-            id,
-            trunk_id,
-            price_per_min: crate::telephony_service::money_dto(price),
-            valid_from,
-            in_force: valid_from <= Utc::now(),
-            created_at: Utc::now(),
-        }),
-    )
-        .into_response())
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    let made = pricing(&state).add_price(&caller, trunk_id, req).await?;
+    let location = format!("/api/orgs/{org_id}/telephony/trunks/{trunk_id}/prices");
+    Ok((StatusCode::CREATED, [(LOCATION, location)], Json(made)).into_response())
 }
 
 // ============================================================
 //  Taxas de câmbio (histórico)
 // ============================================================
-
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
-pub struct ExchangeRate {
-    pub id: Uuid,
-    /// `USD`.
-    pub currency: String,
-    /// Kz por unidade, decimal com 6 casas.
-    pub aoa_per_unit: String,
-    pub valid_from: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct ExchangeRatePage {
-    pub items: Vec<ExchangeRate>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateRateReq {
-    /// `USD`.
-    pub currency: String,
-    /// Kz por unidade (`"912.50"`).
-    pub aoa_per_unit: String,
-    #[serde(default)]
-    pub valid_from: Option<DateTime<Utc>>,
-}
 
 /// Taxas de câmbio para o consumo em Kz.
 #[utoipa::path(
@@ -1313,39 +1154,8 @@ pub async fn list_rates(
     Path(org_id): Path<Uuid>,
     Query(q): Query<HistoryQuery>,
 ) -> Result<Json<ExchangeRatePage>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let page = PageRequest {
-        page_size: q.page_size,
-        page_token: q.page_token,
-    };
-    let size = page.size();
-    let cursor: Option<HistCursor> = page.cursor()?;
-    let rows: Vec<LinhaCambio> = sqlx::query_as(
-        "SELECT id, currency, aoa_per_unit_e6, valid_from, created_at FROM telephony_exchange_rates
-          WHERE org_id = $1 AND ($2::timestamptz IS NULL OR (valid_from, id) < ($2, $3))
-          ORDER BY valid_from DESC, id DESC LIMIT $4",
-    )
-    .bind(org_id)
-    .bind(cursor.as_ref().map(|c| c.at))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let p = Page::from_overfetch(rows, size, |r| HistCursor { at: r.3, id: r.0 });
-    Ok(Json(ExchangeRatePage {
-        items: p
-            .items
-            .into_iter()
-            .map(|(id, currency, e6, valid_from, created_at)| ExchangeRate {
-                id,
-                currency,
-                aoa_per_unit: format_e6(e6),
-                valid_from,
-                created_at,
-            })
-            .collect(),
-        next_page_token: p.next_page_token,
-    }))
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(pricing(&state).rates(&caller, q.into()).await?))
 }
 
 /// Taxa nova (nunca retroactiva).
@@ -1369,64 +1179,10 @@ pub async fn create_rate(
     Path(org_id): Path<Uuid>,
     Json(req): Json<CreateRateReq>,
 ) -> Result<Response, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let currency = Currency::parse(&req.currency)?;
-    if currency == Currency::Aoa {
-        return Err(DomainError::invalid(
-            "telephony.invalid_currency",
-            "a taxa é de uma moeda estrangeira para Kz",
-        )
-        .into());
-    }
-    let e6 = parse_rate_e6(&req.aoa_per_unit)?;
-    let valid_from = not_backdated(req.valid_from)?;
-    let id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO telephony_exchange_rates (id, org_id, currency, aoa_per_unit_e6, valid_from, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6)",
-    )
-    .bind(id)
-    .bind(org_id)
-    .bind(currency.as_str())
-    .bind(e6)
-    .bind(valid_from)
-    .bind(auth.user_id)
-    .execute(&state.db)
-    .await
-    .map_err(|e| match e {
-        sqlx::Error::Database(d) if d.is_unique_violation() => ApiError::from(DomainError::conflict(
-            "telephony.rate_exists",
-            "já há uma taxa com esse início",
-        )),
-        other => other.into(),
-    })?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "telephony.exchange_rate.created",
-        &format!(
-            "{id} {} = {} Kz desde {valid_from}",
-            currency.as_str(),
-            format_e6(e6)
-        ),
-    )
-    .await;
-    Ok((
-        StatusCode::CREATED,
-        [(
-            LOCATION,
-            format!("/api/orgs/{org_id}/telephony/exchange-rates"),
-        )],
-        Json(ExchangeRate {
-            id,
-            currency: currency.as_str().into(),
-            aoa_per_unit: format_e6(e6),
-            valid_from,
-            created_at: Utc::now(),
-        }),
-    )
-        .into_response())
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    let made = pricing(&state).add_rate(&caller, req).await?;
+    let location = format!("/api/orgs/{org_id}/telephony/exchange-rates");
+    Ok((StatusCode::CREATED, [(LOCATION, location)], Json(made)).into_response())
 }
 
 /// Todos os troncos da org (até 100) com estado medido — para o resumo do
