@@ -1,6 +1,8 @@
 //! Contexto **conferencing**: salas, política de admissão, tokens de sala.
 
+pub mod call_quality;
 pub mod channels;
 pub mod dubbing;
 pub mod personal_room;
 pub mod room;
+pub mod room_chat;

@@ -4,18 +4,29 @@ use axum::{
     Json,
 };
 use base64::Engine;
-use chrono::{DateTime, Utc};
-use delonix_meet_application::rooms::{to_dto, RoomsService};
+use chrono::Utc;
+use delonix_meet_application::{
+    room_activity::RoomActivityService,
+    rooms::{to_dto, RoomsService},
+};
 use delonix_meet_core::{page::PageRequest, DomainError};
-use delonix_meet_domain::conferencing::room::{NewRoom, RoomRepository, RoomRights};
-use delonix_meet_facade::rooms::Rooms;
+use delonix_meet_domain::conferencing::{
+    call_quality::CallMeter,
+    room::{self, NewRoom, RoomRepository, RoomRights},
+    room_chat::RoomDoor,
+};
+pub use delonix_meet_facade::room_activity::{ChatMessage, QosSample, TimingsReq};
 pub use delonix_meet_facade::rooms::{CreateRoomReq, PatchRoomReq, Room, RoomEntrance, RoomPage};
-use delonix_meet_store::conferencing::rooms::PgRooms;
+use delonix_meet_facade::{room_activity::RoomActivity, rooms::Rooms};
+use delonix_meet_store::conferencing::{
+    call_quality::PgCallMeasurements, room_chat::PgChatHistory, rooms::PgRooms,
+};
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha1::Sha1;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -668,20 +679,73 @@ pub(crate) fn ice_config(
 
 // ---------- Chat persistente ----------
 
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct ChatMessage {
-    pub id: Uuid,
-    pub user_id: Uuid,
-    pub username: String,
-    pub message: String,
-    pub created_at: DateTime<Utc>,
-    /// Mensagem a que esta responde (fio), se houver.
-    pub parent_id: Option<Uuid>,
-    /// Contagem de reacções por emoji (`{}` sem reacções).
-    pub reactions: serde_json::Value,
-    /// Conversa directa: a conta que a recebe e o nome. `None` = pública.
-    pub to_user_id: Option<Uuid>,
-    pub to_username: Option<String>,
+struct Door<'a> {
+    state: &'a AppState,
+    caller: &'a RoomCaller,
+}
+
+#[async_trait::async_trait]
+impl RoomDoor for Door<'_> {
+    async fn ensure_open(&self, room: &room::Room) -> Result<(), DomainError> {
+        let to_domain = crate::sessions::to_domain;
+        self.caller.ensure_room(room.id).map_err(to_domain)?;
+        let room = to_dto(room.clone());
+        let may = can_access_room(self.state, self.caller.user_id, &room).await;
+        match may.map_err(to_domain)? {
+            true => Ok(()),
+            false => Err(to_domain(ApiError::Forbidden)),
+        }
+    }
+}
+
+/// Uma entrada mais lenta do que isto conta-se à parte.
+const SLOW_JOIN_MS: i32 = 5_000;
+/// Abaixo disto, a chamada esteve má.
+const POOR_SCORE: i32 = 60;
+
+/// Somas e contagens em vez de médias: o Prometheus tira a média por janela.
+impl CallMeter for &crate::metrics::Metrics {
+    fn joined(&self, join_ms: i32) {
+        crate::metrics::Metrics::bump(&self.join_total);
+        self.join_ms_sum
+            .fetch_add(u64::try_from(join_ms).unwrap_or(0), Ordering::Relaxed);
+        if join_ms > SLOW_JOIN_MS {
+            crate::metrics::Metrics::bump(&self.join_slow_total);
+        }
+    }
+
+    fn sampled(&self, score: Option<i32>) {
+        crate::metrics::Metrics::bump(&self.qos_samples_total);
+        let Some(score) = score else { return };
+        crate::metrics::Metrics::bump(&self.qos_scored_total);
+        self.qos_score_sum
+            .fetch_add(u64::try_from(score).unwrap_or(0), Ordering::Relaxed);
+        if score < POOR_SCORE {
+            crate::metrics::Metrics::bump(&self.qos_poor_total);
+        }
+    }
+}
+
+type Activity<'a> = RoomActivityService<
+    PgRooms,
+    Door<'a>,
+    PgChatHistory,
+    PgCallMeasurements,
+    &'a crate::metrics::Metrics,
+>;
+
+fn activity<'a>(state: &'a AppState, caller: &'a RoomCaller) -> Activity<'a> {
+    RoomActivityService {
+        rooms: rooms(&state.db),
+        door: Door { state, caller },
+        chat: PgChatHistory {
+            db: state.db.clone(),
+        },
+        measurements: PgCallMeasurements {
+            db: state.db.clone(),
+        },
+        meter: &state.metrics,
+    }
 }
 
 /// Últimas 200 mensagens de chat de uma sala, da mais antiga para a mais
@@ -690,7 +754,7 @@ pub struct ChatMessage {
 #[utoipa::path(
     get, path = "/api/rooms/{room_code}/messages", tag = "rooms",
     security(("session" = [])),
-    params(("room_code" = String, Path, description = "Código da sala (sensível a maiúsculas).")),
+    params(("room_code" = String, Path, description = "Código da sala.")),
     responses(
         (status = 200, body = Vec<ChatMessage>, description = "Ordem cronológica ascendente. As conversas directas só aparecem a quem as enviou e a quem as recebeu."),
         (status = 401, description = "Sessão inválida.", body = crate::openapi::ErrorBody),
@@ -703,38 +767,8 @@ pub async fn room_chat(
     caller: RoomCaller,
     Path(code): Path<String>,
 ) -> Result<Json<Vec<ChatMessage>>, ApiError> {
-    let room = room_with(&state.db, &code).await?;
-    caller.ensure_room(room.id)?;
-
-    if !can_access_room(&state, caller.user_id, &room).await? {
-        return Err(ApiError::Forbidden);
-    }
-
-    // As ÚLTIMAS 200 (DESC + LIMIT) devolvidas por ordem cronológica. Antes era
-    // `ASC LIMIT 200`, que numa conversa longa devolvia as primeiras 200 e
-    // escondia exactamente as mais recentes.
-    let msgs: Vec<ChatMessage> = sqlx::query_as(
-        "SELECT * FROM (
-             SELECT m.id, m.user_id, m.username, m.message, m.created_at, m.parent_id,
-                    COALESCE((SELECT jsonb_object_agg(r.emoji, r.n)
-                              FROM (SELECT emoji, count(*)::int AS n
-                                    FROM room_chat_reactions
-                                    WHERE message_id = m.id
-                                    GROUP BY emoji) r), '{}'::jsonb) AS reactions,
-                    m.to_user_id, m.to_username
-             FROM room_chat_messages m
-             WHERE m.room_id = $1
-               AND (m.to_user_id IS NULL OR m.user_id = $2 OR m.to_user_id = $2)
-             ORDER BY m.created_at DESC
-             LIMIT 200
-         ) ultimas ORDER BY created_at ASC",
-    )
-    .bind(room.id)
-    .bind(caller.user_id)
-    .fetch_all(&state.db)
-    .await?;
-
-    Ok(Json(msgs))
+    let activity = activity(&state, &caller);
+    Ok(Json(activity.chat(caller.user_id, &code).await?))
 }
 
 /// Quem está na sala de espera — para o anfitrião ou co-anfitrião decidir
@@ -797,11 +831,11 @@ pub struct InviteResp {
 }
 
 /// Faz tocar os dispositivos de colegas de organização para a sala em curso.
-/// Sem acesso à sala devolve **403**. O código NÃO é normalizado.
+/// Sem acesso à sala devolve **403**.
 #[utoipa::path(
     post, path = "/api/rooms/{room_code}/invitations", tag = "rooms",
     security(("session" = [])),
-    params(("room_code" = String, Path, description = "Código da sala (sensível a maiúsculas).")),
+    params(("room_code" = String, Path, description = "Código da sala.")),
     request_body = InviteReq,
     responses(
         (status = 200, body = InviteResp),
@@ -870,116 +904,14 @@ pub async fn invite_to_room(
     Ok(Json(InviteResp { ringing, offline }))
 }
 
-/// Amostra de qualidade reportada pelo CLIENTE.
-///
-/// Tudo aqui vem de fora e é tratado como tal: cada campo é limitado a um
-/// intervalo plausível antes de ser gravado (ver `clamp_opt`/`clamp_pct`). Um
-/// cliente alterado que mandasse `nack: 2_000_000_000` não pode envenenar as
-/// médias do painel do administrador nem rebentar um `INT`.
-///
-/// Todos os campos novos são `Option` com `#[serde(default)]`: um cliente com a
-/// app em cache antiga continua a reportar só os três originais, e a amostra
-/// dele continua a contar. Exigi-los perderia exactamente as amostras das
-/// sessões mais problemáticas.
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct QosSample {
-    pub rtt_ms: Option<i32>,
-    pub loss_pct: f32,
-    pub up_kbps: i32,
-    #[serde(default)]
-    pub down_kbps: Option<i32>,
-    #[serde(default)]
-    pub jitter_ms: Option<i32>,
-    /// Delonix Call Quality Score, 0–100 (ver `web/src/callQuality.ts`).
-    #[serde(default)]
-    pub score: Option<i32>,
-    #[serde(default)]
-    pub freeze_ms: Option<i32>,
-    #[serde(default)]
-    pub concealment_pct: Option<f32>,
-    #[serde(default)]
-    pub frames_dropped: Option<i32>,
-    #[serde(default)]
-    pub nack: Option<i32>,
-    #[serde(default)]
-    pub pli: Option<i32>,
-    #[serde(default)]
-    pub fir: Option<i32>,
-    #[serde(default)]
-    pub turn_relay: Option<bool>,
-    #[serde(default)]
-    pub candidate_pair: Option<String>,
-    #[serde(default)]
-    pub limited_by: Option<String>,
-}
-
-/// Limita um inteiro opcional a `[0, max]`. `None` continua `None`.
-fn clamp_opt(v: Option<i32>, max: i32) -> Option<i32> {
-    v.map(|n| n.clamp(0, max))
-}
-
-/// Limita uma percentagem, tratando `NaN`/`inf` como 0 — um `f32` de fora pode
-/// ser qualquer coisa, e `NaN` gravado numa coluna `REAL` contamina toda a
-/// média que a leia depois.
-fn clamp_pct(v: Option<f32>) -> Option<f32> {
-    v.map(|n| {
-        if n.is_finite() {
-            n.clamp(0.0, 100.0)
-        } else {
-            0.0
-        }
-    })
-}
-
-/// Aceita apenas os rótulos que o próprio browser produz. Uma string livre de
-/// um cliente iria direita para o painel do administrador.
-fn clamp_label(v: Option<String>, allowed: &[&str]) -> Option<String> {
-    v.filter(|x| allowed.contains(&x.as_str()))
-}
-
-/// O par de candidatos é `<tipo>/<tipo>`, e os tipos são um conjunto fechado.
-fn clamp_candidate_pair(v: Option<String>) -> Option<String> {
-    const TYPES: [&str; 5] = ["host", "srflx", "prflx", "relay", "?"];
-    v.filter(|p| {
-        let mut it = p.split('/');
-        match (it.next(), it.next(), it.next()) {
-            (Some(a), Some(b), None) => TYPES.contains(&a) && TYPES.contains(&b),
-            _ => false,
-        }
-    })
-}
-
-/// Tempos de estabelecimento de UMA sessão, reportados quando a media aparece.
-///
-/// Todos os campos são `Option` e vêm do cliente: um marco que não aconteceu é
-/// `null`, e `null` significa «não sei», que é diferente de zero. Zero seria
-/// uma medição («foi instantâneo») e enviesava as médias para baixo.
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct TimingsReq {
-    #[serde(default)]
-    pub join_ms: Option<i32>,
-    #[serde(default)]
-    pub ws_ms: Option<i32>,
-    #[serde(default)]
-    pub ice_gathering_ms: Option<i32>,
-    #[serde(default)]
-    pub first_audio_ms: Option<i32>,
-    #[serde(default)]
-    pub first_video_ms: Option<i32>,
-    #[serde(default)]
-    pub ice_restarts: Option<i32>,
-    #[serde(default)]
-    pub reconnects: Option<i32>,
-}
-
 /// `POST /api/rooms/{code}/join-timings` — uma vez por sessão.
 ///
 /// Valores limitados a 10 minutos (`ice_restarts`/`reconnects` a 1000) antes
-/// de gravar. Sem acesso à sala devolve **401**, não 403.
+/// de gravar. Sem acesso à sala devolve **403**.
 #[utoipa::path(
     post, path = "/api/rooms/{room_code}/join-timings", tag = "rooms",
     security(("session" = [])),
-    params(("room_code" = String, Path, description = "Código da sala (sensível a maiúsculas).")),
+    params(("room_code" = String, Path, description = "Código da sala.")),
     request_body = TimingsReq,
     responses(
         (status = 204, description = "Amostra aceite."),
@@ -994,57 +926,21 @@ pub async fn post_timings(
     Path(code): Path<String>,
     Json(t): Json<TimingsReq>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let room = room_with(&state.db, &code).await?;
-    caller.ensure_room(room.id)?;
-    if !can_access_room(&state, caller.user_id, &room).await? {
-        return Err(ApiError::Forbidden);
-    }
-
-    // Tecto de 10 minutos: acima disto não é um tempo de entrada, é um cliente
-    // a inventar — e um valor absurdo destrói a média que isto existe para dar.
-    const MAX_MS: i32 = 600_000;
-    let join = clamp_opt(t.join_ms, MAX_MS);
-    sqlx::query(
-        "INSERT INTO call_timings
-           (room_id, user_id, join_ms, ws_ms, ice_gathering_ms,
-            first_audio_ms, first_video_ms, ice_restarts, reconnects)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-    )
-    .bind(room.id)
-    .bind(caller.user_id)
-    .bind(join)
-    .bind(clamp_opt(t.ws_ms, MAX_MS))
-    .bind(clamp_opt(t.ice_gathering_ms, MAX_MS))
-    .bind(clamp_opt(t.first_audio_ms, MAX_MS))
-    .bind(clamp_opt(t.first_video_ms, MAX_MS))
-    .bind(clamp_opt(t.ice_restarts, 1_000).unwrap_or(0))
-    .bind(clamp_opt(t.reconnects, 1_000).unwrap_or(0))
-    .execute(&state.db)
-    .await?;
-
-    // Soma e contagem em vez de média: é a forma idiomática em Prometheus e
-    // permite `rate()` por janela, em vez de uma média desde o arranque que
-    // deixa de reagir ao fim de um dia.
-    let m = &state.metrics;
-    if let Some(j) = join {
-        crate::metrics::Metrics::bump(&m.join_total);
-        m.join_ms_sum
-            .fetch_add(j as u64, std::sync::atomic::Ordering::Relaxed);
-        if j > 5_000 {
-            crate::metrics::Metrics::bump(&m.join_slow_total);
-        }
-    }
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    let reported = activity(&state, &caller)
+        .report_timings(caller.user_id, &code, t)
+        .await;
+    reported?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Recebe uma amostra de qualidade (QoS) do cliente durante a chamada (~1/30s).
 /// Alimenta o cartão "Qualidade das chamadas" do admin (org_stats). Valores
 /// clampados; autorização igual à do resto da sala (can_access_room).
-/// Sem acesso à sala devolve **401**, não 403.
+/// Sem acesso à sala devolve **403**.
 #[utoipa::path(
     post, path = "/api/rooms/{room_code}/quality-samples", tag = "rooms",
     security(("session" = [])),
-    params(("room_code" = String, Path, description = "Código da sala (sensível a maiúsculas).")),
+    params(("room_code" = String, Path, description = "Código da sala.")),
     request_body = QosSample,
     responses(
         (status = 204, description = "Amostra aceite."),
@@ -1059,149 +955,16 @@ pub async fn post_qos(
     Path(code): Path<String>,
     Json(s): Json<QosSample>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let room = room_with(&state.db, &code).await?;
-    caller.ensure_room(room.id)?;
-
-    if !can_access_room(&state, caller.user_id, &room).await? {
-        return Err(ApiError::Forbidden);
-    }
-
-    let rtt = s.rtt_ms.map(|v| v.clamp(0, 10_000));
-    let loss = if s.loss_pct.is_finite() {
-        s.loss_pct.clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
-    let up = s.up_kbps.clamp(0, 100_000);
-    // Calculados ANTES do INSERT: os contadores do /metrics precisam dos mesmos
-    // valores, e o `bind` consome as `String`.
-    let score = clamp_opt(s.score, 100);
-    let limited_by = clamp_label(s.limited_by, &["cpu", "bandwidth", "other", "none"]);
-    let turn_relay = s.turn_relay;
-    sqlx::query(
-        "INSERT INTO call_quality_samples
-           (room_id, user_id, rtt_ms, loss_pct, up_kbps,
-            down_kbps, jitter_ms, score, freeze_ms, concealment_pct,
-            frames_dropped, nack, pli, fir, turn_relay, candidate_pair, limited_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
-    )
-    .bind(room.id)
-    .bind(caller.user_id)
-    .bind(rtt)
-    .bind(loss)
-    .bind(up)
-    .bind(clamp_opt(s.down_kbps, 100_000))
-    .bind(clamp_opt(s.jitter_ms, 60_000))
-    .bind(score.map(|v| v as i16))
-    // Tecto de 1 minuto: o intervalo de amostragem é de 30 s, por isso mais do
-    // que isto só pode ser um cliente a inventar.
-    .bind(clamp_opt(s.freeze_ms, 60_000))
-    .bind(clamp_pct(s.concealment_pct))
-    .bind(clamp_opt(s.frames_dropped, 1_000_000))
-    .bind(clamp_opt(s.nack, 1_000_000))
-    .bind(clamp_opt(s.pli, 1_000_000))
-    .bind(clamp_opt(s.fir, 1_000_000))
-    .bind(turn_relay)
-    .bind(clamp_candidate_pair(s.candidate_pair))
-    .bind(limited_by.clone())
-    .execute(&state.db)
-    .await?;
-
-    // Contadores em processo para o `/metrics` — o painel de SRE não devia ter
-    // de esperar por uma consulta ao Postgres para saber que a qualidade caiu.
-    let m = &state.metrics;
-    crate::metrics::Metrics::bump(&m.qos_samples_total);
-    if let Some(sc) = score {
-        crate::metrics::Metrics::bump(&m.qos_scored_total);
-        m.qos_score_sum
-            .fetch_add(sc as u64, std::sync::atomic::Ordering::Relaxed);
-        if sc < 60 {
-            crate::metrics::Metrics::bump(&m.qos_poor_total);
-        }
-    }
-    if turn_relay == Some(true) {
-        crate::metrics::Metrics::bump(&m.qos_turn_relay_total);
-    }
-    if limited_by.as_deref() == Some("cpu") {
-        crate::metrics::Metrics::bump(&m.qos_cpu_limited_total);
-    }
-
-    Ok(axum::http::StatusCode::NO_CONTENT)
+    let reported = activity(&state, &caller)
+        .report_quality(caller.user_id, &code, s)
+        .await;
+    reported?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ---- Limitadores da amostra de QoS ----
-    //
-    // Isto é dado vindo de FORA. Um cliente alterado pode mandar o que quiser,
-    // e estes valores vão para as médias do painel do administrador. Cada um
-    // destes testes corresponde a uma forma concreta de envenenar esse painel.
-
-    #[test]
-    fn clamp_opt_prende_ao_intervalo_e_preserva_a_ausencia() {
-        assert_eq!(clamp_opt(Some(50), 100), Some(50));
-        assert_eq!(clamp_opt(Some(-7), 100), Some(0));
-        assert_eq!(clamp_opt(Some(i32::MAX), 100), Some(100));
-        // Ausente continua ausente: uma amostra de um cliente antigo não pode
-        // passar a dizer "0" — zero é uma medição, ausente não é.
-        assert_eq!(clamp_opt(None, 100), None);
-    }
-
-    #[test]
-    fn clamp_pct_trata_nan_e_infinito() {
-        assert_eq!(clamp_pct(Some(12.5)), Some(12.5));
-        assert_eq!(clamp_pct(Some(-1.0)), Some(0.0));
-        assert_eq!(clamp_pct(Some(1e9)), Some(100.0));
-        // NaN gravado numa coluna REAL contamina TODA a média que a leia
-        // depois — e a média fica NaN sem nada a apontar a origem.
-        assert_eq!(clamp_pct(Some(f32::NAN)), Some(0.0));
-        assert_eq!(clamp_pct(Some(f32::INFINITY)), Some(0.0));
-        assert_eq!(clamp_pct(None), None);
-    }
-
-    #[test]
-    fn clamp_label_so_aceita_o_que_o_browser_produz() {
-        let ok = ["cpu", "bandwidth", "other", "none"];
-        assert_eq!(clamp_label(Some("cpu".into()), &ok), Some("cpu".into()));
-        // Uma string livre do cliente iria direita para o painel do admin.
-        assert_eq!(
-            clamp_label(Some("<script>alert(1)</script>".into()), &ok),
-            None
-        );
-        assert_eq!(clamp_label(Some("".into()), &ok), None);
-        assert_eq!(clamp_label(None, &ok), None);
-    }
-
-    #[test]
-    fn clamp_candidate_pair_exige_a_forma_tipo_barra_tipo() {
-        assert_eq!(
-            clamp_candidate_pair(Some("relay/srflx".into())),
-            Some("relay/srflx".into())
-        );
-        assert_eq!(
-            clamp_candidate_pair(Some("host/host".into())),
-            Some("host/host".into())
-        );
-        // Tipo inventado, forma errada, ou texto arbitrário: fora.
-        assert_eq!(clamp_candidate_pair(Some("relay/quantum".into())), None);
-        assert_eq!(clamp_candidate_pair(Some("relay".into())), None);
-        assert_eq!(clamp_candidate_pair(Some("a/b/c".into())), None);
-        assert_eq!(
-            clamp_candidate_pair(Some("'; DROP TABLE rooms; --".into())),
-            None
-        );
-    }
-
-    #[test]
-    fn a_pontuacao_cabe_num_smallint() {
-        // A coluna é SMALLINT; sem o clamp, um cliente a mandar 40000 fazia o
-        // INSERT falhar e perdia-se a amostra inteira, não só o campo.
-        let v = clamp_opt(Some(40_000), 100).map(|v| v as i16);
-        assert_eq!(v, Some(100));
-        assert_eq!(clamp_opt(Some(-5), 100).map(|v| v as i16), Some(0));
-    }
 
     #[test]
     fn room_code_shape() {
