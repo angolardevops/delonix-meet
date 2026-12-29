@@ -8,17 +8,20 @@
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use delonix_meet_application::dial_plan::{self, ResolvedNumber};
 use delonix_meet_core::DomainError;
 use delonix_meet_domain::telephony::{
-    cost::{price_at, PricePoint},
-    dial_plan::{resolve, DialRule, Pattern, Resolution, ResolutionOutcome, RuleAction, TrunkRef},
+    cost::PricePoint,
+    dial_plan::ResolutionOutcome,
     money::{Currency, Money},
-    number::{mask, parse_dialed, DialedNumber},
+    number::mask,
     ports::{
         gateway_name, AfterAnswer, CallEvent, CallEventSink, CallOriginator, DialLeg,
         OriginateRequest, PortError, SipControl, SmsGateways, SmsQueued, SmsSendRequest,
     },
+    routing::{Numbering, RoutingRepository, Trunk},
 };
+use delonix_meet_store::telephony::routing::PgRouting;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -147,84 +150,23 @@ pub(crate) fn port_error(e: PortError) -> ApiError {
 //  Leitura do que a org configurou
 // ============================================================
 
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub(crate) struct TrunkRow {
-    pub id: Uuid,
-    pub name: String,
-    pub short_code: String,
-    pub max_channels: i32,
-    pub enabled: bool,
+pub(crate) fn routing(state: &AppState) -> PgRouting {
+    PgRouting {
+        db: state.db.clone(),
+    }
+}
+
+pub(crate) fn numbering(state: &AppState) -> Numbering {
+    Numbering {
+        country_code: state.config.telephony_country_code.clone(),
+        national_len: state.config.telephony_national_len,
+        emergency_numbers: state.config.telephony_emergency_numbers.clone(),
+    }
 }
 
 /// Troncos da org pela ordem de encaminhamento.
-pub(crate) async fn load_trunks(state: &AppState, org_id: Uuid) -> Result<Vec<TrunkRow>, ApiError> {
-    Ok(sqlx::query_as(
-        "SELECT id, name, short_code, max_channels, enabled
-           FROM telephony_trunks WHERE org_id = $1 ORDER BY position, id",
-    )
-    .bind(org_id)
-    .fetch_all(&state.db)
-    .await?)
-}
-
-#[derive(sqlx::FromRow)]
-struct RuleRow {
-    pattern: String,
-    description: String,
-    action: String,
-    trunk_id: Option<Uuid>,
-    fallback_trunk_id: Option<Uuid>,
-    record: bool,
-    emergency: bool,
-}
-
-/// O plano gravado. Foi validado ao escrever; aqui só se volta a construir.
-/// Uma linha que já não se lê (padrão antigo) é saltada com erro no log — a
-/// resolução continua para as restantes, e a emergência não depende dela.
-pub(crate) async fn load_rules(state: &AppState, org_id: Uuid) -> Result<Vec<DialRule>, ApiError> {
-    let rows: Vec<RuleRow> = sqlx::query_as(
-        "SELECT pattern, description, action, trunk_id, fallback_trunk_id, record, emergency
-           FROM telephony_dial_rules WHERE org_id = $1 ORDER BY position",
-    )
-    .bind(org_id)
-    .fetch_all(&state.db)
-    .await?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        match (Pattern::parse(&r.pattern), RuleAction::parse(&r.action)) {
-            (Ok(pattern), Ok(action)) => out.push(DialRule {
-                pattern,
-                description: r.description,
-                action,
-                trunk_id: r.trunk_id,
-                fallback_trunk_id: r.fallback_trunk_id,
-                record: r.record && !r.emergency,
-                emergency: r.emergency,
-            }),
-            _ => {
-                tracing::error!(org = %org_id, pattern = %r.pattern, "regra do plano ilegível — saltada")
-            }
-        }
-    }
-    Ok(out)
-}
-
-pub(crate) fn trunk_refs(trunks: &[TrunkRow]) -> Vec<TrunkRef> {
-    trunks
-        .iter()
-        .map(|t| TrunkRef {
-            id: t.id,
-            enabled: t.enabled,
-        })
-        .collect()
-}
-
-pub(crate) fn parse_number(state: &AppState, number: &str) -> Result<DialedNumber, ApiError> {
-    Ok(parse_dialed(
-        number,
-        &state.config.telephony_country_code,
-        state.config.telephony_national_len,
-    )?)
+pub(crate) async fn load_trunks(state: &AppState, org_id: Uuid) -> Result<Vec<Trunk>, ApiError> {
+    Ok(routing(state).trunks(org_id).await?)
 }
 
 pub(crate) fn mask_number(state: &AppState, number: &str) -> String {
@@ -258,59 +200,13 @@ pub(crate) async fn prices_by_trunk(
 //  Resolução de um número (sem ligar)
 // ============================================================
 
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
-pub struct TrunkSummary {
-    pub id: Uuid,
-    pub name: String,
-    pub short_code: String,
-}
-
-pub(crate) struct ResolvedNumber {
-    pub dialed: DialedNumber,
-    pub resolution: Resolution,
-    /// Os troncos de `resolution.legs`, pela mesma ordem.
-    pub trunks: Vec<TrunkSummary>,
-    /// Preço em vigor AGORA no primeiro tronco. `None` sem tronco ou sem preço.
-    pub price_per_min: Option<Money>,
-}
-
+/// A mesma resolução para o ecrã, os ramais e o servidor de media.
 pub(crate) async fn resolve_number(
     state: &AppState,
     org_id: Uuid,
     number: &str,
 ) -> Result<ResolvedNumber, ApiError> {
-    let dialed = parse_number(state, number)?;
-    let trunks = load_trunks(state, org_id).await?;
-    let rules = load_rules(state, org_id).await?;
-    let resolution = resolve(
-        &rules,
-        &dialed.digits,
-        &state.config.telephony_emergency_numbers,
-        &trunk_refs(&trunks),
-    );
-    let summaries: Vec<TrunkSummary> = resolution
-        .legs
-        .iter()
-        .filter_map(|id| trunks.iter().find(|t| t.id == *id))
-        .map(|t| TrunkSummary {
-            id: t.id,
-            name: t.name.clone(),
-            short_code: t.short_code.clone(),
-        })
-        .collect();
-    let price_per_min = match resolution.legs.first() {
-        Some(first) => {
-            let prices = crate::telephony_cdr::trunk_prices(state, *first).await?;
-            price_at(&prices, Utc::now()).map(|p| p.price_per_min)
-        }
-        None => None,
-    };
-    Ok(ResolvedNumber {
-        dialed,
-        resolution,
-        trunks: summaries,
-        price_per_min,
-    })
+    Ok(dial_plan::resolve_number(&routing(state), &numbering(state), org_id, number).await?)
 }
 
 /// Preço por minuto em vigor agora para ligar a `number`.
