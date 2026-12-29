@@ -255,7 +255,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod desk {
     use super::*;
     use chrono::DateTime;
     use delonix_meet_domain::telephony::{
@@ -265,25 +265,32 @@ mod tests {
     use seiva_core::testing::RecordingAuditSink;
     use std::sync::Mutex;
 
-    const ORG: Uuid = Uuid::from_u128(1);
-    const ANA: Uuid = Uuid::from_u128(7);
-    const RUI: Uuid = Uuid::from_u128(8);
+    pub(crate) const ORG: Uuid = Uuid::from_u128(1);
+    pub(crate) const ANA: Uuid = Uuid::from_u128(7);
+    pub(crate) const RUI: Uuid = Uuid::from_u128(8);
     const PHONE: Uuid = Uuid::from_u128(0x10);
 
     /// A fila, a política, os membros e a quota, em memória.
-    struct Desk {
-        queue: Mutex<Vec<(Option<String>, SmsMessage)>>,
-        spent: Mutex<u32>,
+    pub(crate) struct Desk {
+        pub(crate) queue: Mutex<Vec<(Option<String>, SmsMessage)>>,
+        pub(crate) spent: Mutex<u32>,
         policy: SendPolicy,
         quota: u32,
     }
 
-    fn desk(policy: SendPolicy, quota: u32) -> Desk {
+    pub(crate) fn desk(policy: SendPolicy, quota: u32) -> Desk {
         Desk {
             queue: Mutex::default(),
             spent: Mutex::default(),
             policy,
             quota,
+        }
+    }
+
+    impl Desk {
+        pub(crate) fn bodies(&self) -> Vec<String> {
+            let queue = self.queue.lock().unwrap();
+            queue.iter().map(|(_, m)| m.body.clone()).collect()
         }
     }
 
@@ -316,6 +323,10 @@ mod tests {
         }
         async fn enqueue(&self, new: &NewSms) -> Result<Option<SmsMessage>, DomainError> {
             let mut queue = self.queue.lock().unwrap();
+            let key = &new.idempotency_key;
+            if key.is_some() && queue.iter().any(|(k, _)| k == key) {
+                return Ok(None);
+            }
             let message = SmsMessage {
                 id: Uuid::from_u128(100 + queue.len() as u128),
                 to: new.to.clone(),
@@ -398,10 +409,10 @@ mod tests {
         }
     }
 
-    type Service<'a> =
+    pub(crate) type Service<'a> =
         SmsSendingService<&'a Desk, &'a Desk, &'a Desk, &'a Desk, RecordingAuditSink>;
 
-    fn service(desk: &Desk) -> Service<'_> {
+    pub(crate) fn service(desk: &Desk) -> Service<'_> {
         SmsSendingService {
             messages: desk,
             settings: desk,
@@ -411,6 +422,13 @@ mod tests {
             audit: RecordingAuditSink::default(),
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::desk::{desk, service, ANA, ORG, RUI};
+    use super::*;
+    use delonix_meet_domain::telephony::sms_contacts::SendPolicy;
 
     fn to(number: Option<&str>, user_id: Option<Uuid>) -> SendReq {
         SendReq {

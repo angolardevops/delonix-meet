@@ -36,6 +36,7 @@ use delonix_meet_domain::scheduling::{
     meeting_end::MeetingAnnouncer,
     meeting_event::{Audience, Moment, Subject},
 };
+use delonix_meet_domain::telephony::{sms_meetings::MeetingToTell, sms_sending::Purpose};
 use delonix_meet_facade::agenda::Agenda;
 pub use delonix_meet_facade::agenda::MeetingItem;
 use delonix_meet_facade::availability::{
@@ -764,8 +765,9 @@ impl HostRights for Conferencing {
     }
 
     async fn sms_org(&self, host: Uuid) -> Result<Uuid, DomainError> {
-        let org = crate::sms_notify::authorize(&self.0, host).await;
-        org.map_err(crate::sessions::to_domain)
+        crate::sms_notify::meeting_sms(&self.0)
+            .authorize(host)
+            .await
     }
 
     async fn home_org(&self, host: Uuid) -> Result<Option<Uuid>, DomainError> {
@@ -814,17 +816,15 @@ impl MeetingDesk for Conferencing {
         meeting: &Meeting,
         invitees: &[Uuid],
     ) -> Result<Self::SmsDelivery, DomainError> {
-        let meeting = crate::sms_notify::MeetingRef {
+        let meeting = MeetingToTell {
             id: meeting.id,
             owner_id: meeting.owner_id,
-            title: &meeting.title,
+            title: meeting.title.clone(),
             starts_at: meeting.starts_at,
         };
-        let purpose = crate::sms::Purpose::MeetingInvite;
-        let sent =
-            crate::sms_notify::queue_for_meeting(&self.0, org_id, &meeting, invitees, purpose)
-                .await;
-        sent.map_err(crate::sessions::to_domain)
+        let sms = crate::sms_notify::meeting_sms(&self.0);
+        let sent = sms.queue(org_id, &meeting, invitees, Purpose::MeetingInvite);
+        Ok(sent.await?.into())
     }
 }
 

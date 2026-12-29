@@ -48,6 +48,7 @@ pub mod sms_codec;
 pub mod sms_contacts;
 pub mod sms_delivery;
 pub mod sms_gateways;
+pub mod sms_meetings;
 pub mod sms_messages;
 pub mod sms_sending;
 pub mod trunk;
