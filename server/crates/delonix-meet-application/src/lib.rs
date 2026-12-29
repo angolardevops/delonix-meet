@@ -15,6 +15,7 @@ pub mod api_key;
 pub mod availability;
 pub mod bulk;
 pub mod call_log;
+pub mod cdr;
 pub mod clip_rendering;
 pub mod data_export;
 pub mod department;
