@@ -35,7 +35,7 @@ Passar o Delonix Meet para o **Seiva** (backend) e o **dxjs** (frontend), sem pa
 | B4 ✅ | `organization`: directório, convites, lugares, SCIM, papéis, pertença e dados da organização. O SQL da pertença continua só em `org.rs`, atrás de portos | — |
 | B5 ✅ | `scheduling`, depois `content`. Passaram para a B6 a criação de reuniões pela API, o fim da reunião e o carregamento de gravações, porque disparam webhooks; a sala pessoal e o toque ficam para a B7 | — |
 | B6 ✅ | filas, webhooks e objectos nas cinco camadas, com as peças da casa: o Seiva 0.8 usa o sqlx 0.9 e a fila dele não regista um trabalho na transacção de quem chama ([316](https://github.com/ngolacloud/seiva/issues/316)) nem reparte por organização ([317](https://github.com/ngolacloud/seiva/issues/317)); os webhooks dele assinam de outra forma, o que partia os clientes | — |
-| B7 | plano de controlo de `conferencing` e `telephony`, com a sala pessoal, o toque e as filas de SMS (escolhem operadora e gastam saldo) | — |
+| B7 ✅ | plano de controlo de `conferencing` e `telephony`, com a sala pessoal, o toque e as filas de SMS (escolhem operadora e gastam saldo). Ficam no `signaling.rs` os controlos do anfitrião, que vivem em memória com a media; e a troca do código QR de um ramal, que confirma a pertença na transacção que muda a palavra-passe e segue com a `org.rs` | — |
 | B8 | rotas geradas pelo Seiva | ADR 0065 do Seiva, [287](https://github.com/ngolacloud/seiva/issues/287) e [288](https://github.com/ngolacloud/seiva/issues/288) |
 
 Até à B8 as rotas ficam escritas à mão. É dívida assumida, e não atrasa as outras fases.

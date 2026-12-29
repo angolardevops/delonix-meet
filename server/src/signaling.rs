@@ -6,6 +6,11 @@ use axum::{
     response::Response,
 };
 use dashmap::DashMap;
+use delonix_meet_domain::conferencing::{
+    live_room::{LiveRooms, PollResult},
+    room::Room,
+};
+use delonix_meet_store::conferencing::live_room::PgLiveRooms;
 use futures_util::{stream::SplitStream, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -4557,18 +4562,16 @@ pub fn admissao_recusada(motivo: Admissao) -> ApiError {
     ApiError::Domain(DomainError::new(kind, motivo.code(), msg))
 }
 
+fn live_rooms(db: &sqlx::PgPool) -> PgLiveRooms {
+    PgLiveRooms { db: db.clone() }
+}
+
 /// O tecto de participantes concorrentes da organização `org_id` neste nó: o
 /// que o operador lhe fixou, ou o valor por omissão do nó. `None` = sem tecto.
 /// Falha ABERTA se a base não responder, como o resto das regras por inquilino.
 async fn org_participant_limit(state: &AppState, org_id: Uuid) -> Option<i64> {
-    let fixado: Option<i32> =
-        sqlx::query_scalar("SELECT max_concurrent_participants FROM organizations WHERE id = $1")
-            .bind(org_id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-            .flatten();
+    let fixado = live_rooms(&state.db).participant_limit(org_id).await;
+    let fixado = fixado.ok().flatten();
     fixado
         .map(i64::from)
         .or(state.config.org_max_participants.map(i64::from))
@@ -4582,12 +4585,8 @@ async fn org_participant_limit(state: &AppState, org_id: Uuid) -> Option<i64> {
 /// inquilino desconhecido — a admissão por capacidade total (`NodeFull`) continua
 /// a valer, só se perde a justiça por inquilino durante a falha.
 pub(crate) async fn resolve_tenant(state: &AppState, room_id: Uuid) -> Option<Uuid> {
-    let owner: Uuid = sqlx::query_scalar("SELECT owner_id FROM rooms WHERE id = $1")
-        .bind(room_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten()?;
+    let room = live_rooms(&state.db).room(room_id).await.ok().flatten()?;
+    let owner = room.owner_id;
     let mut orgs = crate::org::orgs_of_user(state, owner).await;
     orgs.sort();
     Some(orgs.first().copied().unwrap_or(owner))
@@ -4637,11 +4636,7 @@ pub(crate) async fn web_speech_forbidden(state: &AppState, tenant: Option<Uuid>)
     let Some(tenant) = tenant else {
         return (true, false);
     };
-    match sqlx::query_scalar::<_, bool>("SELECT allow_web_speech FROM organizations WHERE id = $1")
-        .bind(tenant)
-        .fetch_optional(&state.db)
-        .await
-    {
+    match live_rooms(&state.db).allows_web_speech(tenant).await {
         // A organização decidiu.
         Ok(Some(permitido)) => (!permitido, true),
         // Não é uma organização (utilizador individual): ninguém proibiu. É
@@ -4845,16 +4840,18 @@ async fn breakouts_create(
     assign: BreakoutAssign,
 ) {
     let count = count.clamp(2, 8) as usize;
-    let parent: Option<(String, String, bool, String, String)> =
-        sqlx::query_as("SELECT code, topology, e2ee, name, format FROM rooms WHERE id = $1")
-            .bind(room_id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
-    let Some((parent_code, topology, e2ee, name, format)) = parent else {
+    let parent = live_rooms(&state.db).room(room_id).await;
+    let Some(parent) = parent.ok().flatten() else {
         return;
     };
+    let Room {
+        code: parent_code,
+        topology,
+        e2ee,
+        name,
+        format,
+        ..
+    } = parent;
     // Salas de grupo só em reuniões de formato 'training' (defesa no servidor —
     // a UI já esconde, mas um cliente manipulado não deve conseguir criá-las).
     if format != "training" {
@@ -4950,16 +4947,16 @@ fn breakout_rename(state: &Arc<AppState>, room_id: Uuid, code: &str, label: &str
 
 /// Acrescenta mais um grupo ao conjunto ativo.
 async fn breakout_add(state: &Arc<AppState>, room_id: Uuid, owner: Uuid) {
-    let parent: Option<(String, String, bool, String)> =
-        sqlx::query_as("SELECT code, topology, e2ee, name FROM rooms WHERE id = $1")
-            .bind(room_id)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten();
-    let Some((_, topology, e2ee, name)) = parent else {
+    let parent = live_rooms(&state.db).room(room_id).await;
+    let Some(parent) = parent.ok().flatten() else {
         return;
     };
+    let Room {
+        topology,
+        e2ee,
+        name,
+        ..
+    } = parent;
     let n = state
         .breakouts
         .get(&room_id)
@@ -5489,14 +5486,8 @@ async fn handle_socket(state: Arc<AppState>, socket: WebSocket, session: SocketS
         // ANTES de poder publicar — a oferta dele só é lida depois disto.
         // Uma falha a ler o formato deixa a sala como reunião normal: é o
         // comportamento de sempre, e não tira a palavra a ninguém por engano.
-        let broadcast =
-            sqlx::query_scalar::<_, bool>("SELECT format = 'broadcast' FROM rooms WHERE id = $1")
-                .bind(room_id)
-                .fetch_optional(&state.db)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(false);
+        let room = live_rooms(&state.db).room(room_id).await.ok().flatten();
+        let broadcast = room.is_some_and(|r| r.format == "broadcast");
         state.hub.set_broadcast(room_id, broadcast);
         if broadcast {
             let papel = state.hub.effective_role_of(room_id, peer_id);
@@ -5822,42 +5813,14 @@ async fn handle_socket(state: Arc<AppState>, socket: WebSocket, session: SocketS
                     if let Some(p) = state.hub.close_poll(room_id, peer_id, poll) {
                         let db = state.db.clone();
                         tokio::spawn(async move {
-                            let code: Option<(String,)> =
-                                sqlx::query_as("SELECT code FROM rooms WHERE id = $1")
-                                    .bind(room_id)
-                                    .fetch_optional(&db)
-                                    .await
-                                    .ok()
-                                    .flatten();
-                            let Some((code,)) = code else { return };
-                            let mut counts = vec![0u32; p.options.len()];
-                            for v in p.votes.values() {
-                                if let Some(c) = counts.get_mut(*v) {
-                                    *c += 1;
-                                }
-                            }
-                            let right = p
-                                .correct
-                                .map(|c| p.votes.values().filter(|&&v| v == c).count())
-                                .unwrap_or(0);
-                            let entry = serde_json::json!([{
-                                "question": p.question,
-                                "options": p.options,
-                                "counts": counts,
-                                "correct": p.correct,
-                                "total_votes": p.votes.len(),
-                                "total_right": right,
-                                "total_wrong": p.votes.len().saturating_sub(right),
-                                "by": p.by,
-                            }]);
-                            let _ = sqlx::query(
-                                "UPDATE meetings SET polls = polls || $1::jsonb
-                                 WHERE room_code = $2",
-                            )
-                            .bind(entry)
-                            .bind(&code)
-                            .execute(&db)
-                            .await;
+                            let rooms = live_rooms(&db);
+                            let Ok(Some(room)) = rooms.room(room_id).await else {
+                                return;
+                            };
+                            let votes: Vec<usize> = p.votes.values().copied().collect();
+                            let result =
+                                PollResult::tally(p.question, p.options, p.correct, &votes, p.by);
+                            let _ = rooms.keep_poll(&room.code, &result).await;
                         });
                     }
                     if let Some(b) = state.redis_bus.as_ref() {

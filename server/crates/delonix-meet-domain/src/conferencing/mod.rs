@@ -6,6 +6,7 @@ pub mod dial_outs;
 pub mod dubbing;
 pub mod entry_ticket;
 pub mod guest;
+pub mod live_room;
 pub mod personal_room;
 pub mod ringing;
 pub mod room;
