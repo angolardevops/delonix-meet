@@ -8,7 +8,7 @@ use axum::{
 use dashmap::DashMap;
 use delonix_meet_domain::conferencing::{
     live_room::{LiveRooms, PollResult},
-    room::Room,
+    room::Room as StoredRoom,
 };
 use delonix_meet_store::conferencing::live_room::PgLiveRooms;
 use futures_util::{stream::SplitStream, SinkExt, StreamExt};
@@ -4844,7 +4844,7 @@ async fn breakouts_create(
     let Some(parent) = parent.ok().flatten() else {
         return;
     };
-    let Room {
+    let StoredRoom {
         code: parent_code,
         topology,
         e2ee,
@@ -4951,7 +4951,7 @@ async fn breakout_add(state: &Arc<AppState>, room_id: Uuid, owner: Uuid) {
     let Some(parent) = parent.ok().flatten() else {
         return;
     };
-    let Room {
+    let StoredRoom {
         topology,
         e2ee,
         name,
