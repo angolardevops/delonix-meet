@@ -65,6 +65,7 @@ pub mod sign_in;
 pub mod sso;
 pub mod sso_settings;
 pub mod stats;
+pub mod storage_settings;
 pub mod structure;
 pub mod tenant;
 pub mod tv_channel;
