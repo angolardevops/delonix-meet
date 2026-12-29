@@ -72,6 +72,7 @@ pub mod sso;
 pub mod sso_settings;
 pub mod stats;
 pub mod storage_settings;
+pub mod stream_destinations;
 pub mod structure;
 pub mod tenant;
 pub mod transcription;

@@ -14,6 +14,7 @@ pub mod recording_public_link;
 pub mod recording_reader;
 pub mod recording_sharing;
 pub mod recording_upload;
+pub mod stream_destination;
 pub mod transcription;
 pub mod tv_channel;
 pub mod whiteboard_library;
