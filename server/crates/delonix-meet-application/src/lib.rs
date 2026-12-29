@@ -20,6 +20,7 @@ pub mod clip_rendering;
 pub mod data_export;
 pub mod department;
 pub mod dial_in;
+pub mod dial_in_access;
 pub mod dial_plan;
 pub mod directory;
 pub mod directory_sync;

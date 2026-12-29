@@ -19,14 +19,20 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
 
-use delonix_meet_application::dial_in::{DialInService, EndedCall};
+use delonix_meet_application::{
+    dial_in::{DialInService, EndedCall},
+    dial_in_access::DialInAccessService,
+};
 use delonix_meet_core::DomainError;
-use delonix_meet_domain::telephony::dial_in::{DialInPeople, MediaBackend};
+use delonix_meet_domain::telephony::{
+    dial_in::{DialInPeople, MediaBackend},
+    dial_in_access::{DialInAccess, DialInGate, VoiceDoor},
+};
 use delonix_meet_facade::dial_in::{
     BillingSummary, CreateDidReq, CreateVoiceRoomReq, DialIn, VoiceCdr, VoiceDid, VoiceParticipant,
     VoiceRoom, VoiceRoomResp,
 };
-use delonix_meet_store::telephony::dial_in::PgDialIn;
+use delonix_meet_store::telephony::{dial_in::PgDialIn, dial_in_access::PgDialInAccess};
 
 use crate::{auth::AuthUser, error::ApiError, org::role_in_org, AppState};
 
@@ -369,6 +375,34 @@ fn authorize_media_secret(
     }
 }
 
+pub(crate) struct Gate<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl DialInGate for Gate<'_> {
+    async fn is_member(&self, org: Uuid, user: Uuid) -> Result<bool, DomainError> {
+        People(self.0).is_member(org, user).await
+    }
+
+    async fn org_of_central(&self, domain: &str) -> Result<Option<Uuid>, DomainError> {
+        let org = crate::telephony_sip::org_for_sip_domain(self.0, domain).await;
+        org.map_err(crate::sessions::to_domain)
+    }
+
+    fn count_failure(&self, origin: &str) -> bool {
+        self.0.voice_pin_limiter.check(origin)
+    }
+}
+
+pub(crate) fn access(state: &AppState) -> DialInAccessService<PgDialInAccess, Gate<'_>> {
+    DialInAccessService {
+        doors: PgDialInAccess {
+            db: state.db.clone(),
+        },
+        gate: Gate(state),
+        domain_suffix: state.config.voice_ramais_domain_suffix.clone(),
+    }
+}
+
 #[derive(Deserialize)]
 pub struct ValidatePinReq {
     pub did_e164: String,
@@ -442,36 +476,24 @@ pub(crate) async fn validate_pin(
     did_e164: &str,
     pin: &str,
 ) -> Result<ValidatePinResp, ApiError> {
-    let did = did_e164.trim();
-    let row: Option<(Uuid, String, String, Uuid)> = sqlx::query_as(
-        "SELECT vr.id, vr.room_code, vr.media_backend, vr.org_id
-         FROM voice_room vr JOIN voice_did d ON d.id = vr.did_id
-         WHERE d.e164 = $1 AND vr.pin = $2 AND vr.status = 'active'",
-    )
-    .bind(did)
-    .bind(pin.trim())
-    .fetch_optional(&state.db)
-    .await?;
-    match row {
-        Some((id, room_code, backend, org_id)) => {
-            let room_bridge = room_bridge_for(state, &room_code, &backend).await;
-            Ok(ValidatePinResp {
-                voice_room_id: id,
-                room_code,
-                media_backend: backend,
-                room_bridge,
-                org_sip_domain: crate::ramais::sip_domain_for_org(state, org_id).await.ok(),
-            })
-        }
-        None => {
-            // Anti-toll-fraud / PIN-guessing: só as FALHAS contam para o limite;
-            // chamadores legítimos com PIN certo nunca são penalizados.
-            if !state.voice_pin_limiter.check(did) {
-                tracing::warn!(did = %did, "possível brute-force de PIN no dial-in — a bloquear");
-                return Err(ApiError::TooManyRequests);
-            }
-            Err(ApiError::NotFound)
-        }
+    let door = access(state).by_number(did_e164, pin).await?;
+    let org_sip_domain = crate::ramais::sip_domain_for_org(state, door.org_id).await;
+    Ok(answer(state, door, org_sip_domain.ok()).await)
+}
+
+/// A sala que o PIN abriu, e por onde a chamada lhe chega.
+async fn answer(
+    state: &AppState,
+    door: VoiceDoor,
+    org_sip_domain: Option<String>,
+) -> ValidatePinResp {
+    let room_bridge = room_bridge_for(state, &door.room_code, &door.media_backend).await;
+    ValidatePinResp {
+        voice_room_id: door.voice_room_id,
+        room_code: door.room_code,
+        media_backend: door.media_backend,
+        room_bridge,
+        org_sip_domain,
     }
 }
 
@@ -513,170 +535,28 @@ pub async fn ivr_validate_extension_pin(
 /// do pedido. Todas as recusas dão o mesmo `404`: ramal inexistente ou
 /// inactivo, domínio que não é o da org dele, dono arquivado, PIN errado, PIN
 /// de outra org, PIN ambíguo.
-/// O ramal que o FreeSWITCH autenticou por digest — a única identidade em que
-/// uma chamada de ramal se pode apoiar para decidir alguma coisa (em que
-/// organização se procura uma sala, por que troncos sai uma chamada).
-pub(crate) struct AuthenticatedExtension {
-    pub org_id: Uuid,
-    pub member_id: Option<Uuid>,
-    pub extension_id: Uuid,
-    /// O número curto do ramal dentro da organização.
-    pub extension: String,
-    pub label: String,
-    pub person: Option<String>,
-}
-
-impl AuthenticatedExtension {
-    /// O ramal de uma pessoa arquivada deixa de valer; um ramal da empresa
-    /// (R276) não tem pessoa — vale enquanto estiver activo.
-    pub(crate) async fn owner_is_active(&self, state: &AppState) -> Result<bool, ApiError> {
-        match self.member_id {
-            Some(member_id) => Ok(role_in_org(state, self.org_id, member_id).await?.is_some()),
-            None => Ok(true),
-        }
-    }
-}
-
-/// O ramal ACTIVO com este utilizador SIP, se o realm com que o FreeSWITCH o
-/// autenticou (`sip_auth_username`, `sip_auth_realm`) for o domínio da
-/// organização dele — o HA1 só bate com esse. Um par (utilizador, domínio)
-/// que não existe não veio de um INVITE autenticado. Nunca o `From`.
-pub(crate) async fn authenticated_extension(
-    state: &AppState,
-    sip_username: &str,
-    domain: &str,
-) -> Result<Option<AuthenticatedExtension>, ApiError> {
-    #[allow(clippy::type_complexity)]
-    let ext: Option<(
-        Uuid,
-        Option<Uuid>,
-        String,
-        Uuid,
-        String,
-        Option<String>,
-        String,
-    )> = sqlx::query_as(
-        "SELECT e.org_id, e.member_id, o.slug, e.id, e.label,
-                COALESCE(u.display_name, u.username), e.extension
-           FROM voice_extensions e JOIN organizations o ON o.id = e.org_id
-           LEFT JOIN users u ON u.id = e.member_id
-          WHERE e.sip_username = $1 AND e.active",
-    )
-    .bind(sip_username.trim())
-    .fetch_optional(&state.db)
-    .await?;
-    let Some((org_id, member_id, slug, extension_id, label, person, extension)) = ext else {
-        return Ok(None);
-    };
-    let expected = format!("{slug}.{}", state.config.voice_ramais_domain_suffix);
-    if !domain.trim().eq_ignore_ascii_case(&expected) {
-        return Ok(None);
-    }
-    Ok(Some(AuthenticatedExtension {
-        org_id,
-        member_id,
-        extension_id,
-        extension,
-        label,
-        person,
-    }))
-}
-
 pub(crate) async fn validate_pin_for_extension(
     state: &AppState,
     sip_username: &str,
     domain: &str,
     pin: &str,
 ) -> Result<ValidatePinResp, ApiError> {
-    let sip_username = sip_username.trim();
-    let limiter_key = format!("ramal:{sip_username}");
-    let refuse = || {
-        // O mesmo travão do dial-in, por ramal: só as FALHAS contam.
-        if !state.voice_pin_limiter.check(&limiter_key) {
-            tracing::warn!(ramal = %sip_username, "possível brute-force de PIN por um ramal — a bloquear");
-            return ApiError::TooManyRequests;
-        }
-        ApiError::NotFound
-    };
-
-    let Some(ext) = authenticated_extension(state, sip_username, domain).await? else {
-        return Err(refuse());
-    };
-    // O ramal de uma pessoa: arquivada, o softphone não abre reuniões. Um
-    // ramal da empresa (R276) não tem pessoa — vale enquanto estiver activo.
-    if !ext.owner_is_active(state).await? {
-        return Err(refuse());
-    }
-    let AuthenticatedExtension {
-        org_id,
-        member_id,
-        extension_id,
-        label,
-        person,
-        ..
-    } = ext;
-
-    let Some(mut resp) = room_by_pin_in_org(state, org_id, pin).await? else {
-        return Err(refuse());
-    };
-    // O aparelho já está autenticado (digest): não se pede PIN pessoal.
-    // Quem entra é a pessoa do ramal — ou o ramal da empresa, pela
-    // etiqueta —, e a ponte fica a sabê-lo pelo bilhete (R279).
-    let room_code = resp.room_code.clone();
+    let (door, ext) = access(state)
+        .by_extension(sip_username, domain, pin)
+        .await?;
+    let (org_id, room_code) = (door.org_id, door.room_code.clone());
+    // Já vem identificado: o IVR não pede mais nada.
+    let mut resp = answer(state, door, None).await;
+    // Quem entra é a pessoa do ramal — ou o ramal da empresa, pela etiqueta —,
+    // e a ponte fica a sabê-lo pelo bilhete (R279).
     if let Some(bridge) = resp.room_bridge.as_mut() {
         let who = crate::voice_caller::CallerIdentity {
-            display_name: person
-                .filter(|n| !n.trim().is_empty())
-                .or_else(|| Some(label).filter(|l| !l.trim().is_empty()))
-                .unwrap_or_else(|| format!("Ramal {sip_username}")),
-            member_id,
+            display_name: ext.spoken_name(sip_username.trim()),
+            member_id: ext.member_id,
         };
-        attach_caller_ticket(state, bridge, org_id, &room_code, extension_id, &who).await;
+        attach_caller_ticket(state, bridge, org_id, &room_code, ext.extension_id, &who).await;
     }
     Ok(resp)
-}
-
-/// A sala de voz ACTIVA de `org_id` com este PIN — a regra de quem entra sem
-/// DID (um ramal, R273; a central da organização, ADR-0016).
-///
-/// O PIN é único por (DID, sala activa), não por org: com dois DIDs, duas
-/// salas da mesma org podem ter o mesmo PIN. Sem DID não há como desempatar —
-/// devolve `None` em vez de escolher uma.
-async fn room_by_pin_in_org(
-    state: &AppState,
-    org_id: Uuid,
-    pin: &str,
-) -> Result<Option<ValidatePinResp>, ApiError> {
-    let rows: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT vr.id, vr.room_code, vr.media_backend
-           FROM voice_room vr
-          WHERE vr.pin = $1 AND vr.org_id = $2 AND vr.status = 'active'
-          LIMIT 2",
-    )
-    .bind(pin.trim())
-    .bind(org_id)
-    .fetch_all(&state.db)
-    .await?;
-    match <[_; 1]>::try_from(rows) {
-        Ok([(id, room_code, backend)]) => {
-            let room_bridge = room_bridge_for(state, &room_code, &backend).await;
-            Ok(Some(ValidatePinResp {
-                voice_room_id: id,
-                room_code,
-                media_backend: backend,
-                room_bridge,
-                // Quem entra sem DID já vem identificado pela origem (o ramal
-                // autenticado, a central autenticada): o IVR não pede mais nada.
-                org_sip_domain: None,
-            }))
-        }
-        Err(rows) => {
-            if rows.len() > 1 {
-                tracing::warn!(%org_id, "PIN em duas salas de voz activas da mesma org — recusado a quem liga sem DID");
-            }
-            Ok(None)
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -716,23 +596,8 @@ pub(crate) async fn validate_pin_for_central(
     domain: &str,
     pin: &str,
 ) -> Result<ValidatePinResp, ApiError> {
-    let domain = domain.trim().to_ascii_lowercase();
-    let limiter_key = format!("central:{domain}");
-    let refuse = || {
-        // O mesmo travão do dial-in, por central: só as FALHAS contam.
-        if !state.voice_pin_limiter.check(&limiter_key) {
-            tracing::warn!(central = %domain, "possível brute-force de PIN por uma central — a bloquear");
-            return ApiError::TooManyRequests;
-        }
-        ApiError::NotFound
-    };
-    let Some(org_id) = crate::telephony_sip::org_for_sip_domain(state, &domain).await? else {
-        return Err(refuse());
-    };
-    match room_by_pin_in_org(state, org_id, pin).await? {
-        Some(resp) => Ok(resp),
-        None => Err(refuse()),
-    }
+    let door = access(state).by_central(domain, pin).await?;
+    Ok(answer(state, door, None).await)
 }
 
 /// Para onde o IVR deve fazer `bridge` para meter esta chamada na sala. Falha
@@ -769,16 +634,8 @@ async fn room_bridge_for(
         );
         return None;
     }
-    // O `e2ee` vem na MESMA consulta que confirma a sala, de propósito: duas
-    // consultas eram duas oportunidades de alguém acrescentar uma e esquecer a
-    // outra — que é exactamente como este buraco nasceu.
-    let sala: Option<(Uuid, bool)> = sqlx::query_as("SELECT id, e2ee FROM rooms WHERE code = $1")
-        .bind(room_code)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
-    let Some((_, e2ee)) = sala else {
+    let sala = access(state).doors.conference(room_code).await;
+    let Some(sala) = sala.ok().flatten() else {
         tracing::warn!(
             room_code,
             "ponte telefone↔sala: sala WebRTC ainda não existe para este room_code"
@@ -797,7 +654,7 @@ async fn room_bridge_for(
     // `None` é o recuo que esta função já usa três vezes: o IVR cai na
     // conferência local. Não se inventa aqui uma mensagem falada própria — quem
     // liga OUVE WAV do FreeSWITCH, não lê i18n.
-    if e2ee {
+    if sala.e2ee {
         tracing::warn!(
             room_code,
             "ponte telefone↔sala RECUSADA: a sala é cifrada de ponta a ponta e a ponte não decifra; dial-in cai na conferência local"
@@ -891,15 +748,8 @@ pub(crate) async fn voice_room_code_in_org(
     org_id: Uuid,
     voice_room_id: Uuid,
 ) -> Option<String> {
-    sqlx::query_scalar(
-        "SELECT room_code FROM voice_room WHERE id = $1 AND org_id = $2 AND status = 'active'",
-    )
-    .bind(voice_room_id)
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten()
+    let code = access(state).doors.room_code(org_id, voice_room_id).await;
+    code.ok().flatten()
 }
 
 /// Invalida o bilhete de uma perna que a ponte recusou (R279).
@@ -1018,14 +868,11 @@ impl crate::phone_bridge::sip::BridgeAdmission for DialInAdmission {
         room_code: &str,
         _call_id: Option<Uuid>,
     ) -> Option<crate::phone_bridge::sip::Admitted> {
-        let (room_id, e2ee): (Uuid, bool) =
-            sqlx::query_as("SELECT id, e2ee FROM rooms WHERE code = $1")
-                .bind(room_code)
-                .fetch_optional(&self.db)
-                .await
-                .ok()
-                .flatten()?;
-        if e2ee {
+        let doors = PgDialInAccess {
+            db: self.db.clone(),
+        };
+        let sala = doors.conference(room_code).await.ok().flatten()?;
+        if sala.e2ee {
             tracing::warn!(
                 room_code,
                 "INVITE para sala cifrada de ponta a ponta RECUSADO: a ponte não decifra"
@@ -1033,7 +880,7 @@ impl crate::phone_bridge::sip::BridgeAdmission for DialInAdmission {
             return None;
         }
         Some(crate::phone_bridge::sip::Admitted {
-            room_id,
+            room_id: sala.id,
             leg_id: Uuid::new_v4(),
         })
     }
