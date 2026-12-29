@@ -29,6 +29,7 @@
 pub mod call_log;
 pub mod cdr;
 pub mod cost;
+pub mod dial_in;
 pub mod dial_plan;
 pub mod extension;
 pub mod extension_access;

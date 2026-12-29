@@ -14,44 +14,21 @@ use axum::{
     http::HeaderMap,
     Json,
 };
-use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
 
+use delonix_meet_application::dial_in::{DialInService, EndedCall};
 use delonix_meet_core::DomainError;
+use delonix_meet_domain::telephony::dial_in::{DialInPeople, MediaBackend};
+use delonix_meet_facade::dial_in::{
+    BillingSummary, CreateDidReq, CreateVoiceRoomReq, DialIn, VoiceCdr, VoiceDid, VoiceParticipant,
+    VoiceRoom, VoiceRoomResp,
+};
+use delonix_meet_store::telephony::dial_in::PgDialIn;
 
 use crate::{auth::AuthUser, error::ApiError, org::role_in_org, AppState};
-
-// ---------- Enums (persistidos como TEXT) ----------
-
-/// Backend de media escolhido pela org. Impls reais nas sub-fases 2/3.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum MediaBackend {
-    Freeswitch,
-    Provider,
-}
-impl MediaBackend {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            MediaBackend::Freeswitch => "freeswitch",
-            MediaBackend::Provider => "provider",
-        }
-    }
-    pub fn parse(s: &str) -> MediaBackend {
-        match s {
-            "provider" => MediaBackend::Provider,
-            _ => MediaBackend::Freeswitch, // default seguro (residência)
-        }
-    }
-}
-
-/// Estima o custo (na moeda da tarifa) de uma chamada, arredondando ao minuto.
-pub fn estimate_cost(duration_secs: i64, tariff_per_min: f64) -> f64 {
-    let minutes = ((duration_secs.max(0) + 59) / 60) as f64; // ceil
-    (minutes * tariff_per_min * 10_000.0).round() / 10_000.0
-}
 
 // ---------- Tipos de saída ----------
 
@@ -83,126 +60,49 @@ pub fn estimate_cost(duration_secs: i64, tariff_per_min: f64) -> f64 {
 )]
 pub struct ApiDoc;
 
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct VoiceRoom {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    pub room_code: String,
-    /// PIN de 6 dígitos para o dial-in.
-    pub pin: String,
-    pub did_id: Option<Uuid>,
-    /// `freeswitch` | `provider`.
-    pub media_backend: String,
-    /// `active` | `closed`.
-    pub status: String,
-    pub created_at: DateTime<Utc>,
-}
-
-/// Estava copiada à mão em `create_room` e `get_room` (ADR-0004, mesmo
-/// padrão de `meetings::MEETING_COLUMNS`).
-const VOICE_ROOM_COLUMNS: &str =
-    "id, org_id, room_code, pin, did_id, media_backend, status, created_at";
-
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct VoiceParticipant {
-    pub id: Uuid,
-    pub channel: String,
-    pub caller_number: String,
-    pub joined_at: DateTime<Utc>,
-    pub left_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct VoiceDid {
-    pub id: Uuid,
-    /// `null` = pool partilhado entre organizações.
-    pub org_id: Option<Uuid>,
-    /// Número em +E.164.
-    pub e164: String,
-    pub market: String,
-    /// `shared` | `dedicated`.
-    pub model: String,
-    pub provider: String,
-    pub active: bool,
-    pub created_at: DateTime<Utc>,
-    /// Ramal a que este número está permanentemente atribuído (Fase 2, ver
-    /// `ramais.rs::assign_extension_did`) — `None` enquanto o número está
-    /// livre para dial-in por PIN ou por atribuir. Não é uma FK gerida por
-    /// `voice.rs`; só exposta aqui para a consola saber que números já não
-    /// estão disponíveis para uma sala de voz efémera.
-    pub extension_id: Option<Uuid>,
-}
-
-/// Estava copiada à mão em `create_did` e `list_dids` (ADR-0004).
-const VOICE_DID_COLUMNS: &str =
-    "id, org_id, e164, market, model, provider, active, created_at, extension_id";
-
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct VoiceCdr {
-    pub id: Uuid,
-    pub direction: String,
-    pub caller_number: String,
-    pub did_e164: String,
-    pub duration_secs: i32,
-    pub cost_estimate: f64,
-    pub started_at: DateTime<Utc>,
-    pub ended_at: Option<DateTime<Utc>>,
-}
-
-// ---------- Helpers ----------
-
 pub(crate) fn gen_pin() -> String {
     let mut rng = rand::thread_rng();
     format!("{:06}", rng.gen_range(0..1_000_000))
 }
 
-/// A sala de conferência `room_code` é da organização `org_id`: o DONO da sala
-/// é membro ACTIVO dela.
-///
-/// Sem isto, o admin de uma org ligava um DID+PIN seu ao código da sala de
-/// OUTRA org, e o IVR (HTTP e gRPC partilham `validate_pin`) punha chamadores
-/// PSTN dentro dessa reunião (R140). Regra escolhida por ser a mais restritiva
-/// das que o `rooms::room_access` conhece: «colega do dono». O convite na
-/// agenda e o co-anfitrião NÃO contam — dão acesso a uma pessoa, não fazem da
-/// sala um recurso da org. Inexistente e alheia dão a mesma resposta.
-async fn ensure_room_in_org(
-    state: &AppState,
-    org_id: Uuid,
-    room_code: &str,
-) -> Result<(), ApiError> {
-    let not_found = || ApiError::Domain(DomainError::not_found("voice.room_not_found"));
-    let owner: Option<Uuid> = sqlx::query_scalar("SELECT owner_id FROM rooms WHERE code = $1")
-        .bind(room_code)
-        .fetch_optional(&state.db)
-        .await?;
-    let owner = owner.ok_or_else(not_found)?;
-    match role_in_org(state, org_id, owner).await? {
-        Some(_) => Ok(()),
-        None => Err(not_found()),
+pub(crate) struct People<'a>(&'a AppState);
+
+/// A pertença e o papel decidem-se em `org.rs`.
+#[async_trait::async_trait]
+impl DialInPeople for People<'_> {
+    async fn is_member(&self, org: Uuid, user: Uuid) -> Result<bool, DomainError> {
+        let role = role_in_org(self.0, org, user).await;
+        Ok(role.map_err(crate::sessions::to_domain)?.is_some())
+    }
+
+    async fn is_admin(&self, org: Uuid, user: Uuid) -> Result<bool, DomainError> {
+        let role = role_in_org(self.0, org, user).await;
+        let role = role.map_err(crate::sessions::to_domain)?;
+        Ok(role.is_some_and(|role| role == "admin"))
+    }
+
+    fn runs_the_platform(&self, user: Uuid) -> bool {
+        crate::storage::require_platform_admin(self.0, user).is_ok()
+    }
+
+    fn new_pin(&self) -> String {
+        gen_pin()
+    }
+}
+
+pub(crate) fn dial_in(state: &AppState) -> DialInService<PgDialIn, People<'_>> {
+    DialInService {
+        repo: PgDialIn {
+            db: state.db.clone(),
+        },
+        people: People(state),
+        inbound_tariff: state.config.voice_tariff_inbound,
     }
 }
 
 // ============================================================
 //  API do utilizador (autenticada por sessão, escopada à org)
 // ============================================================
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateVoiceRoomReq {
-    /// Código da sala de conferência existente (rooms.code) a ligar ao dial-in.
-    pub room_code: String,
-    /// DID a usar; se omitido, o control plane escolhe segundo o modelo da org.
-    #[serde(default)]
-    pub did_id: Option<Uuid>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct VoiceRoomResp {
-    pub id: Uuid,
-    pub room_code: String,
-    pub pin: String,
-    pub dial_in_number: Option<String>,
-    pub media_backend: String,
-}
 
 /// Cria uma sala de voz (dial-in) para uma sala de conferência existente.
 ///
@@ -229,102 +129,8 @@ pub async fn create_room(
     Path(org_id): Path<Uuid>,
     Json(req): Json<CreateVoiceRoomReq>,
 ) -> Result<Json<VoiceRoomResp>, ApiError> {
-    // A org vem do caminho e quem pede tem de ser membro activo dela (404 se
-    // não). Antes era «a primeira org do utilizador», escolhida às cegas.
-    if role_in_org(&state, org_id, auth.user_id).await?.is_none() {
-        return Err(ApiError::NotFound);
-    }
-    let room_code = req.room_code.trim().to_lowercase();
-    if room_code.is_empty() {
-        return Err(ApiError::BadRequest("room_code em falta".into()));
-    }
-    ensure_room_in_org(&state, org_id, &room_code).await?;
-
-    // Backend de media e modelo de DID vêm da configuração da org.
-    let (backend, did_model): (String, String) = sqlx::query_as(
-        "SELECT voice_media_backend, voice_did_model FROM organizations WHERE id = $1",
-    )
-    .bind(org_id)
-    .fetch_one(&state.db)
-    .await?;
-    let backend = MediaBackend::parse(&backend).as_str().to_string();
-
-    // Resolver o DID: explícito (validado), dedicado da org, ou do pool partilhado.
-    // `extension_id IS NULL` nas três queries (migração 0065_ramais_did.sql):
-    // um DID já atribuído a um ramal (server/src/ramais.rs::assign_extension_did)
-    // é permanente e alcançado DIRECTAMENTE, sem PIN — não pode ser reaproveitado
-    // aqui para uma sala de voz efémera, ou o mesmo número passaria a ambiguar
-    // entre "toca o ramal" e "pede PIN".
-    let did: Option<VoiceDid> = if let Some(id) = req.did_id {
-        sqlx::query_as(&format!(
-            "SELECT {VOICE_DID_COLUMNS}
-             FROM voice_did
-             WHERE id = $1 AND active AND extension_id IS NULL AND (org_id = $2 OR org_id IS NULL)"
-        ))
-        .bind(id)
-        .bind(org_id)
-        .fetch_optional(&state.db)
-        .await?
-    } else if did_model == "dedicated" {
-        sqlx::query_as(&format!(
-            "SELECT {VOICE_DID_COLUMNS}
-             FROM voice_did
-             WHERE org_id = $1 AND active AND extension_id IS NULL
-             ORDER BY created_at LIMIT 1"
-        ))
-        .bind(org_id)
-        .fetch_optional(&state.db)
-        .await?
-    } else {
-        // Modelo partilhado: primeiro um dedicado da org, senão o pool partilhado.
-        sqlx::query_as(&format!(
-            "SELECT {VOICE_DID_COLUMNS}
-             FROM voice_did
-             WHERE active AND extension_id IS NULL AND (org_id = $1 OR org_id IS NULL)
-             ORDER BY (org_id = $1) DESC, created_at LIMIT 1"
-        ))
-        .bind(org_id)
-        .fetch_optional(&state.db)
-        .await?
-    };
-    let did = did.ok_or_else(|| {
-        ApiError::Conflict("sem DID disponível para dial-in nesta organização".into())
-    })?;
-
-    // Gera um PIN único para (DID, sala ativa); retenta em colisão.
-    let mut last_err = None;
-    for _ in 0..8 {
-        let pin = gen_pin();
-        let res: Result<VoiceRoom, sqlx::Error> = sqlx::query_as(&format!(
-            "INSERT INTO voice_room (org_id, room_code, pin, did_id, media_backend, created_by)
-             VALUES ($1, $2, $3, $4, $5, $6)
-             RETURNING {VOICE_ROOM_COLUMNS}"
-        ))
-        .bind(org_id)
-        .bind(&room_code)
-        .bind(&pin)
-        .bind(did.id)
-        .bind(&backend)
-        .bind(auth.user_id)
-        .fetch_one(&state.db)
-        .await;
-        match res {
-            Ok(vr) => {
-                return Ok(Json(VoiceRoomResp {
-                    id: vr.id,
-                    room_code: vr.room_code,
-                    pin: vr.pin,
-                    dial_in_number: Some(did.e164),
-                    media_backend: vr.media_backend,
-                }))
-            }
-            Err(sqlx::Error::Database(dbe)) if dbe.is_unique_violation() => continue,
-            Err(e) => last_err = Some(e),
-        }
-    }
-    Err(last_err
-        .map(Into::into)
-        .unwrap_or_else(|| ApiError::internal("não foi possível gerar PIN")))
+    let caller = crate::extension_pin::member(&state, org_id, auth.user_id).await?;
+    Ok(Json(dial_in(&state).open_room(&caller, req).await?))
 }
 
 /// Detalhes de uma sala de voz (membro da org dona). Inclui o PIN.
@@ -343,18 +149,8 @@ pub async fn get_room(
     auth: AuthUser,
     Path((org_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<VoiceRoom>, ApiError> {
-    if role_in_org(&state, org_id, auth.user_id).await?.is_none() {
-        return Err(ApiError::NotFound);
-    }
-    let vr: VoiceRoom = sqlx::query_as(&format!(
-        "SELECT {VOICE_ROOM_COLUMNS} FROM voice_room WHERE id = $1 AND org_id = $2"
-    ))
-    .bind(id)
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    Ok(Json(vr))
+    let caller = crate::extension_pin::member(&state, org_id, auth.user_id).await?;
+    Ok(Json(dial_in(&state).room(&caller, id).await?))
 }
 
 /// Participantes de uma sala de voz (membro da org dona).
@@ -373,24 +169,8 @@ pub async fn list_participants(
     auth: AuthUser,
     Path((org_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Vec<VoiceParticipant>>, ApiError> {
-    if role_in_org(&state, org_id, auth.user_id).await?.is_none() {
-        return Err(ApiError::NotFound);
-    }
-    let exists: Option<(i32,)> =
-        sqlx::query_as("SELECT 1 FROM voice_room WHERE id = $1 AND org_id = $2")
-            .bind(id)
-            .bind(org_id)
-            .fetch_optional(&state.db)
-            .await?;
-    exists.ok_or(ApiError::NotFound)?;
-    let parts: Vec<VoiceParticipant> = sqlx::query_as(
-        "SELECT id, channel, caller_number, joined_at, left_at
-         FROM voice_participant WHERE voice_room_id = $1 ORDER BY joined_at",
-    )
-    .bind(id)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(parts))
+    let caller = crate::extension_pin::member(&state, org_id, auth.user_id).await?;
+    Ok(Json(dial_in(&state).participants(&caller, id).await?))
 }
 
 /// Encerra uma sala de voz (o PIN deixa de ser válido). Só quem a CRIOU ou um
@@ -412,60 +192,12 @@ pub async fn close_room(
     auth: AuthUser,
     Path((org_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let (owner_org, created_by): (Uuid, Uuid) =
-        sqlx::query_as("SELECT org_id, created_by FROM voice_room WHERE id = $1 AND org_id = $2")
-            .bind(id)
-            .bind(org_id)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or(ApiError::NotFound)?;
-    // Quem não é membro activo da org dona não sabe que a sala existe (404).
-    // Dentro da org, encerrar corta a chamada de TODOS os participantes PSTN:
-    // é do criador ou de um admin, não de qualquer colega (R141).
-    match role_in_org(&state, owner_org, auth.user_id).await? {
-        None => return Err(ApiError::NotFound),
-        Some(role) if role != "admin" && created_by != auth.user_id => {
-            return Err(DomainError::forbidden("voice.room_close_forbidden").into());
-        }
-        Some(_) => {}
-    }
-    sqlx::query("UPDATE voice_room SET status = 'closed', closed_at = now() WHERE id = $1 AND status = 'active'")
-        .bind(id)
-        .execute(&state.db)
-        .await?;
-    sqlx::query(
-        "UPDATE voice_participant SET left_at = now() WHERE voice_room_id = $1 AND left_at IS NULL",
-    )
-    .bind(id)
-    .execute(&state.db)
-    .await?;
+    let caller = crate::extension_pin::member(&state, org_id, auth.user_id).await?;
+    dial_in(&state).close_room(&caller, id).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 // ---------- Inventário de DIDs (admin) ----------
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateDidReq {
-    /// `+` seguido do número; 8–20 caracteres.
-    pub e164: String,
-    /// Omissão `AO`.
-    #[serde(default = "default_market")]
-    pub market: String,
-    /// `dedicated`; qualquer outro valor conta como `shared` (omissão).
-    #[serde(default = "default_model")]
-    pub model: String,
-    #[serde(default)]
-    pub provider: String,
-    /// Se `shared`, pode ficar sem org (pool). Se ausente, atribui à org do path.
-    #[serde(default)]
-    pub org_scoped: Option<bool>,
-}
-fn default_market() -> String {
-    "AO".into()
-}
-fn default_model() -> String {
-    "shared".into()
-}
 
 /// Adiciona um DID ao inventário de uma org (admin).
 ///
@@ -494,49 +226,8 @@ pub async fn create_did(
     Path(org_id): Path<Uuid>,
     Json(req): Json<CreateDidReq>,
 ) -> Result<Json<VoiceDid>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let e164 = req.e164.trim();
-    if !e164.starts_with('+') || e164.len() < 8 || e164.len() > 20 {
-        return Err(ApiError::BadRequest(
-            "número deve estar em formato +E.164".into(),
-        ));
-    }
-    let model = if req.model == "dedicated" {
-        "dedicated"
-    } else {
-        "shared"
-    };
-    // shared + org_scoped=false => pool partilhado (org_id NULL).
-    let scoped = req.org_scoped.unwrap_or(model == "dedicated");
-    // O pool partilhado serve o dial-in de TODAS as organizações: um número
-    // lá posto por um inquilino passava a atender chamadas de outros. Só a
-    // plataforma o gere (R141). A recusa vem antes de escrever.
-    if !scoped {
-        crate::storage::require_platform_admin(&state, auth.user_id).map_err(|_| {
-            ApiError::from(DomainError::forbidden(
-                "voice.shared_did_requires_platform_admin",
-            ))
-        })?;
-    }
-    let did: VoiceDid = sqlx::query_as(&format!(
-        "INSERT INTO voice_did (org_id, e164, market, model, provider)
-         VALUES ($1, $2, $3, $4, $5)
-         RETURNING {VOICE_DID_COLUMNS}"
-    ))
-    .bind(if scoped { Some(org_id) } else { None })
-    .bind(e164)
-    .bind(req.market.trim())
-    .bind(model)
-    .bind(req.provider.trim())
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| match e {
-        sqlx::Error::Database(dbe) if dbe.is_unique_violation() => {
-            ApiError::Conflict("esse número já existe no inventário".into())
-        }
-        other => other.into(),
-    })?;
-    Ok(Json(did))
+    let caller = crate::extension_pin::admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(dial_in(&state).add_number(&caller, req).await?))
 }
 
 /// Lista os DIDs visíveis a uma org (dedicados + pool partilhado). Admin.
@@ -555,14 +246,8 @@ pub async fn list_dids(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<Vec<VoiceDid>>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let dids: Vec<VoiceDid> = sqlx::query_as(&format!(
-        "SELECT {VOICE_DID_COLUMNS} FROM voice_did WHERE org_id = $1 OR org_id IS NULL ORDER BY created_at DESC"
-    ))
-    .bind(org_id)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(dids))
+    let caller = crate::extension_pin::admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(dial_in(&state).numbers(&caller).await?))
 }
 
 /// CDRs da org para billing/auditoria (admin). Os 500 mais recentes.
@@ -581,15 +266,8 @@ pub async fn list_cdr(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<Vec<VoiceCdr>>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let rows: Vec<VoiceCdr> = sqlx::query_as(
-        "SELECT id, direction, caller_number, did_e164, duration_secs, cost_estimate, started_at, ended_at
-         FROM voice_cdr WHERE org_id = $1 ORDER BY started_at DESC LIMIT 500",
-    )
-    .bind(org_id)
-    .fetch_all(&state.db)
-    .await?;
-    Ok(Json(rows))
+    let caller = crate::extension_pin::admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(dial_in(&state).call_records(&caller).await?))
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -602,15 +280,6 @@ pub struct BillingQuery {
 }
 fn default_period() -> String {
     "month".into()
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct BillingSummary {
-    pub period: String,
-    pub calls: i64,
-    pub total_minutes: i64,
-    pub total_cost: f64,
-    pub currency_note: String,
 }
 
 /// Resumo de billing de voz do período (admin) — alimenta a faturação Delonix.
@@ -630,32 +299,8 @@ pub async fn billing_summary(
     Path(org_id): Path<Uuid>,
     axum::extract::Query(q): axum::extract::Query<BillingQuery>,
 ) -> Result<Json<BillingSummary>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let days: i64 = match q.period.as_str() {
-        "week" => 7,
-        "quarter" => 90,
-        "year" => 365,
-        _ => 30,
-    };
-    // minutos = soma do arredondamento ao minuto de cada chamada (coerente com o CDR).
-    let row: (Option<i64>, Option<i64>, Option<f64>) = sqlx::query_as(
-        "SELECT COUNT(*),
-                SUM((duration_secs + 59) / 60)::bigint,
-                SUM(cost_estimate)
-         FROM voice_cdr
-         WHERE org_id = $1 AND started_at >= now() - make_interval(days => $2::int)",
-    )
-    .bind(org_id)
-    .bind(days as i32)
-    .fetch_one(&state.db)
-    .await?;
-    Ok(Json(BillingSummary {
-        period: q.period,
-        calls: row.0.unwrap_or(0),
-        total_minutes: row.1.unwrap_or(0),
-        total_cost: row.2.unwrap_or(0.0),
-        currency_note: "custo estimado à tarifa VOICE_TARIFF_INBOUND; billing recalcula".into(),
-    }))
+    let caller = crate::extension_pin::admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(dial_in(&state).billing(&caller, q.period).await?))
 }
 
 // ============================================================
@@ -1597,26 +1242,14 @@ pub async fn ivr_record_cdr(
 
 /// Regista o CDR — partilhada pelo HTTP e pelo gRPC (`RecordCallDetail`).
 pub(crate) async fn record_cdr(state: &AppState, req: &CdrReq) -> Result<(Uuid, f64), ApiError> {
-    let org_id: Uuid = sqlx::query_scalar("SELECT org_id FROM voice_room WHERE id = $1")
-        .bind(req.voice_room_id)
-        .fetch_one(&state.db)
-        .await?;
-    let cost = estimate_cost(req.duration_secs, state.config.voice_tariff_inbound);
-    let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO voice_cdr
-             (org_id, voice_room_id, direction, caller_number, did_e164, duration_secs, cost_estimate, ended_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, now()) RETURNING id",
-    )
-    .bind(org_id)
-    .bind(req.voice_room_id)
-    .bind(&req.direction)
-    .bind(req.caller_number.trim())
-    .bind(req.did_e164.trim())
-    .bind(req.duration_secs as i32)
-    .bind(cost)
-    .fetch_one(&state.db)
-    .await?;
-    Ok((id, cost))
+    let call = EndedCall {
+        voice_room_id: req.voice_room_id,
+        direction: req.direction.clone(),
+        caller_number: req.caller_number.clone(),
+        did_e164: req.did_e164.clone(),
+        duration_secs: req.duration_secs,
+    };
+    Ok(dial_in(state).record_call(&call).await?)
 }
 
 #[cfg(test)]
@@ -1630,15 +1263,6 @@ mod tests {
             assert_eq!(p.len(), 6);
             assert!(p.chars().all(|c| c.is_ascii_digit()));
         }
-    }
-
-    #[test]
-    fn cost_rounds_up_to_the_minute() {
-        assert_eq!(estimate_cost(0, 10.0), 0.0);
-        assert_eq!(estimate_cost(1, 10.0), 10.0); // 1s → 1 min
-        assert_eq!(estimate_cost(60, 10.0), 10.0);
-        assert_eq!(estimate_cost(61, 10.0), 20.0); // 61s → 2 min
-        assert_eq!(estimate_cost(600, 2.5), 25.0);
     }
 
     fn with_secret(v: &str) -> HeaderMap {
