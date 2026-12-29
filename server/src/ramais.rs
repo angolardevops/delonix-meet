@@ -1296,8 +1296,8 @@ mod tests {
         delonix_meet_facade::extension_access::SetPinReq,
         delonix_meet_facade::extension_access::GeneratedPin,
         delonix_meet_facade::extension_access::ProvisioningTicket,
-        crate::voice_devices::DeviceInfo,
-        crate::voice_devices::PutDeviceReq
+        delonix_meet_facade::extension_devices::DeviceInfo,
+        delonix_meet_facade::extension_devices::PutDeviceReq
     ))
 )]
 pub struct ApiDoc;
