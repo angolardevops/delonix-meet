@@ -70,6 +70,7 @@ pub mod segregation;
 pub mod session;
 pub mod session_tokens;
 pub mod sign_in;
+pub mod sms_contacts;
 pub mod sms_gateways;
 pub mod sso;
 pub mod sso_settings;
