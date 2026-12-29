@@ -2035,6 +2035,41 @@
         },
         "type": "object"
       },
+      "CreateLegalHoldReq": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "room_code": {
+            "description": "Obrigatório com `scope: room` — o código da sala.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "description": "`org` (tudo da organização), `user` (o que uma pessoa gravou ou\nescreveu) ou `room` (o que aconteceu numa sala).",
+            "type": "string"
+          },
+          "user_id": {
+            "description": "Obrigatório com `scope: user`.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "reason",
+          "scope"
+        ],
+        "type": "object"
+      },
       "CreateLivePageReq": {
         "properties": {
           "title": {
@@ -5164,6 +5199,84 @@
           "ws_path",
           "scheduled",
           "join_preferences"
+        ],
+        "type": "object"
+      },
+      "LegalHold": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "reason": {
+            "description": "A ordem legal: o processo, o ofício, quem a emitiu.",
+            "type": "string"
+          },
+          "released_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "released_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "room_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "scope": {
+            "description": "`org` | `user` | `room`.",
+            "type": "string"
+          },
+          "user_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "reason",
+          "scope",
+          "created_by",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "LegalHoldList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/LegalHold"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -8444,7 +8557,7 @@
         "type": "object"
       },
       "QosSample": {
-        "description": "Amostra de qualidade reportada pelo CLIENTE.\n\nTudo aqui vem de fora e é tratado como tal: cada campo é limitado a um\nintervalo plausível antes de ser gravado (ver `clamp_opt`/`clamp_pct`). Um\ncliente alterado que mandasse `nack: 2_000_000_000` não pode envenenar as\nmédias do painel do administrador nem rebentar um `INT`.\n\nTodos os campos novos são `Option` com `#[serde(default)]`: um cliente com a\napp em cache antiga continua a reportar só os três originais, e a amostra\ndele continua a contar. Exigi-los perderia exactamente as amostras das\nsessões mais problemáticas.",
+        "description": "Amostra de qualidade reportada pelo CLIENTE.\n\nTudo aqui vem de fora e é tratado como tal: cada campo é limitado a um\nintervalo plausível antes de ser gravado. Um\ncliente alterado que mandasse `nack: 2_000_000_000` não pode envenenar as\nmédias do painel do administrador nem rebentar um `INT`.\n\nTodos os campos novos são `Option` com `#[serde(default)]`: um cliente com a\napp em cache antiga continua a reportar só os três originais, e a amostra\ndele continua a contar. Exigi-los perderia exactamente as amostras das\nsessões mais problemáticas.",
         "properties": {
           "candidate_pair": {
             "type": [
@@ -22930,6 +23043,248 @@
         "summary": "Reenvia: roda o token (o anterior deixa de servir) e renova a validade.",
         "tags": [
           "directory"
+        ]
+      }
+    },
+    "/api/orgs/{org_id}/legal-holds": {
+      "get": {
+        "operationId": "list",
+        "parameters": [
+          {
+            "description": "Organização.",
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LegalHoldList"
+                }
+              }
+            },
+            "description": "Os holds da organização, activos e levantados, mais recentes primeiro."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": ""
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Sem `admin.change_retention`."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A organização não existe ou quem pede não é membro activo."
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "`GET /api/orgs/{org_id}/legal-holds`",
+        "tags": [
+          "organizations"
+        ]
+      },
+      "post": {
+        "operationId": "create",
+        "parameters": [
+          {
+            "description": "Organização.",
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateLegalHoldReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LegalHold"
+                }
+              }
+            },
+            "description": "Hold aberto. A partir daqui, a retenção não apaga o que ele cobre."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`legal_hold.invalid`: nome ou razão vazios ou longos, âmbito desconhecido, falta o `user_id`/`room_code` do âmbito."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": ""
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Sem `admin.change_retention`."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "A organização, a pessoa ou a sala não são desta organização."
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "`POST /api/orgs/{org_id}/legal-holds`",
+        "tags": [
+          "organizations"
+        ]
+      }
+    },
+    "/api/orgs/{org_id}/legal-holds/{hold_id}/release": {
+      "post": {
+        "operationId": "release",
+        "parameters": [
+          {
+            "description": "Organização.",
+            "in": "path",
+            "name": "org_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "O hold. De outra organização dá 404.",
+            "in": "path",
+            "name": "hold_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LegalHold"
+                }
+              }
+            },
+            "description": "Hold levantado. A retenção volta a valer para o que ele cobria — na próxima volta da varredura."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": ""
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Sem `admin.change_retention`."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "Não existe nesta organização."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`legal_hold.already_released`."
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "summary": "`POST /api/orgs/{org_id}/legal-holds/{hold_id}/release`",
+        "tags": [
+          "organizations"
         ]
       }
     },
@@ -40577,7 +40932,7 @@
         "operationId": "invite_to_room",
         "parameters": [
           {
-            "description": "Código da sala (sensível a maiúsculas).",
+            "description": "Código da sala.",
             "in": "path",
             "name": "room_code",
             "required": true,
@@ -40653,7 +41008,7 @@
             "session": []
           }
         ],
-        "summary": "Faz tocar os dispositivos de colegas de organização para a sala em curso.\nSem acesso à sala devolve **403**. O código NÃO é normalizado.",
+        "summary": "Faz tocar os dispositivos de colegas de organização para a sala em curso.\nSem acesso à sala devolve **403**.",
         "tags": [
           "rooms"
         ]
@@ -40719,11 +41074,11 @@
     },
     "/api/rooms/{room_code}/join-timings": {
       "post": {
-        "description": "Valores limitados a 10 minutos (`ice_restarts`/`reconnects` a 1000) antes\nde gravar. Sem acesso à sala devolve **401**, não 403.",
+        "description": "Valores limitados a 10 minutos (`ice_restarts`/`reconnects` a 1000) antes\nde gravar. Sem acesso à sala devolve **403**.",
         "operationId": "post_timings",
         "parameters": [
           {
-            "description": "Código da sala (sensível a maiúsculas).",
+            "description": "Código da sala.",
             "in": "path",
             "name": "room_code",
             "required": true,
@@ -40851,7 +41206,7 @@
         "operationId": "room_chat",
         "parameters": [
           {
-            "description": "Código da sala (sensível a maiúsculas).",
+            "description": "Código da sala.",
             "in": "path",
             "name": "room_code",
             "required": true,
@@ -41123,7 +41478,7 @@
         "operationId": "post_qos",
         "parameters": [
           {
-            "description": "Código da sala (sensível a maiúsculas).",
+            "description": "Código da sala.",
             "in": "path",
             "name": "room_code",
             "required": true,
@@ -41182,7 +41537,7 @@
             "session": []
           }
         ],
-        "summary": "Recebe uma amostra de qualidade (QoS) do cliente durante a chamada (~1/30s).\nAlimenta o cartão \"Qualidade das chamadas\" do admin (org_stats). Valores\nclampados; autorização igual à do resto da sala (can_access_room).\nSem acesso à sala devolve **401**, não 403.",
+        "summary": "Recebe uma amostra de qualidade (QoS) do cliente durante a chamada (~1/30s).\nAlimenta o cartão \"Qualidade das chamadas\" do admin (org_stats). Valores\nclampados; autorização igual à do resto da sala (can_access_room).\nSem acesso à sala devolve **403**.",
         "tags": [
           "rooms"
         ]
