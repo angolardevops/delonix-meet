@@ -353,6 +353,14 @@
     KUBECONFIG: "{{ kind_kubeconfig }}"
   changed_when: false
 
+# As ServiceAccounts que o 02 e o 03 referem (sem elas nenhum pod nasce) e as
+# NetworkPolicy. O coturn deste modo corre no host: a regra dele não apanha nada.
+- name: Contas de serviço e política de rede
+  ansible.builtin.command: kubectl apply -f /tmp/dlx-k8s/10-contas-e-rede.yaml
+  environment:
+    KUBECONFIG: "{{ kind_kubeconfig }}"
+  changed_when: false
+
 - name: Secret TLS (wildcard self-signed)
   ansible.builtin.shell: |
     kubectl create secret tls delonix-tls \

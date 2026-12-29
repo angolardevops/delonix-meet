@@ -22,6 +22,23 @@
   ansible.builtin.command: "kubectl --kubeconfig={{ _kubeconfig }} apply -f {{ _tmp }}/00-namespace.yaml"
   changed_when: false
 
+# ---- Contas de serviço + NetworkPolicy ----
+# Antes de tudo o resto: o 02 e o 03 referem ServiceAccounts que só nascem aqui,
+# e sem elas nenhum pod do servidor ou da web é criado (FailedCreate).
+# Este caminho instala o Calico, que APLICA as políticas: a gama de relay do
+# manifesto passa a ser a do coturn deste role (`turn.min_port`/`max_port`).
+- name: "Render contas e política de rede"
+  ansible.builtin.copy:
+    content: >-
+      {{ lookup('file', _k8s_dir ~ '/10-contas-e-rede.yaml')
+         | replace('port: 49152, endPort: 59152',
+                   'port: ' ~ turn_min_port ~ ', endPort: ' ~ turn_max_port) }}
+    dest: "{{ _tmp }}/10-contas-e-rede.yaml"
+    mode: "0600"
+- name: "Aplicar contas e política de rede"
+  ansible.builtin.command: "kubectl --kubeconfig={{ _kubeconfig }} apply -f {{ _tmp }}/10-contas-e-rede.yaml"
+  changed_when: false
+
 # ---- Infra via Helm (password = segredo gerado, coerente com o Secret) ----
 - name: "Helm repo bitnami"
   ansible.builtin.shell: |

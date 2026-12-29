@@ -122,8 +122,120 @@ spec:
     - ports:
         - { protocol: TCP, port: 8080 }
 ---
-# A base e o Redis: SÓ do namespace. É a regra que impede um pod comprometido
-# de outro namespace falar directamente com o Postgres.
+# O LLM local (07-ollama.yaml): o servidor (tradução e resumo) e a consola dele.
+# O Ollama não tem autenticação nenhuma — quem lhe chega apaga modelos.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: delonix-ollama
+  namespace: ngolacloud-meet
+spec:
+  podSelector:
+    matchLabels: { app: delonix-ollama }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - { key: app, operator: In, values: [delonix-server, delonix-open-webui] }
+      ports:
+        - { protocol: TCP, port: 11434 }
+---
+# O que só se serve pelo Ingress: a consola do Ollama (08-open-webui.yaml) e o
+# /asr (09-whisper.yaml, opt-in — a política fica aqui, à espera dele, porque
+# `kubectl apply -f 09-whisper.yaml` não traz mais nada consigo).
+#
+# `ingress-nginx` é o namespace que todos os instaladores deste repo usam. Um
+# controlador noutro namespace, ou em `hostNetwork` (a origem passa a ser o IP
+# do nó), precisa de um overlay que mude esta origem, aqui e no solver abaixo.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: delonix-open-webui
+  namespace: ngolacloud-meet
+spec:
+  podSelector:
+    matchLabels: { app: delonix-open-webui }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+      ports:
+        - { protocol: TCP, port: 8080 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: delonix-whisper
+  namespace: ngolacloud-meet
+spec:
+  podSelector:
+    matchLabels: { app: delonix-whisper }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+      ports:
+        - { protocol: TCP, port: 8000 }
+---
+# O solver HTTP-01 do cert-manager (05-cert-manager.yaml). O pod nasce NESTE
+# namespace, ao lado do Ingress, com esta etiqueta e na 8089, e vive minutos.
+# Sem esta regra o desafio nunca responde e o certificado não é emitido nem
+# renovado — dá-se por isso quando o antigo expira. A auto-verificação do
+# cert-manager vai pelo domínio público, logo também entra pelo ingress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: acme-http01-solver
+  namespace: ngolacloud-meet
+spec:
+  podSelector:
+    matchLabels: { acme.cert-manager.io/http01-solver: "true" }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: ingress-nginx }
+      ports:
+        - { protocol: TCP, port: 8089 }
+---
+# O relay TURN (51-coturn.yaml). De qualquer origem, porque os clientes estão na
+# Internet: quem manda aqui é a credencial TURN, não a rede.
+#   - 3478/UDP, o controlo. Sem TCP: o Service não o expõe, e a sonda TCP vem do
+#     kubelet, que uma NetworkPolicy não corta.
+#   - a gama de relay, IGUAL ao --min-port/--max-port do turnserver (o portão
+#     confere). O hairpin do laboratório não sai do pod; a gama conta para um
+#     par que fale directamente com o endereço de relay.
+# O exporter (9641) fica fechado: nada neste repo o recolhe.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: coturn
+  namespace: ngolacloud-meet
+spec:
+  podSelector:
+    matchLabels: { app: coturn }
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - { protocol: UDP, port: 3478 }
+        - { protocol: UDP, port: 49152, endPort: 59152 }
+---
+# A base e o Redis: SÓ quem os usa — o servidor e o Job de migração do overlay
+# saas (que fala com a base e não com o Redis). É a regra que impede um pod
+# comprometido, deste namespace ou de outro, de falar com o Postgres.
+#
+# São duas políticas porque há duas formas de os instalar, com etiquetas
+# diferentes, e os selectores de uma política somam-se por E:
+#   - esta: 52-data-plain.yaml (`app: delonix-*`);
+#   - a seguinte: os charts Bitnami dos releases `delonix-postgres` e
+#     `delonix-redis` (`app.kubernetes.io/instance`).
+# O 50-data.yaml vive no namespace `delonix-data`, onde nada disto se aplica.
+#
+# Até 2026-12-29 a origem era um namespace com o nome antigo do produto, que já
+# não existe: a regra não deixava entrar ninguém.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -132,12 +244,56 @@ metadata:
 spec:
   podSelector:
     matchExpressions:
-      - { key: app, operator: In, values: [delonix-postgres, delonix-redis, postgres, redis] }
+      - { key: app, operator: In, values: [delonix-postgres, delonix-redis] }
   policyTypes: [Ingress]
   ingress:
     - from:
-        - namespaceSelector:
-            matchLabels: { kubernetes.io/metadata.name: delonix-meet }
+        - podSelector:
+            matchExpressions:
+              - { key: app, operator: In, values: [delonix-server, delonix-server-migrate] }
       ports:
         - { protocol: TCP, port: 5432 }
+    - from:
+        - podSelector:
+            matchLabels: { app: delonix-server }
+      ports:
         - { protocol: TCP, port: 6379 }
+---
+# O mesmo para os pods dos charts, mais o que eles falam ENTRE SI: a réplica com
+# o primário, o pgpool com os nós, e o Redis com o Sentinel (26379).
+#
+# ATENÇÃO: os charts Bitnami trazem a SUA NetworkPolicy, ligada por omissão e
+# com `allowExternal: true` — abre a 5432 e a 6379 a qualquer origem. As
+# políticas somam-se, logo com ela ligada esta não aperta nada; só garante o
+# caminho a quem a desligar (`networkPolicy.enabled: false` nos values).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: dados-so-de-dentro-helm
+  namespace: ngolacloud-meet
+spec:
+  podSelector:
+    matchExpressions:
+      - { key: app.kubernetes.io/instance, operator: In, values: [delonix-postgres, delonix-redis] }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - { key: app, operator: In, values: [delonix-server, delonix-server-migrate] }
+        - podSelector:
+            matchLabels: { app.kubernetes.io/instance: delonix-postgres }
+      ports:
+        - { protocol: TCP, port: 5432 }
+    - from:
+        - podSelector:
+            matchLabels: { app: delonix-server }
+        - podSelector:
+            matchLabels: { app.kubernetes.io/instance: delonix-redis }
+      ports:
+        - { protocol: TCP, port: 6379 }
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/instance: delonix-redis }
+      ports:
+        - { protocol: TCP, port: 26379 }
