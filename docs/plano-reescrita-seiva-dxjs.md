@@ -33,8 +33,8 @@ Passar o Delonix Meet para o **Seiva** (backend) e o **dxjs** (frontend), sem pa
 | B2 ✅ | emissão com link próprio: contexto novo. Sem `UnitOfWork`: cada operação é uma só instrução SQL | — |
 | B3 ✅ | `identity`, um PR por tema: chaves de API ✅, prova de email e reposição da palavra-passe ✅, MFA ✅, passkeys ✅, sessões ✅, entrada ✅ (tokens, login, registo, SSO) | — |
 | B4 ✅ | `organization`: directório, convites, lugares, SCIM, papéis, pertença e dados da organização. O SQL da pertença continua só em `org.rs`, atrás de portos | — |
-| B5 | `scheduling`, depois `content` | — |
-| B6 | filas, webhooks e objectos sobre `seiva::jobs`, `webhooks` e `storage` | — |
+| B5 ✅ | `scheduling`, depois `content`. Passaram para a B6 a criação de reuniões pela API, o fim da reunião e o carregamento de gravações, porque disparam webhooks; a sala pessoal e o toque ficam para a B7 | — |
+| B6 | filas, webhooks e objectos nas cinco camadas, com as peças da casa: o Seiva 0.8 usa o sqlx 0.9 e a fila dele não regista um trabalho na transacção de quem chama ([316](https://github.com/ngolacloud/seiva/issues/316)) nem reparte por organização ([317](https://github.com/ngolacloud/seiva/issues/317)); os webhooks dele assinam de outra forma, o que partia os clientes | — |
 | B7 | plano de controlo de `conferencing` e `telephony` | — |
 | B8 | rotas geradas pelo Seiva | ADR 0065 do Seiva, [287](https://github.com/ngolacloud/seiva/issues/287) e [288](https://github.com/ngolacloud/seiva/issues/288) |
 

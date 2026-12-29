@@ -26,6 +26,7 @@ pub mod import;
 pub mod integration_meetings;
 pub mod invitation;
 pub mod live_page;
+pub mod mail;
 pub mod meeting_booking;
 pub mod meeting_change;
 pub mod meeting_invitation;

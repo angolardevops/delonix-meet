@@ -458,7 +458,12 @@ pub async fn list_messages(
                 "mail_messages.unknown_purpose",
                 format!("propósito desconhecido: {pp}"),
             )
-            .with_field("purpose", crate::mail::Purpose::TODOS.join(" | "))
+            .with_field(
+                "purpose",
+                crate::mail::Purpose::ALL
+                    .map(crate::mail::Purpose::as_str)
+                    .join(" | "),
+            )
             .into());
         }
     }
