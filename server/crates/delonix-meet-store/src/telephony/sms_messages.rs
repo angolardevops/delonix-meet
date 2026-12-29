@@ -3,7 +3,11 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use delonix_meet_core::DomainError;
-use delonix_meet_domain::telephony::sms_messages::{NewSms, SmsMessage, SmsMessageRepository};
+use delonix_meet_domain::telephony::{
+    sms_gateways::ONLINE_WINDOW_SECS,
+    sms_messages::{NewSms, SmsMessage, SmsMessageRepository},
+    sms_sending::SmsSendingRepository,
+};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -144,5 +148,30 @@ impl SmsMessageRepository for PgSmsMessages {
         .await
         .map_err(DomainError::internal)?;
         Ok(row.map(Into::into))
+    }
+}
+
+#[async_trait]
+impl SmsSendingRepository for PgSmsMessages {
+    async fn usb_device(&self, org: Uuid) -> Result<Option<Uuid>, DomainError> {
+        sqlx::query_scalar(
+            "SELECT d.id FROM sms_org_route r
+             JOIN sms_device d ON d.id = r.device_id AND d.capable
+             JOIN sms_gateway g ON g.id = d.gateway_id AND g.revoked_at IS NULL
+             WHERE r.org_id = $1 AND d.last_seen_at > now() - make_interval(secs => $2)",
+        )
+        .bind(org)
+        .bind(ONLINE_WINDOW_SECS as f64)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(DomainError::internal)
+    }
+
+    async fn sender_name(&self, user: Uuid) -> Result<String, DomainError> {
+        sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
+            .bind(user)
+            .fetch_one(&self.db)
+            .await
+            .map_err(DomainError::internal)
     }
 }

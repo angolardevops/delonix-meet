@@ -5,13 +5,15 @@
 //! - destinatário é membro ACTIVO da org do anfitrião (`org::sms_recipients`);
 //! - o consentimento é o de reuniões (`sms_meeting_opt_out`) — `sms::recipient_phone`;
 //! - quem agenda tem de poder enviar SMS a contactos (`sms::may_send`);
-//! - a fila, a rota e a idempotência são as do `sms.rs` (`plan` + `insert`).
+//! - a fila, a rota e a idempotência são as do `sms.rs` (`sms::sending`).
 //!
 //! O lembrete não tem daemon próprio: é um passo do worker de SMS que já existe
 //! (`sms::levanta_filas`), e a reivindicação é atómica na base — dois pods não
 //! lembram a mesma reunião duas vezes.
 
 use chrono::{DateTime, FixedOffset, Utc};
+use delonix_meet_core::ErrorKind;
+use delonix_meet_domain::telephony::sms_codec;
 use serde::Serialize;
 use std::collections::HashMap;
 use uuid::Uuid;
@@ -89,7 +91,7 @@ pub fn meeting_text(
             format!("{}...", title[..keep].iter().collect::<String>().trim_end())
         };
         let text = render(&t);
-        let one_segment = crate::sms_codec::encode(&text).is_ok_and(|e| e.parts.len() == 1);
+        let one_segment = sms_codec::encode(&text).is_ok_and(|e| e.parts.len() == 1);
         if one_segment || keep <= 12 {
             return text;
         }
@@ -192,7 +194,7 @@ pub(crate) async fn queue_for_meeting(
             });
         }
     }
-    let recipients: HashMap<Uuid, crate::org::SmsRecipient> =
+    let recipients: HashMap<Uuid, sms::SmsRecipient> =
         crate::org::sms_recipients(state, org_id, &ids)
             .await?
             .into_iter()
@@ -205,6 +207,7 @@ pub(crate) async fn queue_for_meeting(
     let link = meeting_link(state, org_id).await;
     let text = meeting_text(template, meeting.title, meeting.starts_at, link.as_deref());
 
+    let sending = sms::sending(state);
     for user_id in ids {
         let skip = |reason| SkippedRecipient { user_id, reason };
         let Some(recipient) = recipients.get(&user_id) else {
@@ -218,21 +221,26 @@ pub(crate) async fn queue_for_meeting(
                 continue;
             }
         };
-        let planned = match sms::plan(state, org_id, phone, &text, "auto").await {
+        let planned = match sending.plan(org_id, phone, &text, "auto").await {
             Ok(p) => p,
-            Err(ApiError::Unprocessable(reason)) if reason.starts_with("sem rota") => {
+            Err(e) if e.message.starts_with("sem rota") => {
                 delivery.skipped.push(skip("sms.no_route"));
                 continue;
             }
-            Err(ApiError::Unprocessable(_)) | Err(ApiError::BadRequest(_)) => {
+            Err(e)
+                if matches!(
+                    e.kind,
+                    ErrorKind::FailedPrecondition | ErrorKind::InvalidArgument
+                ) =>
+            {
                 delivery.skipped.push(skip("sms.invalid_body"));
                 continue;
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
         let origin = sms::Origin {
             org_id,
-            created_by: Some(meeting.owner_id),
+            created_by: meeting.owner_id,
             purpose,
             recipient_user_id: Some(user_id),
             meeting_id: Some(meeting.id),
@@ -243,7 +251,7 @@ pub(crate) async fn queue_for_meeting(
             )),
         };
         // `None` = já estava na fila (repetição): conta como enfileirada.
-        sms::insert(state, &origin, &planned).await?;
+        sending.enqueue(origin, planned).await?;
         delivery.queued += 1;
     }
 
@@ -379,7 +387,7 @@ mod tests {
             at(8, 0),
             Some(link),
         );
-        let enc = crate::sms_codec::encode(&t).unwrap();
+        let enc = sms_codec::encode(&t).unwrap();
         assert_eq!(enc.encoding.as_str(), "gsm7", "{t}");
         assert_eq!(enc.parts.len(), 1, "{t}");
         assert!(t.contains("Reuniao de coordenacao"), "{t}");
@@ -391,7 +399,7 @@ mod tests {
         let link = "https://meet.kaeso.co.ao/#/calendar";
         let title = "Revisao trimestral ".repeat(12);
         let t = meeting_text(Template::Reminder, &title, at(14, 0), Some(link));
-        assert_eq!(crate::sms_codec::encode(&t).unwrap().parts.len(), 1, "{t}");
+        assert_eq!(sms_codec::encode(&t).unwrap().parts.len(), 1, "{t}");
         assert!(
             t.contains("...") && t.contains("15:00 WAT") && t.ends_with(link),
             "{t}"

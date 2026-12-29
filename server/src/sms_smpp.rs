@@ -24,7 +24,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::sms_codec::{concat_udh, Encoded, Encoding};
+use delonix_meet_domain::telephony::sms_codec::{concat_udh, Encoded, Encoding};
 
 const BIND_TRANSMITTER: u32 = 0x0000_0002;
 const SUBMIT_SM: u32 = 0x0000_0004;
@@ -358,8 +358,8 @@ pub async fn send(
     enc: &Encoded,
     reference: u8,
 ) -> Result<String, SmppError> {
-    let dest =
-        crate::sms_codec::e164_digits(dest_e164).map_err(|e| SmppError::Protocol(e.to_string()))?;
+    let dest = delonix_meet_domain::telephony::sms_codec::e164_digits(dest_e164)
+        .map_err(|e| SmppError::Protocol(e.to_string()))?;
     let addr = format!("{}:{}", link.host, link.port);
     let tcp = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect(&addr))
         .await
@@ -444,7 +444,7 @@ async fn send_over<S: AsyncRead + AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sms_codec::encode;
+    use delonix_meet_domain::telephony::sms_codec::encode;
     use tokio::net::TcpListener;
     use uuid::Uuid;
 

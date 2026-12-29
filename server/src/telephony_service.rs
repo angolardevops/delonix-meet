@@ -563,32 +563,13 @@ pub struct QueueSmsGateways {
 #[async_trait::async_trait]
 impl SmsGateways for QueueSmsGateways {
     async fn send(&self, req: &SmsSendRequest) -> Result<SmsQueued, PortError> {
-        let m = crate::sms::enqueue(
-            &self.state,
-            req.org_id,
-            req.actor_id,
-            &req.to,
-            &req.body,
-            &req.route,
-            req.idempotency_key.as_deref(),
-        )
-        .await
-        .map_err(|e| PortError::Rejected(e.to_string()))?;
-        Ok(m)
+        let sent = crate::sms::sending(&self.state).send_number(req).await;
+        sent.map_err(|e| PortError::Rejected(e.message))
     }
 }
 
 /// SMS pela fila do ADR-0005, com a mesma regra do `POST /sms/messages`.
 #[allow(dead_code)] // consumidor: frente D (SMS com PIN)
 pub(crate) async fn send_sms(state: &AppState, req: SmsSendRequest) -> Result<SmsQueued, ApiError> {
-    crate::sms::enqueue(
-        state,
-        req.org_id,
-        req.actor_id,
-        &req.to,
-        &req.body,
-        &req.route,
-        req.idempotency_key.as_deref(),
-    )
-    .await
+    Ok(crate::sms::sending(state).send_number(&req).await?)
 }

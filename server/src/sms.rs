@@ -20,32 +20,30 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 use crate::{
-    auth::AuthUser,
-    error::ApiError,
-    seiva_ports::AuditTrail,
-    sms_codec::{self, CodecError},
-    sms_smpp::SmppLink,
-    AppState,
+    auth::AuthUser, error::ApiError, seiva_ports::AuditTrail, sms_smpp::SmppLink, AppState,
 };
+pub use delonix_meet_application::sms_sending::Origin;
 use delonix_meet_application::{
-    sms_contacts::SmsContactService,
-    sms_gateways::SmsGatewayService,
-    sms_messages::{message_dto, SmsMessageService},
+    sms_contacts::SmsContactService, sms_gateways::SmsGatewayService,
+    sms_messages::SmsMessageService, sms_sending::SmsSendingService,
 };
 use delonix_meet_core::DomainError;
 pub use delonix_meet_domain::telephony::sms_contacts::{
     normalize_msisdn, phone_from_directory, DirectoryField, DirectoryPhone, SendPolicy,
 };
+pub use delonix_meet_domain::telephony::sms_sending::{
+    may_send, recipient_phone, Operator, Purpose, Role, SmsRecipient, Target, NUMBERING_PLAN,
+};
 use delonix_meet_domain::telephony::{
+    sms_codec,
     sms_contacts::{MemberPhone, MemberPhones, PhoneWrite},
-    sms_gateways::{GatewayToken, GatewayTokens, OperatorLink, ONLINE_WINDOW_SECS},
-    sms_messages::{NewSms, SmsMessage, SmsMessageRepository},
+    sms_gateways::{GatewayToken, GatewayTokens, OperatorLink},
+    sms_sending::{SendQuota, SmsDirectory},
 };
 use delonix_meet_facade::sms_gateways::{
     CreateGatewayReq, CreatedGateway, DeviceInfo, GatewayInfo, OperatorInfo, PutRouteReq,
@@ -55,7 +53,7 @@ use delonix_meet_facade::{
     sms_contacts::{
         PhoneReq, PhoneResp, PolicyBody, SmsContacts, SmsPreferences, SmsPreferencesReq,
     },
-    sms_messages::{Message, MessagePage, PageQuery, SmsMessages},
+    sms_messages::{Message, MessagePage, PageQuery, SendReq, SmsMessages, SmsSending},
     Caller,
 };
 use delonix_meet_store::telephony::{
@@ -77,56 +75,6 @@ const REMINDER_SWEEP_TICKS: u64 = 10;
 // ============================================================
 //  Operadores e plano de numeração
 // ============================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Operator {
-    Unitel,
-    Movicel,
-    Africell,
-}
-
-/// Prefixos móveis angolanos por operador. **A CONFIRMAR com a publicação do
-/// regulador** antes de qualquer demonstração a um operador (ADR-0005). É a
-/// única tabela: a consola lê-a daqui.
-const NUMBERING_PLAN: [(Operator, &str, &[&str]); 3] = [
-    (Operator::Unitel, "Unitel", &["92", "93", "94"]),
-    (Operator::Movicel, "Movicel", &["91", "99"]),
-    (Operator::Africell, "Africell", &["95"]),
-];
-
-impl Operator {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Operator::Unitel => "unitel",
-            Operator::Movicel => "movicel",
-            Operator::Africell => "africell",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        NUMBERING_PLAN
-            .iter()
-            .find(|(o, _, _)| *o == self)
-            .map(|(_, l, _)| *l)
-            .unwrap_or("")
-    }
-
-    fn parse(s: &str) -> Option<Operator> {
-        NUMBERING_PLAN
-            .iter()
-            .map(|(o, _, _)| *o)
-            .find(|o| o.as_str() == s)
-    }
-}
-
-/// Operador de um número já normalizado.
-pub fn operator_for(e164: &str) -> Option<Operator> {
-    let national = e164.strip_prefix("+244")?;
-    NUMBERING_PLAN
-        .iter()
-        .find(|(_, _, prefixes)| prefixes.iter().any(|p| national.starts_with(p)))
-        .map(|(o, _, _)| *o)
-}
 
 /// Ligação SMPP configurada para o operador, se houver e for válida.
 fn operator_link(state: &AppState, op: Operator) -> Option<SmppLink> {
@@ -394,6 +342,49 @@ pub async fn put_route(
 //  Consola — mensagens
 // ============================================================
 
+/// Os membros activos com número e consentimento decidem-se em `org.rs`.
+pub(crate) struct Directory<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl SmsDirectory for Directory<'_> {
+    async fn recipients(
+        &self,
+        org: Uuid,
+        users: &[Uuid],
+    ) -> Result<Vec<SmsRecipient>, DomainError> {
+        let found = crate::org::sms_recipients(self.0, org, users).await;
+        found.map_err(crate::sessions::to_domain)
+    }
+}
+
+/// O limite por pessoa vê-se antes do da organização, que é de todos.
+pub(crate) struct Quota<'a>(&'a AppState);
+
+impl SendQuota for Quota<'_> {
+    fn take(&self, org: Uuid, user: Uuid) -> bool {
+        self.0.sms_user_limiter.check(&format!("{org}:{user}"))
+            && self.0.sms_send_limiter.check(&org.to_string())
+    }
+}
+
+pub(crate) type Sending<'a> =
+    SmsSendingService<PgSmsMessages, PgSmsSettings, Directory<'a>, Quota<'a>, AuditTrail>;
+
+pub(crate) fn sending(state: &AppState) -> Sending<'_> {
+    let db = &state.db;
+    let linked = NUMBERING_PLAN.iter().map(|(op, _, _)| *op);
+    SmsSendingService {
+        messages: PgSmsMessages { db: db.clone() },
+        settings: PgSmsSettings { db: db.clone() },
+        directory: Directory(state),
+        quota: Quota(state),
+        operators: linked
+            .filter(|op| operator_link(state, *op).is_some())
+            .collect(),
+        audit: AuditTrail::new(db.clone()),
+    }
+}
+
 fn messages(state: &AppState) -> SmsMessageService<PgSmsMessages> {
     SmsMessageService {
         messages: PgSmsMessages {
@@ -480,269 +471,6 @@ pub async fn get_message(
     Ok(Json(message))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct SendReq {
-    /// Modo admin: número escrito à mão.
-    #[serde(default)]
-    to: Option<String>,
-    /// Modo contacto: o servidor resolve o número do membro. O cliente NUNCA
-    /// manda o número neste modo.
-    #[serde(default)]
-    user_id: Option<Uuid>,
-    body: String,
-    #[serde(default = "auto_route")]
-    route: String,
-}
-fn auto_route() -> String {
-    "auto".into()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Role {
-    Admin,
-    Member,
-}
-
-/// A quem se envia, decidido pela forma do pedido.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Target {
-    Number(String),
-    Contact(Uuid),
-}
-
-/// Exactamente um de `to` e `user_id`. Os dois juntos são recusados: aceitar o
-/// `to` ao lado do `user_id` era deixar o cliente escolher o número no modo
-/// contacto, que é exactamente o que este modo existe para impedir.
-pub fn parse_target(to: Option<&str>, user_id: Option<Uuid>) -> Result<Target, ApiError> {
-    match (to.map(str::trim).filter(|t| !t.is_empty()), user_id) {
-        (Some(_), Some(_)) => Err(ApiError::BadRequest(
-            "sms.target_ambiguous: envia `to` OU `user_id`, nunca os dois".into(),
-        )),
-        (Some(t), None) => Ok(Target::Number(t.to_string())),
-        (None, Some(u)) => Ok(Target::Contact(u)),
-        (None, None) => Err(ApiError::BadRequest(
-            "sms.target_missing: falta `to` ou `user_id`".into(),
-        )),
-    }
-}
-
-/// Quem pode enviar o quê. O número escrito à mão é só de admin, sempre: é o
-/// modo que alcança qualquer telefone, e portanto o de fraude.
-pub fn may_send(target: &Target, role: Role, policy: SendPolicy) -> bool {
-    match (target, role) {
-        (_, Role::Admin) => true,
-        (Target::Number(_), Role::Member) => false,
-        (Target::Contact(_), Role::Member) => policy == SendPolicy::Members,
-    }
-}
-
-/// Para que é o SMS — decide que consentimento conta.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Purpose {
-    Direct,
-    Contact,
-    MeetingInvite,
-    MeetingReminder,
-}
-
-impl Purpose {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Purpose::Direct => "direct",
-            Purpose::Contact => "contact",
-            Purpose::MeetingInvite => "meeting_invite",
-            Purpose::MeetingReminder => "meeting_reminder",
-        }
-    }
-}
-
-/// Porque é que um membro não recebe. Os códigos são estáveis: a UI e os
-/// testes lêem-nos, a mensagem por extenso pode mudar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Refusal {
-    OptedOut,
-    NoPhone,
-}
-
-impl Refusal {
-    pub fn code(self) -> &'static str {
-        match self {
-            Refusal::OptedOut => "sms.recipient_opted_out",
-            Refusal::NoPhone => "sms.recipient_no_phone",
-        }
-    }
-
-    pub fn into_api_error(self) -> ApiError {
-        match self {
-            Refusal::OptedOut => ApiError::Conflict(format!(
-                "{}: a pessoa desligou estes SMS no perfil",
-                self.code()
-            )),
-            Refusal::NoPhone => ApiError::Unprocessable(format!(
-                "{}: a pessoa não tem telemóvel registado nesta organização",
-                self.code()
-            )),
-        }
-    }
-}
-
-/// O número a usar para este membro e este propósito, ou porque não. O
-/// consentimento vem ANTES do número: quem desligou não é «sem telefone».
-pub fn recipient_phone(r: &crate::org::SmsRecipient, purpose: Purpose) -> Result<&str, Refusal> {
-    let opted_out = match purpose {
-        Purpose::Contact => r.sms_contact_opt_out,
-        Purpose::MeetingInvite | Purpose::MeetingReminder => r.sms_meeting_opt_out,
-        Purpose::Direct => false,
-    };
-    if opted_out {
-        return Err(Refusal::OptedOut);
-    }
-    r.phone_e164.as_deref().ok_or(Refusal::NoPhone)
-}
-
-/// Um SMS de contacto chega de um remetente `DELONIX`: sem o nome de quem o
-/// escreveu, quem recebe não sabe de quem é.
-pub fn contact_body(sender: &str, body: &str) -> String {
-    let sender: String = sender.trim().chars().take(40).collect();
-    format!("{sender} (Delonix Meet): {}", body.trim())
-}
-
-/// A rota escolhida para uma mensagem, decidida no pedido e gravada.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Decision {
-    Operator(Operator),
-    Usb(Uuid),
-}
-
-/// Regra de encaminhamento (ADR-0005), pura para se testar sem base de dados.
-pub fn decide(
-    requested: &str,
-    operator: Option<Operator>,
-    operator_configured: bool,
-    usb_device: Option<Uuid>,
-) -> Result<Decision, String> {
-    let (want_operator, want_usb) = match requested {
-        "auto" => (true, true),
-        "operator" => (true, false),
-        "usb" => (false, true),
-        _ => return Err("route tem de ser auto, usb ou operator".into()),
-    };
-    if want_operator && operator_configured {
-        if let Some(op) = operator {
-            return Ok(Decision::Operator(op));
-        }
-    }
-    if want_usb {
-        if let Some(d) = usb_device {
-            return Ok(Decision::Usb(d));
-        }
-    }
-    let op_reason = match operator {
-        Some(op) => format!("a ligação à {} não está contratada", op.label()),
-        None => "o número não corresponde a nenhum operador conhecido".into(),
-    };
-    let usb_reason = "não há dispositivo USB seleccionado, capaz e ligado";
-    Err(match requested {
-        "operator" => format!("sem rota: {op_reason}"),
-        "usb" => format!("sem rota: {usb_reason}"),
-        _ => format!("sem rota: {op_reason} e {usb_reason}"),
-    })
-}
-
-/// Mensagem pronta a gravar: codificada e encaminhada.
-pub(crate) struct Planned {
-    to: String,
-    body: String,
-    encoding: &'static str,
-    segments: i32,
-    route: &'static str,
-    operator: Option<Operator>,
-    device_id: Option<Uuid>,
-}
-
-/// Valida o corpo e decide a rota — SEM gastar quota. Um pedido que vai ser
-/// recusado não pode consumir o limite de quem o fez.
-pub(crate) async fn plan(
-    state: &AppState,
-    org_id: Uuid,
-    to_e164: &str,
-    body: &str,
-    requested_route: &str,
-) -> Result<Planned, ApiError> {
-    let encoded = sms_codec::encode(body).map_err(|e| match e {
-        CodecError::InvalidNumber => ApiError::BadRequest(e.to_string()),
-        _ => ApiError::Unprocessable(e.to_string()),
-    })?;
-    let operator = operator_for(to_e164);
-    let configured = operator.is_some_and(|op| operator_link(state, op).is_some());
-    let usb_device: Option<Uuid> = sqlx::query_scalar(
-        "SELECT d.id FROM sms_org_route r
-         JOIN sms_device d ON d.id = r.device_id AND d.capable
-         JOIN sms_gateway g ON g.id = d.gateway_id AND g.revoked_at IS NULL
-         WHERE r.org_id = $1 AND d.last_seen_at > now() - make_interval(secs => $2)",
-    )
-    .bind(org_id)
-    .bind(ONLINE_WINDOW_SECS as f64)
-    .fetch_optional(&state.db)
-    .await?;
-    let requested = requested_route.trim();
-    let decision = decide(requested, operator, configured, usb_device).map_err(|reason| {
-        if matches!(requested, "auto" | "usb" | "operator") {
-            ApiError::Unprocessable(reason)
-        } else {
-            ApiError::BadRequest(reason)
-        }
-    })?;
-    let (route, device_id) = match decision {
-        Decision::Operator(_) => ("operator", None),
-        Decision::Usb(d) => ("usb", Some(d)),
-    };
-    Ok(Planned {
-        to: to_e164.to_string(),
-        body: body.to_string(),
-        encoding: encoded.encoding.as_str(),
-        segments: encoded.parts.len() as i32,
-        route,
-        operator,
-        device_id,
-    })
-}
-
-/// Quem, porquê e com que chave uma mensagem planeada entra na fila.
-pub(crate) struct Origin {
-    pub org_id: Uuid,
-    pub created_by: Option<Uuid>,
-    pub purpose: Purpose,
-    pub recipient_user_id: Option<Uuid>,
-    pub meeting_id: Option<Uuid>,
-    pub idempotency_key: Option<String>,
-}
-
-/// Grava na fila. `None` quando a chave de idempotência já existia (a mensagem
-/// que ganhou lê-se com `find_by_idempotency_key`).
-pub(crate) async fn insert(
-    state: &AppState,
-    origin: &Origin,
-    p: &Planned,
-) -> Result<Option<SmsMessage>, ApiError> {
-    let new = NewSms {
-        org_id: origin.org_id,
-        created_by: origin.created_by,
-        to: p.to.clone(),
-        body: p.body.clone(),
-        encoding: p.encoding,
-        segments: p.segments,
-        route: p.route,
-        operator: p.operator.map(Operator::as_str),
-        device_id: p.device_id,
-        idempotency_key: origin.idempotency_key.clone(),
-        purpose: origin.purpose.as_str(),
-        recipient_user_id: origin.recipient_user_id,
-        meeting_id: origin.meeting_id,
-    };
-    Ok(messages(state).messages.enqueue(&new).await?)
-}
-
 /// `POST /api/orgs/{org_id}/sms/messages` — dois modos:
 ///
 /// - `{to, body}`: número escrito, **só admin**.
@@ -775,197 +503,16 @@ pub async fn send_message(
     Json(req): Json<SendReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     let role = caller_role(&state, org_id, auth.user_id).await?;
-    let target = parse_target(req.to.as_deref(), req.user_id)?;
-    if req.body.trim().is_empty() {
-        return Err(ApiError::Unprocessable("a mensagem está vazia".into()));
-    }
-    let policy: String =
-        sqlx::query_scalar("SELECT sms_send_policy FROM organizations WHERE id = $1")
-            .bind(org_id)
-            .fetch_one(&state.db)
-            .await?;
-    if !may_send(&target, role, SendPolicy::parse(&policy)) {
-        return Err(ApiError::Forbidden);
-    }
-
-    let idempotency_key = headers
-        .get("idempotency-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|k| !k.is_empty());
-    if idempotency_key.is_some_and(|k| k.len() > 128) {
-        return Err(ApiError::BadRequest(
-            "Idempotency-Key com mais de 128 caracteres".into(),
-        ));
-    }
-    let view = |m: SmsMessage| match role {
-        Role::Admin => message_dto(m),
-        Role::Member => message_dto(m.for_member()),
+    let caller = Caller::verified(auth.user_id, org_id);
+    let key = headers.get("idempotency-key");
+    let key = key.and_then(|v| v.to_str().ok()).map(str::trim);
+    let key = key.filter(|k| !k.is_empty()).map(str::to_string);
+    let sending = sending(&state);
+    let message = match role {
+        Role::Admin => sending.send_as_administrator(&caller, req, key).await?,
+        Role::Member => sending.send_as_member(&caller, req, key).await?,
     };
-    // Uma repetição com a mesma chave devolve a mesma mensagem e não gasta quota.
-    // A chave é da org: um membro que acerte na chave de OUTRA pessoa não lê a
-    // mensagem dela.
-    if let Some(key) = idempotency_key {
-        if let Some(m) = find_by_idempotency_key(&state, org_id, key).await? {
-            if role == Role::Member && m.created_by != Some(auth.user_id) {
-                return Err(ApiError::Conflict(
-                    "sms.idempotency_key_in_use: a chave já foi usada por outra pessoa".into(),
-                ));
-            }
-            return Ok((StatusCode::ACCEPTED, Json(view(m))));
-        }
-    }
-
-    let (to, body, purpose, recipient_user_id) = match &target {
-        Target::Number(raw) => (
-            normalize_msisdn(raw)?,
-            req.body.clone(),
-            Purpose::Direct,
-            None,
-        ),
-        Target::Contact(user_id) => {
-            let recipient = crate::org::sms_recipients(&state, org_id, &[*user_id])
-                .await?
-                .into_iter()
-                .next()
-                // Outra org, arquivado ou inexistente: não se confirma qual.
-                .ok_or(ApiError::NotFound)?;
-            let phone = recipient_phone(&recipient, Purpose::Contact)
-                .map_err(Refusal::into_api_error)?
-                .to_string();
-            let sender: String = sqlx::query_scalar("SELECT username FROM users WHERE id = $1")
-                .bind(auth.user_id)
-                .fetch_one(&state.db)
-                .await?;
-            (
-                phone,
-                contact_body(&sender, &req.body),
-                Purpose::Contact,
-                Some(*user_id),
-            )
-        }
-    };
-    let planned = plan(&state, org_id, &to, &body, &req.route).await?;
-
-    if !state
-        .sms_user_limiter
-        .check(&format!("{org_id}:{}", auth.user_id))
-        || !state.sms_send_limiter.check(&org_id.to_string())
-    {
-        return Err(ApiError::TooManyRequests);
-    }
-
-    let origin = Origin {
-        org_id,
-        created_by: Some(auth.user_id),
-        purpose,
-        recipient_user_id,
-        meeting_id: None,
-        idempotency_key: idempotency_key.map(str::to_string),
-    };
-    let message = match insert(&state, &origin, &planned).await? {
-        Some(m) => m,
-        // Corrida entre dois pedidos com a mesma chave: ganhou o outro.
-        None => find_by_idempotency_key(&state, org_id, idempotency_key.unwrap_or_default())
-            .await?
-            .ok_or_else(|| ApiError::internal("mensagem idempotente desaparecida"))?,
-    };
-    // O alvo é o id: o número de telefone é dado pessoal e a auditoria é imutável.
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        if purpose == Purpose::Contact {
-            "sms.contact_queued"
-        } else {
-            "sms.queued"
-        },
-        &message.id.to_string(),
-    )
-    .await;
-    Ok((StatusCode::ACCEPTED, Json(view(message))))
-}
-
-/// A mesma fila, com a forma da porta `SmsGateways` da telefonia (ADR-0009) e
-/// usada pelo SMS com PIN da frente D (ADR-0010). Constrói-se sobre `plan` e
-/// `insert` — as MESMAS regras de codificação, encaminhamento e idempotência
-/// que a consola usa em `send_message`; não há aqui um segundo caminho para a
-/// fila. Quem chama já decidiu a autorização e já normalizou o número em E.164.
-pub(crate) async fn enqueue(
-    state: &AppState,
-    org_id: Uuid,
-    actor_id: Uuid,
-    to_e164: &str,
-    body: &str,
-    route: &str,
-    idempotency_key: Option<&str>,
-) -> Result<delonix_meet_domain::telephony::ports::SmsQueued, ApiError> {
-    if idempotency_key.is_some_and(|k| k.len() > 128) {
-        return Err(ApiError::BadRequest(
-            "Idempotency-Key com mais de 128 caracteres".into(),
-        ));
-    }
-    if body.trim().is_empty() {
-        return Err(ApiError::Unprocessable("a mensagem está vazia".into()));
-    }
-    // Repetir com a mesma chave devolve a mesma mensagem e não gasta quota.
-    if let Some(key) = idempotency_key {
-        if let Some(m) = find_by_idempotency_key(state, org_id, key).await? {
-            return Ok(queued(&m));
-        }
-    }
-    let to = normalize_msisdn(to_e164)?;
-    let planned = plan(state, org_id, &to, body, route).await?;
-    if !state
-        .sms_user_limiter
-        .check(&format!("{org_id}:{actor_id}"))
-        || !state.sms_send_limiter.check(&org_id.to_string())
-    {
-        return Err(ApiError::TooManyRequests);
-    }
-    let origin = Origin {
-        org_id,
-        created_by: Some(actor_id),
-        purpose: Purpose::Direct,
-        recipient_user_id: None,
-        meeting_id: None,
-        idempotency_key: idempotency_key.map(str::to_string),
-    };
-    let message = match insert(state, &origin, &planned).await? {
-        Some(m) => m,
-        // Corrida entre dois pedidos com a mesma chave: ganhou o outro.
-        None => find_by_idempotency_key(state, org_id, idempotency_key.unwrap_or_default())
-            .await?
-            .ok_or_else(|| ApiError::internal("mensagem idempotente desaparecida"))?,
-    };
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        actor_id,
-        "sms.queued",
-        &message.id.to_string(),
-    )
-    .await;
-    Ok(queued(&message))
-}
-
-fn queued(m: &SmsMessage) -> delonix_meet_domain::telephony::ports::SmsQueued {
-    delonix_meet_domain::telephony::ports::SmsQueued {
-        message_id: m.id,
-        status: m.status.clone(),
-        route: m.route.clone(),
-    }
-}
-
-pub(crate) async fn find_by_idempotency_key(
-    state: &AppState,
-    org_id: Uuid,
-    key: &str,
-) -> Result<Option<SmsMessage>, ApiError> {
-    Ok(messages(state)
-        .messages
-        .by_idempotency_key(org_id, key)
-        .await?)
+    Ok((StatusCode::ACCEPTED, Json(message)))
 }
 
 // ============================================================
@@ -1277,18 +824,33 @@ pub async fn agent_put_devices(
     }))
 }
 
+/// Um PDU pronto para `AT+CMGS=<tpdu_len>` seguido de `<hex>` e Ctrl-Z.
+#[derive(Serialize, utoipa::ToSchema)]
+pub struct AtPdu {
+    hex: String,
+    /// Octetos do TPDU, SEM o octeto do SMSC — é o número que o `AT+CMGS` pede.
+    tpdu_len: usize,
+}
+
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct ClaimedMessage {
     id: Uuid,
     device_key: String,
     to: String,
     body: String,
-    pdus: Vec<sms_codec::AtPdu>,
+    pdus: Vec<AtPdu>,
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct ClaimResp {
     messages: Vec<ClaimedMessage>,
+}
+
+fn pdu_dto(p: sms_codec::AtPdu) -> AtPdu {
+    AtPdu {
+        hex: p.hex,
+        tpdu_len: p.tpdu_len,
+    }
 }
 
 /// Referência de concatenação: estável por mensagem, para as partes baterem.
@@ -1356,7 +918,7 @@ pub async fn agent_claim(
             device_key,
             to,
             body,
-            pdus,
+            pdus: pdus.into_iter().map(pdu_dto).collect(),
         });
     }
     Ok(Json(ClaimResp { messages }))
@@ -1576,159 +1138,7 @@ async fn fail_stale(state: &AppState) -> Result<(), ApiError> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn numbering_plan_maps_prefixes_to_operators() {
-        assert_eq!(operator_for("+244923000000"), Some(Operator::Unitel));
-        assert_eq!(operator_for("+244941000000"), Some(Operator::Unitel));
-        assert_eq!(operator_for("+244912000000"), Some(Operator::Movicel));
-        assert_eq!(operator_for("+244991000000"), Some(Operator::Movicel));
-        assert_eq!(operator_for("+244951000000"), Some(Operator::Africell));
-        assert_eq!(operator_for("+244971000000"), None);
-        assert_eq!(operator_for("+351912000000"), None);
-    }
-
-    #[test]
-    fn every_operator_round_trips_through_its_name() {
-        for (op, _, _) in NUMBERING_PLAN {
-            assert_eq!(Operator::parse(op.as_str()), Some(op));
-        }
-    }
-
-    #[test]
-    fn auto_prefers_a_configured_operator_then_usb() {
-        let dev = Uuid::new_v4();
-        let unitel = Some(Operator::Unitel);
-        assert_eq!(
-            decide("auto", unitel, true, Some(dev)),
-            Ok(Decision::Operator(Operator::Unitel))
-        );
-        assert_eq!(
-            decide("auto", unitel, false, Some(dev)),
-            Ok(Decision::Usb(dev))
-        );
-        assert_eq!(
-            decide("auto", None, true, Some(dev)),
-            Ok(Decision::Usb(dev))
-        );
-    }
-
-    #[test]
-    fn explicit_route_is_never_silently_swapped() {
-        let dev = Uuid::new_v4();
-        let unitel = Some(Operator::Unitel);
-        assert_eq!(
-            decide("usb", unitel, true, Some(dev)),
-            Ok(Decision::Usb(dev))
-        );
-        let err = decide("operator", unitel, false, Some(dev)).unwrap_err();
-        assert!(
-            err.contains("Unitel") && err.contains("não está contratada"),
-            "{err}"
-        );
-        let err = decide("usb", unitel, true, None).unwrap_err();
-        assert!(err.contains("USB"), "{err}");
-    }
-
     // ---------- contactos (metade negativa primeiro) ----------
-
-    #[test]
-    fn contact_mode_never_accepts_a_number_from_the_client() {
-        let u = Uuid::new_v4();
-        // Os dois juntos: recusado, não «ganha o user_id» nem «ganha o to».
-        assert!(matches!(
-            parse_target(Some("923000000"), Some(u)),
-            Err(ApiError::BadRequest(m)) if m.starts_with("sms.target_ambiguous")
-        ));
-        assert!(matches!(
-            parse_target(None, None),
-            Err(ApiError::BadRequest(m)) if m.starts_with("sms.target_missing")
-        ));
-        assert_eq!(
-            parse_target(Some("  "), Some(u)).unwrap(),
-            Target::Contact(u)
-        );
-        assert_eq!(parse_target(None, Some(u)).unwrap(), Target::Contact(u));
-        assert_eq!(
-            parse_target(Some("923000000"), None).unwrap(),
-            Target::Number("923000000".into())
-        );
-    }
-
-    #[test]
-    fn member_without_permission_is_refused() {
-        let contact = Target::Contact(Uuid::new_v4());
-        let number = Target::Number("923000000".into());
-        // Política por omissão: só admins.
-        assert!(!may_send(&contact, Role::Member, SendPolicy::Admins));
-        // O número escrito à mão é SEMPRE de admin, mesmo com `members`.
-        assert!(!may_send(&number, Role::Member, SendPolicy::Members));
-        // Controlo positivo.
-        assert!(may_send(&contact, Role::Member, SendPolicy::Members));
-        assert!(may_send(&number, Role::Admin, SendPolicy::Admins));
-        assert!(may_send(&contact, Role::Admin, SendPolicy::Admins));
-    }
-
-    fn recipient(
-        phone: Option<&str>,
-        contact_out: bool,
-        meeting_out: bool,
-    ) -> crate::org::SmsRecipient {
-        crate::org::SmsRecipient {
-            user_id: Uuid::new_v4(),
-            phone_e164: phone.map(str::to_string),
-            sms_contact_opt_out: contact_out,
-            sms_meeting_opt_out: meeting_out,
-        }
-    }
-
-    #[test]
-    fn opt_out_is_respected_per_purpose() {
-        let out_contacts = recipient(Some("+244923000000"), true, false);
-        assert_eq!(
-            recipient_phone(&out_contacts, Purpose::Contact),
-            Err(Refusal::OptedOut)
-        );
-        assert_eq!(
-            recipient_phone(&out_contacts, Purpose::MeetingReminder),
-            Ok("+244923000000")
-        );
-        let out_meetings = recipient(Some("+244923000000"), false, true);
-        assert_eq!(
-            recipient_phone(&out_meetings, Purpose::MeetingInvite),
-            Err(Refusal::OptedOut)
-        );
-        assert_eq!(
-            recipient_phone(&out_meetings, Purpose::Contact),
-            Ok("+244923000000")
-        );
-        // Quem desligou E não tem número diz «desligou», não «sem número».
-        assert_eq!(
-            recipient_phone(&recipient(None, true, true), Purpose::Contact),
-            Err(Refusal::OptedOut)
-        );
-        assert_eq!(
-            recipient_phone(&recipient(None, false, false), Purpose::Contact),
-            Err(Refusal::NoPhone)
-        );
-    }
-
-    #[test]
-    fn refusals_carry_stable_codes_and_statuses() {
-        let e = Refusal::OptedOut.into_api_error();
-        assert!(matches!(&e, ApiError::Conflict(m) if m.starts_with("sms.recipient_opted_out:")));
-        let e = Refusal::NoPhone.into_api_error();
-        assert!(
-            matches!(&e, ApiError::Unprocessable(m) if m.starts_with("sms.recipient_no_phone:"))
-        );
-    }
-
-    #[test]
-    fn contact_body_names_the_sender() {
-        assert_eq!(contact_body(" ana ", " ola "), "ana (Delonix Meet): ola");
-        let long = "x".repeat(100);
-        assert!(contact_body(&long, "b").starts_with(&"x".repeat(40)));
-        assert!(!contact_body(&long, "b").starts_with(&"x".repeat(41)));
-    }
 
     #[test]
     fn per_user_limit_does_not_spill_to_colleagues() {
@@ -1749,13 +1159,6 @@ mod tests {
             lim.check(&format!("{org}:{rui}")),
             "o colega não paga pela Ana"
         );
-    }
-
-    #[test]
-    fn no_route_explains_both_halves() {
-        let err = decide("auto", Some(Operator::Africell), false, None).unwrap_err();
-        assert!(err.contains("Africell") && err.contains("USB"), "{err}");
-        assert!(decide("carrier-pigeon", None, false, None).is_err());
     }
 }
 

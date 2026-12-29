@@ -24,7 +24,10 @@ use delonix_meet_domain::identity::registration::{upgrade_to_company, OrgKind, U
 use delonix_meet_domain::organization::member::{Member, MemberRepository, NewMember};
 use delonix_meet_domain::organization::profile;
 use delonix_meet_domain::organization::stats::{Overview, Period, Quality, StatsRepository};
-use delonix_meet_domain::telephony::sms_contacts::{MemberPhone, PhoneWrite};
+use delonix_meet_domain::telephony::{
+    sms_contacts::{MemberPhone, PhoneWrite},
+    sms_sending::SmsRecipient,
+};
 use delonix_meet_facade::domain_proof::{DomainProof, DomainVerificationStatus};
 pub use delonix_meet_facade::member::Employee;
 use delonix_meet_facade::member::{AddEmployeeReq, AddEmployeeResp, Members, UpdateEmployeeReq};
@@ -1058,16 +1061,6 @@ pub async fn primary_domain(state: &AppState, user_id: Uuid) -> String {
 
 // ---------- telefone dos membros e destinatários de SMS ----------
 
-/// Destinatário de SMS resolvido no servidor. Só existe para membros ACTIVOS da
-/// org (S3): um arquivado deixa de ser contacto no mesmo instante.
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct SmsRecipient {
-    pub user_id: Uuid,
-    pub phone_e164: Option<String>,
-    pub sms_contact_opt_out: bool,
-    pub sms_meeting_opt_out: bool,
-}
-
 /// Os membros activos de `org_id` entre `user_ids`, com número e consentimento.
 /// Quem não estiver na resposta não é membro activo desta org.
 pub(crate) async fn sms_recipients(
@@ -1075,7 +1068,7 @@ pub(crate) async fn sms_recipients(
     org_id: Uuid,
     user_ids: &[Uuid],
 ) -> Result<Vec<SmsRecipient>, ApiError> {
-    Ok(sqlx::query_as::<_, SmsRecipient>(
+    let rows: Vec<(Uuid, Option<String>, bool, bool)> = sqlx::query_as(
         "SELECT m.user_id, m.phone_e164, u.sms_contact_opt_out, u.sms_meeting_opt_out
          FROM org_members m JOIN users u ON u.id = m.user_id
          WHERE m.org_id = $1 AND m.user_id = ANY($2) AND m.archived_at IS NULL",
@@ -1083,7 +1076,14 @@ pub(crate) async fn sms_recipients(
     .bind(org_id)
     .bind(user_ids)
     .fetch_all(&state.db)
-    .await?)
+    .await?;
+    let recipient = |(user_id, phone_e164, contact, meeting)| SmsRecipient {
+        user_id,
+        phone_e164,
+        sms_contact_opt_out: contact,
+        sms_meeting_opt_out: meeting,
+    };
+    Ok(rows.into_iter().map(recipient).collect())
 }
 
 /// Grava o telefone de um membro activo. `false` se não for membro activo.

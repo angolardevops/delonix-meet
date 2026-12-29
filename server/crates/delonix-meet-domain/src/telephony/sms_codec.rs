@@ -11,7 +11,8 @@
 //! 3. **PDU SMS-SUBMIT (3GPP TS 23.040)** para o modem por AT (`AT+CMGS` em modo
 //!    PDU). O agente USB recebe os PDUs feitos e não reimplementa nada disto.
 //!
-//! O PDU SMPP (operadores) vive em `sms_smpp.rs` e usa as partes daqui.
+//! O PDU SMPP (operadores) vive no servidor, em `sms_smpp.rs`, e usa as partes
+//! daqui.
 
 /// Máximo de partes aceite numa mensagem. Seis partes GSM são 918 caracteres;
 /// acima disto é quase sempre um erro de quem chama, e cada parte custa.
@@ -181,7 +182,7 @@ pub fn e164_digits(to: &str) -> Result<String, CodecError> {
 }
 
 /// Um PDU pronto para `AT+CMGS=<tpdu_len>` seguido de `<hex>` e Ctrl-Z.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, utoipa::ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AtPdu {
     pub hex: String,
     /// Octetos do TPDU, SEM o octeto do SMSC — é o número que o `AT+CMGS` pede.
