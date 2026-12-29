@@ -16,7 +16,7 @@ use delonix_meet_domain::telephony::{
     number::mask,
     ports::{
         gateway_name, AfterAnswer, CallEvent, CallEventSink, CallOriginator, DialLeg,
-        OriginateRequest, SipControl, SmsGateways, SmsQueued, SmsSendRequest,
+        OriginateRequest, PortError, SipControl, SmsGateways, SmsQueued, SmsSendRequest,
     },
     routing::{Numbering, RoutingRepository, Trunk},
 };
