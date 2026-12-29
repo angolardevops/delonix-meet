@@ -1741,7 +1741,7 @@ async fn insert_processing(
         .bind(room_id)
         .bind(session.by_user)
         .bind(recording_filename(&info.code))
-        .bind(crate::recordings::kind_from_room_format(&info.format))
+        .bind(delonix_meet_domain::content::recording_upload::kind_from_room_format(&info.format))
         .bind(serde_json::to_string(manifest).unwrap_or_else(|_| "null".into()))
         .bind(delonix_meet_core::crypto::random_hex(24))
         .bind(compose_rules::LEASE.as_secs() as f64)
@@ -2407,7 +2407,7 @@ async fn finalize_inner(
             tracing::warn!(%room_id, error = ?e, "não foi possível verificar a quota; a gravação segue");
         }
     }
-    let kind = crate::recordings::kind_from_room_format(&info.format);
+    let kind = delonix_meet_domain::content::recording_upload::kind_from_room_format(&info.format);
 
     // A linha normalmente já existe (`insert_processing`, chamado por
     // `finalize` antes de compor — a biblioteca mostra-a "a compor" em vez de
@@ -2514,21 +2514,18 @@ async fn finalize_inner(
     .execute(&mut *tx)
     .await?;
     tracing::info!(%room_id, %rec_id, size, "server recording pronta na biblioteca");
-    let fila = crate::recordings::enqueue_recording_ready(
-        orgs,
-        &mut tx,
-        crate::recordings::ReadyRecording {
-            id: rec_id,
-            uploader: manifest.by_user,
-            filename: &filename,
-            size,
-            room_code: &info.code,
-            kind,
-            media: &media,
-            source: "server",
-        },
-    )
-    .await?;
+    let ready = delonix_meet_domain::content::recording_upload::Ready {
+        id: rec_id,
+        filename: &filename,
+        size_bytes: size,
+        room_code: &info.code,
+        kind,
+        media: &media,
+        source: "server",
+    };
+    let fila =
+        delonix_meet_store::integration::webhooks::enqueue_all(&mut tx, &orgs, &ready.event())
+            .await?;
     tx.commit().await?;
 
     // DEPOIS do commit, e por esta ordem: a notificação e o envio só fazem

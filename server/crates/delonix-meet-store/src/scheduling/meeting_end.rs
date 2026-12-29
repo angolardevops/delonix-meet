@@ -14,7 +14,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use super::minutes::enqueue_mom_summary;
-use crate::integration::webhooks::enqueue;
+use crate::integration::webhooks::enqueue_all;
 
 #[derive(sqlx::FromRow)]
 struct SubjectRow {
@@ -43,12 +43,7 @@ pub async fn announce(
     meeting: &Subject,
     audience: &Audience,
 ) -> Result<Vec<Attempt>, sqlx::Error> {
-    let event = audience.event(moment, meeting);
-    let mut queued = Vec::new();
-    for org_id in &audience.orgs {
-        queued.extend(enqueue(&mut *conn, *org_id, &event).await?);
-    }
-    Ok(queued)
+    enqueue_all(conn, &audience.orgs, &audience.event(moment, meeting)).await
 }
 
 pub struct PgEndedMeetings {

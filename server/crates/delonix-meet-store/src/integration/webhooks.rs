@@ -317,6 +317,19 @@ pub async fn enqueue(
     Ok(queued)
 }
 
+/// O mesmo aviso a várias organizações, na transacção de quem chama.
+pub async fn enqueue_all(
+    conn: &mut PgConnection,
+    orgs: &[Uuid],
+    event: &Event,
+) -> Result<Vec<Attempt>, sqlx::Error> {
+    let mut queued = Vec::new();
+    for org_id in orgs {
+        queued.extend(enqueue(&mut *conn, *org_id, event).await?);
+    }
+    Ok(queued)
+}
+
 /// Varredor do registo de entregas: dá por falhadas as `pending` abandonadas
 /// (o processo morreu a meio) e apaga as mais velhas do que a retenção.
 /// Devolve `(abandonadas, apagadas)`.
