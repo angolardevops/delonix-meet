@@ -39,9 +39,22 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, voice::check_media_secret, AppState};
+use crate::{
+    auth::AuthUser, error::ApiError, seiva_ports::AuditTrail, sessions::to_domain,
+    voice::check_media_secret, AppState,
+};
+use delonix_meet_application::extension_access::ExtensionAccessService;
 use delonix_meet_core::DomainError;
-use delonix_meet_domain::telephony::extension_pin as rules;
+use delonix_meet_domain::telephony::{
+    extension_access::{ExtensionSecrets, TicketToken},
+    extension_pin as rules,
+    extension_provisioning::TICKET_BYTES,
+};
+use delonix_meet_facade::{
+    extension_access::{ExtensionAccess, GeneratedPin, MyExtension, MyExtensionAccess, SetPinReq},
+    Caller,
+};
+use delonix_meet_store::telephony::extension_access::PgExtensionAccess;
 
 // ---------- Gerar, validar e guardar ----------
 
@@ -59,91 +72,53 @@ fn generate_pin(extension: &str) -> String {
     }
 }
 
-/// As recusas, para um PIN escolhido por uma pessoa.
-fn check_chosen_pin(pin: &str, extension: &str) -> Result<(), ApiError> {
-    match rules::pin_refusal(pin, extension) {
-        None => Ok(()),
-        Some(r) => Err(DomainError::invalid(r.code(), r.message()).into()),
+pub(crate) struct Secrets;
+
+impl ExtensionSecrets for Secrets {
+    fn new_pin(&self, extension: &str) -> String {
+        generate_pin(extension)
+    }
+
+    fn hash_pin(&self, pin: &str) -> Result<String, DomainError> {
+        crate::auth::hash_password(pin).map_err(to_domain)
+    }
+
+    fn new_ticket(&self) -> TicketToken {
+        let plain = crate::crypto::random_hex(TICKET_BYTES);
+        let hash = crate::crypto::sha256_hex(&plain);
+        TicketToken { plain, hash }
     }
 }
 
-/// Guarda o hash do PIN e levanta qualquer bloqueio: um PIN novo começa do zero.
-async fn store_pin(state: &AppState, id: Uuid, pin: &str) -> Result<(), ApiError> {
-    let hash = crate::auth::hash_password(pin)?;
-    sqlx::query(
-        "UPDATE voice_extensions
-            SET pin_hash = $2, pin_set_at = now(), pin_failed_attempts = 0, pin_locked_until = NULL
-          WHERE id = $1",
-    )
-    .bind(id)
-    .bind(hash)
-    .execute(&state.db)
-    .await?;
-    Ok(())
+pub(crate) type AccessService = ExtensionAccessService<PgExtensionAccess, Secrets, AuditTrail>;
+
+pub(crate) fn service(state: &AppState) -> AccessService {
+    AccessService {
+        extensions: PgExtensionAccess {
+            db: state.db.clone(),
+        },
+        secrets: Secrets,
+        targets: crate::extension_provisioning::targets(&state.config),
+        meeting_access_number: state.config.voice_meeting_access_number.clone(),
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
-// ---------- Tipos ----------
-
-/// O ramal de quem pede, visto pela própria pessoa.
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct MyExtension {
-    pub id: Uuid,
-    #[schema(example = "1004")]
-    pub extension: String,
-    pub label: String,
-    pub active: bool,
-    /// `unset` (por definir), `set` (definido) ou `locked` (bloqueado).
-    #[schema(example = "set")]
-    pub pin_state: String,
-    /// Número curto que o ramal marca para entrar numa reunião.
-    #[sqlx(default)]
-    pub meeting_access_number: String,
+/// Só um membro activo da organização passa daqui (`org.member`).
+pub(crate) async fn member(state: &AppState, org: Uuid, user: Uuid) -> Result<Caller, ApiError> {
+    crate::org::require_member_pub(state, org, user).await?;
+    Ok(Caller::verified(user, org))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct SetPinReq {
-    /// Seis dígitos. Recusados: todos iguais, sequências, e o que contém o
-    /// número do ramal.
-    #[schema(example = "482913")]
-    pub pin: String,
-}
-
-/// Um PIN acabado de gerar. Sai UMA vez: só o hash fica guardado.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct GeneratedPin {
-    #[schema(example = "482913")]
-    pub pin: String,
-    /// O ramal a que o PIN pertence.
-    #[schema(example = "1004")]
-    pub extension: String,
+/// Só um administrador da organização passa daqui (`org.administer`).
+pub(crate) async fn admin(state: &AppState, org: Uuid, user: Uuid) -> Result<Caller, ApiError> {
+    crate::org::require_admin_pub(state, org, user).await?;
+    Ok(Caller::verified(user, org))
 }
 
 // ============================================================
 //  A própria pessoa — o seu ramal e o seu PIN
 // ============================================================
-
-async fn own_extension(
-    state: &AppState,
-    org_id: Uuid,
-    user_id: Uuid,
-) -> Result<MyExtension, ApiError> {
-    crate::org::require_member_pub(state, org_id, user_id).await?;
-    let mut ext: MyExtension = sqlx::query_as(
-        "SELECT e.id, e.extension, e.label, e.active,
-                CASE WHEN e.pin_hash IS NULL THEN 'unset'
-                     WHEN e.pin_locked_until > now() THEN 'locked'
-                     ELSE 'set' END AS pin_state
-           FROM voice_extensions e
-          WHERE e.org_id = $1 AND e.member_id = $2",
-    )
-    .bind(org_id)
-    .bind(user_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| DomainError::not_found("ramais.no_extension"))?;
-    ext.meeting_access_number = state.config.voice_meeting_access_number.clone();
-    Ok(ext)
-}
 
 /// O ramal de quem pede nesta organização (qualquer membro activo).
 #[utoipa::path(
@@ -161,7 +136,8 @@ pub async fn my_extension(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<MyExtension>, ApiError> {
-    own_extension(&state, org_id, auth.user_id).await.map(Json)
+    let caller = member(&state, org_id, auth.user_id).await?;
+    Ok(Json(service(&state).mine(&caller).await?))
 }
 
 /// A pessoa escolhe o PIN do seu ramal. Substitui o anterior e levanta o
@@ -184,17 +160,8 @@ pub async fn set_my_pin(
     Path(org_id): Path<Uuid>,
     Json(req): Json<SetPinReq>,
 ) -> Result<StatusCode, ApiError> {
-    let ext = own_extension(&state, org_id, auth.user_id).await?;
-    check_chosen_pin(&req.pin, &ext.extension)?;
-    store_pin(&state, ext.id, &req.pin).await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "ramal.pin_alterado",
-        &ext.extension,
-    )
-    .await;
+    let caller = member(&state, org_id, auth.user_id).await?;
+    service(&state).set_my_pin(&caller, req).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -216,56 +183,13 @@ pub async fn regenerate_my_pin(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<GeneratedPin>, ApiError> {
-    let ext = own_extension(&state, org_id, auth.user_id).await?;
-    let pin = generate_pin(&ext.extension);
-    store_pin(&state, ext.id, &pin).await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "ramal.pin_gerado",
-        &ext.extension,
-    )
-    .await;
-    Ok(Json(GeneratedPin {
-        pin,
-        extension: ext.extension,
-    }))
+    let caller = member(&state, org_id, auth.user_id).await?;
+    Ok(Json(service(&state).regenerate_my_pin(&caller).await?))
 }
 
 // ============================================================
 //  O administrador
 // ============================================================
-
-/// `(número, é da empresa)` de um ramal desta organização.
-async fn admin_target(
-    state: &AppState,
-    org_id: Uuid,
-    admin: Uuid,
-    id: Uuid,
-) -> Result<(String, bool), ApiError> {
-    crate::org::require_admin_pub(state, org_id, admin).await?;
-    sqlx::query_as(
-        "SELECT extension, member_id IS NULL FROM voice_extensions WHERE id = $1 AND org_id = $2",
-    )
-    .bind(id)
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)
-}
-
-/// O PIN de um ramal de pessoa não se define nem se vê por terceiros.
-fn company_only(is_company: bool) -> Result<(), ApiError> {
-    if is_company {
-        return Ok(());
-    }
-    Err(DomainError::conflict(
-        "ramais.pin_belongs_to_member",
-        "o PIN de um ramal de pessoa é dela: limpa-o, e ela gera um novo na sua área",
-    )
-    .into())
-}
 
 /// O administrador escolhe o PIN de um ramal da EMPRESA.
 #[utoipa::path(
@@ -288,18 +212,8 @@ pub async fn set_extension_pin(
     Path((org_id, id)): Path<(Uuid, Uuid)>,
     Json(req): Json<SetPinReq>,
 ) -> Result<StatusCode, ApiError> {
-    let (extension, is_company) = admin_target(&state, org_id, auth.user_id, id).await?;
-    company_only(is_company)?;
-    check_chosen_pin(&req.pin, &extension)?;
-    store_pin(&state, id, &req.pin).await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "ramal.pin_alterado",
-        &extension,
-    )
-    .await;
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    service(&state).set_pin(&caller, id, req).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -322,19 +236,8 @@ pub async fn regenerate_extension_pin(
     auth: AuthUser,
     Path((org_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<GeneratedPin>, ApiError> {
-    let (extension, is_company) = admin_target(&state, org_id, auth.user_id, id).await?;
-    company_only(is_company)?;
-    let pin = generate_pin(&extension);
-    store_pin(&state, id, &pin).await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "ramal.pin_gerado",
-        &extension,
-    )
-    .await;
-    Ok(Json(GeneratedPin { pin, extension }))
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(service(&state).regenerate_pin(&caller, id).await?))
 }
 
 /// Limpa o PIN de um ramal (admin): fica «por definir» e o bloqueio é
@@ -356,24 +259,8 @@ pub async fn clear_extension_pin(
     auth: AuthUser,
     Path((org_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
-    let (extension, _) = admin_target(&state, org_id, auth.user_id, id).await?;
-    sqlx::query(
-        "UPDATE voice_extensions
-            SET pin_hash = NULL, pin_set_at = NULL, pin_failed_attempts = 0, pin_locked_until = NULL
-          WHERE id = $1 AND org_id = $2",
-    )
-    .bind(id)
-    .bind(org_id)
-    .execute(&state.db)
-    .await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "ramal.pin_limpo",
-        &extension,
-    )
-    .await;
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    service(&state).clear_pin(&caller, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1030,13 +917,5 @@ mod tests {
         // 500 sorteios em 10⁶: mais de um punhado de repetições é um gerador
         // partido, não azar.
         assert!(seen.len() > 490, "só {} PIN distintos em 500", seen.len());
-    }
-
-    #[test]
-    fn um_pin_escolhido_passa_pelas_mesmas_recusas() {
-        assert!(check_chosen_pin("482913", "1234").is_ok());
-        for bad in ["111111", "123456", "654321", "001234", "12345", "abcdef"] {
-            assert!(check_chosen_pin(bad, "1234").is_err(), "{bad}");
-        }
     }
 }

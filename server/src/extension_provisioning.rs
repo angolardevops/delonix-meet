@@ -46,118 +46,38 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
 use std::{net::SocketAddr, sync::Arc};
 use uuid::Uuid;
 
-use crate::{auth::AuthUser, error::ApiError, AppState};
+use crate::{
+    auth::AuthUser,
+    error::ApiError,
+    extension_pin::{admin, member, service},
+    AppState,
+};
 use delonix_meet_core::DomainError;
-use delonix_meet_domain::telephony::{extension::SipServer, extension_provisioning as rules};
+use delonix_meet_domain::telephony::{
+    extension_access::ProvisioningTargets, extension_provisioning as rules,
+};
+use delonix_meet_facade::extension_access::{
+    ExtensionAccess, MyExtensionAccess, ProvisioningTicket,
+};
 
 /// O caminho público do resgate, sem o token. `lib.rs` monta a rota com ele e
 /// redige o que vem a seguir nos registos.
 pub(crate) const REDEEM_PREFIX: &str = "/api/public/extension-provisioning/";
 
-/// Um bilhete acabado de emitir. O URL leva o token: mostra-se uma vez. Sem
-/// `Debug` de propósito — o URL É a credencial, e um `{:?}` punha-o num registo.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct ProvisioningTicket {
-    /// O URL que o Linphone descarrega («remote provisioning»). A consola põe-no
-    /// num QR; serve uma vez.
-    #[schema(example = "https://meet.exemplo.ao/api/public/extension-provisioning/3f9c…")]
-    pub provisioning_url: String,
-    /// Depois disto o URL já não serve.
-    pub expires_at: DateTime<Utc>,
-    /// O ramal que o QR configura.
-    #[schema(example = "1004")]
-    pub extension: String,
-}
-
-/// O que é preciso para um QR levar a algum lado: o endereço público do
-/// servidor SIP (onde o aparelho regista) e a origem pública desta instalação
-/// (de onde o aparelho descarrega). Sem um deles não se emite nada.
-fn provisioning_targets(state: &AppState) -> Result<(&SipServer, &str), ApiError> {
-    let server = state.config.voice_ramais_public.as_ref().ok_or_else(|| {
-        DomainError::precondition(
-            "ramais.sip_server_missing",
-            "a instalação não tem o endereço público do servidor SIP (VOICE_RAMAIS_PUBLIC_HOST): \
-             um QR não levaria o aparelho a lado nenhum",
-        )
-    })?;
-    // A origem pública é a primeira de `CORS_ORIGINS` — a mesma de onde o
-    // retorno do SSO se constrói (`auth.rs`). Nunca o `Host` do pedido.
-    let base = state
-        .config
-        .cors_origins
-        .first()
-        .and_then(|o| rules::public_base_url(o))
-        .ok_or_else(|| {
-            DomainError::precondition(
-                "ramais.public_url_missing",
-                "a instalação não tem um endereço https público (CORS_ORIGINS): \
-                 o telefone não conseguiria descarregar a configuração",
-            )
-        })?;
-    Ok((server, base))
-}
-
-/// Grava um bilhete novo para o ramal (apagando os anteriores) e devolve-o.
-async fn issue(
-    state: &AppState,
-    org_id: Uuid,
-    extension_id: Uuid,
-    extension: String,
-    active: bool,
-    actor: Uuid,
-) -> Result<ProvisioningTicket, ApiError> {
-    if !active {
-        return Err(DomainError::precondition(
-            "ramais.extension_inactive",
-            "o ramal está inactivo: active-o antes de configurar um aparelho",
-        )
-        .into());
+/// Para onde um QR leva o aparelho: o endereço público do servidor SIP (onde
+/// ele regista) e a origem pública desta instalação (de onde descarrega). A
+/// origem é a primeira de `CORS_ORIGINS` — a mesma de onde o retorno do SSO se
+/// constrói (`auth.rs`) —, nunca o `Host` do pedido.
+pub(crate) fn targets(config: &crate::config::Config) -> ProvisioningTargets {
+    let origin = config.cors_origins.first();
+    let base = origin.and_then(|o| rules::public_base_url(o));
+    ProvisioningTargets {
+        sip_server: config.voice_ramais_public.is_some(),
+        redeem_url: base.map(|base| format!("{base}{REDEEM_PREFIX}")),
     }
-    let (_, base) = provisioning_targets(state)?;
-    let token = crate::crypto::random_hex(rules::TICKET_BYTES);
-    let expires_at = Utc::now() + Duration::seconds(rules::TICKET_TTL_SECS);
-
-    let mut tx = state.db.begin().await?;
-    // Um bilhete vivo por ramal: o QR anterior deixa de servir.
-    sqlx::query(
-        "DELETE FROM voice_extension_provisioning_tickets WHERE extension_id = $1 AND org_id = $2",
-    )
-    .bind(extension_id)
-    .bind(org_id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "INSERT INTO voice_extension_provisioning_tickets
-             (org_id, extension_id, token_hash, created_by, expires_at)
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(org_id)
-    .bind(extension_id)
-    .bind(crate::crypto::sha256_hex(&token))
-    .bind(actor)
-    .bind(expires_at)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        actor,
-        "ramal.provisionamento_emitido",
-        &extension,
-    )
-    .await;
-    Ok(ProvisioningTicket {
-        provisioning_url: format!("{base}{REDEEM_PREFIX}{token}"),
-        expires_at,
-        extension,
-    })
 }
 
 /// A pessoa pede um QR para configurar o Linphone do SEU ramal (*custom
@@ -178,18 +98,8 @@ pub async fn issue_my_ticket(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<ProvisioningTicket>, ApiError> {
-    crate::org::require_member_pub(&state, org_id, auth.user_id).await?;
-    let (id, extension, active): (Uuid, String, bool) = sqlx::query_as(
-        "SELECT id, extension, active FROM voice_extensions WHERE org_id = $1 AND member_id = $2",
-    )
-    .bind(org_id)
-    .bind(auth.user_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| DomainError::not_found("ramais.no_extension"))?;
-    issue(&state, org_id, id, extension, active, auth.user_id)
-        .await
-        .map(Json)
+    let caller = member(&state, org_id, auth.user_id).await?;
+    Ok(Json(service(&state).my_ticket(&caller).await?))
 }
 
 /// O administrador pede um QR para configurar o Linphone de um ramal da
@@ -212,18 +122,8 @@ pub async fn issue_extension_ticket(
     auth: AuthUser,
     Path((org_id, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<ProvisioningTicket>, ApiError> {
-    crate::org::require_admin_pub(&state, org_id, auth.user_id).await?;
-    let (extension, active): (String, bool) = sqlx::query_as(
-        "SELECT extension, active FROM voice_extensions WHERE id = $1 AND org_id = $2",
-    )
-    .bind(id)
-    .bind(org_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    issue(&state, org_id, id, extension, active, auth.user_id)
-        .await
-        .map(Json)
+    let caller = admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(service(&state).ticket(&caller, id).await?))
 }
 
 /// A recusa única do resgate: não diz se o bilhete não existe, já foi usado,
