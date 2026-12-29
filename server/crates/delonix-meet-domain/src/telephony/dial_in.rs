@@ -141,7 +141,7 @@ pub enum NumberChoice {
     Chosen(Uuid),
     /// Só um da própria organização.
     Dedicated,
-    /// Um do pool ou da organização.
+    /// Um da organização, ou do pool se ela não tiver nenhum livre.
     Shared,
 }
 

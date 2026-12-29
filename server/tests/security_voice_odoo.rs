@@ -272,6 +272,59 @@ async fn shared_did_pool_requires_platform_admin(db: sqlx::PgPool) {
     assert_eq!(body["org_id"], Value::Null, "{body}");
 }
 
+/// Sem número escolhido, no modo partilhado, a sala fica com o número da
+/// PRÓPRIA organização, se houver um; o pool serve quem não tem. Uma sala que
+/// já estava ligada não muda de número.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_org_uses_its_own_number_before_the_shared_pool(db: sqlx::PgPool) {
+    const POOL: &str = "+244222500001";
+    const OWN: &str = "+244222500002";
+    let app = TestApp::spawn_with(db, &[("VOICE_INTERNAL_SECRET", VOICE_SECRET)]).await;
+    let a = app.new_org("propria-voz.ao").await;
+    let b = app.new_org("sem-numero-voz.ao").await;
+    // O do pool é o mais antigo: a ordem de criação não pode decidir por ele.
+    let pool: Uuid =
+        sqlx::query_scalar("INSERT INTO voice_did (org_id, e164) VALUES (NULL, $1) RETURNING id")
+            .bind(POOL)
+            .fetch_one(&app.db)
+            .await
+            .unwrap();
+
+    // Ligada quando a organização ainda não tinha número: fica com o do pool.
+    let before = app.new_room(&a, "Antes").await;
+    let before = before["code"].as_str().unwrap();
+    let (st, linked) = voice_room(&app, &a, before).await;
+    assert_eq!((st, &linked["dial_in_number"]), (200, &json!(POOL)));
+
+    seed_did(&app, a.org(), OWN).await;
+    let after = app.new_room(&a, "Depois").await;
+    let after = after["code"].as_str().unwrap();
+    let (st, own) = voice_room(&app, &a, after).await;
+    assert_eq!((st, &own["dial_in_number"]), (200, &json!(OWN)), "{own}");
+    let (st, ivr) = ivr_validate(&app, OWN, own["pin"].as_str().unwrap()).await;
+    assert_eq!((st, &ivr["room_code"]), (200, &json!(after)), "{ivr}");
+
+    // A sala já ligada continua a abrir com o número e o PIN de sempre.
+    let (st, ivr) = ivr_validate(&app, POOL, linked["pin"].as_str().unwrap()).await;
+    assert_eq!((st, &ivr["room_code"]), (200, &json!(before)), "{ivr}");
+
+    // Quem escolhe o número do pool recebe-o.
+    let chosen = app.new_room(&a, "Escolhido").await;
+    let (st, chosen) = app
+        .post(
+            &format!("/api/orgs/{}/voice/rooms", a.org()),
+            Some(&a.token),
+            json!({ "room_code": chosen["code"], "did_id": pool }),
+        )
+        .await;
+    assert_eq!((st, &chosen["dial_in_number"]), (200, &json!(POOL)));
+
+    // Sem número próprio, o pool; o número de A nunca sai para B.
+    let of_b = app.new_room(&b, "Da B").await;
+    let (st, of_b) = voice_room(&app, &b, of_b["code"].as_str().unwrap()).await;
+    assert_eq!((st, &of_b["dial_in_number"]), (200, &json!(POOL)));
+}
+
 /// `GET /api/public/settings` lia `hide_org_creation`/`hide_sso_button` com
 /// `BOOL_OR` sobre TODAS as organizações com `odoo_enabled=TRUE`
 /// (`odoo.rs`, antes da migração 0103): o admin de UMA organização, mesmo
