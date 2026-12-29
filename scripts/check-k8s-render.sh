@@ -48,8 +48,8 @@
 #  13. a rede: nenhum Deployment fica fechado pela `fecha-a-entrada` sem uma
 #      NetworkPolicy que lhe abra a entrada, as portas dos Services estão abertas
 #      e os caminhos do produto passam (scripts/k8s-rede-entrada.py). O mesmo para o
-#      que o `make cluster` aplica à mão, com a voz; e o stage, o prod e o
-#      cluster aplicam as ServiceAccounts antes do servidor e da web.
+#      que o `make cluster` aplica à mão, com a voz; e o stage, o prod, o
+#      cluster e o Ansible aplicam as ServiceAccounts antes do servidor e da web.
 #
 #  Opcional (DRYRUN=1): `kubectl apply --dry-run=client` sobre o renderizado.
 #  Precisa de um API server acessível (o client dry-run faz discovery dos

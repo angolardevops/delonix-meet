@@ -18,7 +18,7 @@ Em cada render recebido, avaliando as NetworkPolicy como o CNI as avalia:
 O laboratório (`make cluster`) não passa por render: aplica ficheiros à mão, com
 a voz por cima. Mede-se o conjunto que ele aplica, com os caminhos da voz. E em
 cada sítio que aplica à mão o servidor e a web (`make stage`, `make prod`,
-`make cluster`) as ServiceAccounts têm de vir antes: sem elas nenhum pod nasce.
+`make cluster` e os dois papéis do Ansible) as ServiceAccounts têm de vir antes: sem elas nenhum pod nasce.
 
 O whisper e os dados sem Helm são opt-in e não saem em render nenhum: juntam-se
 aqui a cada um, porque se aplicam por cima deste mesmo namespace.
@@ -221,6 +221,21 @@ def verifica(nome, docs, caminhos=CAMINHOS, fechados=FECHADOS):
     return erros
 
 
+PAPEL = "deploy/ansible/roles/{}/tasks/main.yml"
+GAMA_ANSIBLE = "port: 49152, endPort: 59152"
+
+
+def applies(tarefas):
+    """O texto das tarefas de Ansible que correm `kubectl apply`, por ordem."""
+    for t in tarefas:
+        if "block" in t:
+            yield from applies(t["block"])
+            continue
+        texto = str({k: v for k, v in t.items() if k != "name"})
+        if re.search(r"kubectl.*apply -f", texto, re.S):
+            yield texto
+
+
 def contas_antes():
     """As ServiceAccounts aplicam-se antes de quem as refere (ou no mesmo apply)."""
     with open("Makefile", encoding="utf-8") as f:
@@ -231,12 +246,23 @@ def contas_antes():
         m = re.search(rf"^{alvo}:.*\n((?:\t.*\n)+)", make, re.M)
         sitios[f"make {alvo}"] = m.group(1) if m else ""
     erros = []
+    for papel in ("k8s_app", "kind_host"):
+        with open(PAPEL.format(papel), encoding="utf-8") as f:
+            bruto = f.read()
+        sitios[f"Ansible {papel}"] = "\n".join(applies(yaml.safe_load(bruto)))
+        # O k8s_app troca a gama do coturn por texto: se o manifesto mudar de
+        # forma, a troca deixa de casar e não dá erro nenhum.
+        if papel == "k8s_app":
+            with open("deploy/k8s/10-contas-e-rede.yaml", encoding="utf-8") as f:
+                if GAMA_ANSIBLE not in bruto or f.read().count(GAMA_ANSIBLE) != 1:
+                    erros.append(f"Ansible {papel}: a troca da gama do coturn já não casa com o "
+                                 "10-contas-e-rede.yaml — um `turn.min_port` próprio ficava fechado")
     for sitio, texto in sitios.items():
         # Sem os comentários: citar o ficheiro não é aplicá-lo.
         texto = "\n".join(li for li in texto.splitlines() if not re.match(r"[\s@]*#", li))
-        contas = texto.find("deploy/k8s/10-contas-e-rede.yaml")
+        contas = texto.find("10-contas-e-rede.yaml")
         for f in ("02-server.yaml", "03-web.yaml"):
-            onde = texto.find(f"deploy/k8s/{f}")
+            onde = texto.find(f)
             if onde < 0:
                 erros.append(f"{sitio}: já não encontro o apply do {f} — este portão deixou de o saber ler")
             elif not 0 <= contas < onde:
