@@ -4,6 +4,8 @@ pub mod call_quality;
 pub mod channels;
 pub mod dial_outs;
 pub mod dubbing;
+pub mod entry_ticket;
+pub mod guest;
 pub mod personal_room;
 pub mod ringing;
 pub mod room;

@@ -36,6 +36,8 @@ use axum::{
     Json,
 };
 use chrono::Utc;
+use delonix_meet_application::rooms::from_dto;
+use delonix_meet_domain::conferencing::guest::{ensure_accepts_guests, validate_display_name};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, sync::Arc};
 use uuid::Uuid;
@@ -46,9 +48,6 @@ use crate::{
     rooms::Room,
     AppState,
 };
-
-/// Comprimento máximo do nome, em caracteres (não bytes: «João» são 4).
-pub const DISPLAY_NAME_MAX_CHARS: usize = 60;
 
 /// Janela dos travões, em segundos. É também o `Retry-After`.
 const LIMIT_WINDOW_SECS: u64 = 60;
@@ -81,52 +80,6 @@ impl From<&Room> for GuestRoomView {
             format: r.format.clone(),
         }
     }
-}
-
-/// Valida e normaliza o nome que o convidado escreveu.
-///
-/// Recusa (não limpa em silêncio) o que é controlo ou formatação invisível:
-/// um `U+202E` inverte a leitura do nome no ecrã do anfitrião e deixa alguém
-/// apresentar-se como «oirártsinimdA», e um `\n` parte a linha da auditoria.
-/// Espaços repetidos colapsam-se — não enganam ninguém, só estragam o layout.
-pub fn validate_display_name(raw: &str) -> Result<String, ApiError> {
-    if raw.chars().any(is_forbidden_char) {
-        return Err(ApiError::BadRequest(
-            "display_name não pode ter caracteres de controlo ou invisíveis".into(),
-        ));
-    }
-    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let len = name.chars().count();
-    if len == 0 || len > DISPLAY_NAME_MAX_CHARS {
-        return Err(ApiError::BadRequest(format!(
-            "display_name tem de ter 1–{DISPLAY_NAME_MAX_CHARS} caracteres"
-        )));
-    }
-    Ok(name)
-}
-
-/// Controlo (C0/C1, que inclui `\n` e `\t`) e formatação invisível: marcas e
-/// sobreposições de direcção, larguras zero, separadores de linha/parágrafo e
-/// o BOM.
-fn is_forbidden_char(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
-                | '\u{2060}'..='\u{2069}'
-                | '\u{FEFF}'
-                | '\u{061C}'
-        )
-}
-
-/// A sala aceita esta entrada? Separado do handler para a regra ser testada
-/// sem base de dados.
-pub fn admission(room: &Room) -> Result<(), ApiError> {
-    if !room.allow_guests {
-        return Err(ApiError::Forbidden);
-    }
-    Ok(())
 }
 
 /// Os claims de um convidado. Tudo o que dá poder vai a `false`, e a espera a
@@ -229,7 +182,7 @@ pub async fn guest_join(
     let room = crate::rooms::find_room(&state.db, &code)
         .await?
         .ok_or(ApiError::NotFound)?;
-    admission(&room)?;
+    ensure_accepts_guests(&from_dto(&room))?;
     // Por sala DEPOIS de saber que a sala existe: a chave do travão é o id de
     // uma sala real, e um atacante não enche o mapa com códigos inventados.
     state
@@ -276,7 +229,7 @@ mod tests {
     use crate::auth::verify_jwt;
     use crate::rate_limit::RateLimiter;
 
-    fn room(allow_guests: bool) -> Room {
+    fn room() -> Room {
         Room {
             id: Uuid::new_v4(),
             code: "abc-defg-hij".into(),
@@ -286,68 +239,16 @@ mod tests {
             waiting_room: false,
             e2ee: false,
             format: "normal".into(),
-            allow_guests,
+            allow_guests: true,
             created_at: Utc::now(),
         }
-    }
-
-    // ---- nome ----
-
-    #[test]
-    fn nome_valido_e_normalizado() {
-        assert_eq!(
-            validate_display_name("  Ana   Maria ").unwrap(),
-            "Ana Maria"
-        );
-        assert_eq!(validate_display_name("João").unwrap(), "João");
-        // 60 caracteres (não bytes) passam: «ã» são dois bytes.
-        let sessenta = "ã".repeat(60);
-        assert_eq!(validate_display_name(&sessenta).unwrap(), sessenta);
-    }
-
-    #[test]
-    fn nome_vazio_ou_longo_e_recusado() {
-        for n in ["", "   ", &"a".repeat(61)] {
-            assert!(
-                matches!(validate_display_name(n), Err(ApiError::BadRequest(_))),
-                "{n:?} devia ser recusado"
-            );
-        }
-    }
-
-    #[test]
-    fn nome_com_controlo_ou_invisiveis_e_recusado() {
-        // `\n` partia a linha da auditoria; U+202E invertia o nome no ecrã do
-        // anfitrião; U+200B faz dois nomes iguais parecerem diferentes.
-        for n in [
-            "Ana\nAdmin",
-            "Ana\tB",
-            "\u{202E}nimdA",
-            "An\u{200B}a",
-            "\u{FEFF}Ana",
-            "A\u{0007}",
-            "A\u{2066}B",
-        ] {
-            assert!(
-                matches!(validate_display_name(n), Err(ApiError::BadRequest(_))),
-                "{n:?} devia ser recusado"
-            );
-        }
-    }
-
-    // ---- admissão ----
-
-    #[test]
-    fn sala_sem_convidados_da_403() {
-        assert!(matches!(admission(&room(false)), Err(ApiError::Forbidden)));
-        assert!(admission(&room(true)).is_ok());
     }
 
     // ---- token ----
 
     #[test]
     fn o_token_de_convidado_espera_e_nao_da_poder() {
-        let r = room(true);
+        let r = room();
         let g = Uuid::new_v4();
         let c = guest_claims(&r, g, "Ana", 1_000, 300);
         assert!(c.is_guest());
@@ -370,7 +271,7 @@ mod tests {
         let now = Utc::now().timestamp();
         let tok = sign_jwt(
             secret,
-            &guest_claims(&room(true), Uuid::new_v4(), "Ana", now, 300),
+            &guest_claims(&room(), Uuid::new_v4(), "Ana", now, 300),
         )
         .unwrap();
         assert!(verify_jwt(secret, &tok, "access").is_err());
@@ -447,7 +348,7 @@ mod tests {
 
     #[test]
     fn a_vista_do_convidado_nao_traz_o_dono() {
-        let v = serde_json::to_value(GuestRoomView::from(&room(true))).unwrap();
+        let v = serde_json::to_value(GuestRoomView::from(&room())).unwrap();
         assert!(v.get("owner_id").is_none());
         assert!(v.get("allow_guests").is_none());
         assert_eq!(v["code"], "abc-defg-hij");

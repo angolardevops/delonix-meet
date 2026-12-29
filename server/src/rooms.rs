@@ -296,11 +296,6 @@ async fn room_with(db: &sqlx::PgPool, code: &str) -> Result<Room, ApiError> {
     find_room(db, code).await?.ok_or(ApiError::NotFound)
 }
 
-/// A sala com este id (o de um token ou de um bilhete, nunca do cliente).
-pub(crate) async fn room_by_id(db: &sqlx::PgPool, id: Uuid) -> Result<Option<Room>, ApiError> {
-    Ok(rooms(db).by_id(id).await?.map(to_dto))
-}
-
 /// Metadados de uma sala. O código é a credencial: qualquer sessão válida que
 /// o conheça lê os metadados (o controlo de entrada faz-se no `join`). O código
 /// é normalizado para minúsculas.

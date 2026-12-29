@@ -21,9 +21,12 @@ use axum::{
     http::{request::Parts, HeaderMap},
     Json,
 };
-use chrono::Utc;
-use delonix_meet_domain::identity::api_key::Scope;
-use serde::{Deserialize, Serialize};
+use delonix_meet_application::entry_tickets::EntryTicketService;
+use delonix_meet_core::DomainError;
+use delonix_meet_domain::{conferencing::entry_ticket::EntryPeople, identity::api_key::Scope};
+use delonix_meet_facade::entry_tickets::{EntryReq, EntryTicketReq, EntryTicketResp};
+use delonix_meet_store::conferencing::{entry_ticket::PgEntryTickets, rooms::PgRooms};
+use serde::Serialize;
 use uuid::Uuid;
 
 use crate::{
@@ -31,11 +34,9 @@ use crate::{
     auth::{bearer_token, verify_jwt, AuthUser},
     error::ApiError,
     rooms::Room,
+    sessions::to_domain,
     AppState,
 };
-
-/// Quanto vive um bilhete: o tempo de a página que o pediu o entregar.
-pub const TICKET_TTL_SECS: i64 = 60;
 
 /// Quem faz um pedido sobre uma sala: uma sessão normal, ou o token da sala
 /// embebida — este só para a SUA sala.
@@ -94,35 +95,6 @@ impl FromRequestParts<Arc<AppState>> for RoomCaller {
     }
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct EntryTicketReq {
-    /// A pessoa, pelo email. Tem de ser da organização da chave.
-    pub email: String,
-    /// O nome, para a conta que ainda não exista.
-    #[serde(default)]
-    pub name: Option<String>,
-    /// A origem da página que vai mostrar a sala (`https://360.exemplo.ao`).
-    /// Tem de estar em `EMBED_ORIGINS`.
-    pub origin: String,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct EntryTicketResp {
-    /// 256 bits; serve uma vez.
-    pub ticket: String,
-    /// Validade, em segundos.
-    pub expires_in: i64,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct EntryReq {
-    pub ticket: String,
-    /// A origem de quem entregou o bilhete, como o browser a disse à página.
-    pub origin: String,
-}
-
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct EntryUser {
     pub id: Uuid,
@@ -154,28 +126,38 @@ pub struct ApiDoc;
 #[openapi(paths(issue), components(schemas(EntryTicketReq, EntryTicketResp)))]
 pub struct V1Doc;
 
-/// A sala é da organização da chave: a reunião dela é (`meetings.org_id`), ou,
-/// numa sala sem reunião (as salas simultâneas), o dono é membro activo.
-async fn room_of_org(state: &AppState, org_id: Uuid, code: &str) -> Result<Room, ApiError> {
-    let room = crate::rooms::find_room(&state.db, code)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    let (has_meeting, ours): (bool, bool) = sqlx::query_as(
-        "SELECT EXISTS(SELECT 1 FROM meetings WHERE room_code = $1),
-                EXISTS(SELECT 1 FROM meetings WHERE room_code = $1 AND org_id = $2)",
-    )
-    .bind(&room.code)
-    .bind(org_id)
-    .fetch_one(&state.db)
-    .await?;
-    let owned = !has_meeting
-        && crate::org::role_in_org(state, org_id, room.owner_id)
-            .await?
-            .is_some();
-    if ours || owned {
-        Ok(room)
-    } else {
-        Err(ApiError::NotFound)
+/// As pessoas da organização, como a pertença e a v1 as decidem.
+struct People<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl EntryPeople for People<'_> {
+    async fn is_member(&self, org: Uuid, user: Uuid) -> Result<bool, DomainError> {
+        let role = crate::org::role_in_org(self.0, org, user).await;
+        Ok(role.map_err(to_domain)?.is_some())
+    }
+
+    async fn person(
+        &self,
+        org: Uuid,
+        email: &str,
+        name: Option<&str>,
+    ) -> Result<Uuid, DomainError> {
+        let person = crate::meetings_v1::org_person(self.0, org, email, name).await;
+        person.map_err(to_domain)
+    }
+
+    async fn free_username(&self, name: &str) -> String {
+        crate::meetings_v1::unique_username_pub(&self.0.db, name).await
+    }
+}
+
+fn tickets(state: &AppState) -> EntryTicketService<PgEntryTickets, PgRooms, People<'_>> {
+    EntryTicketService {
+        tickets: PgEntryTickets {
+            db: state.db.clone(),
+        },
+        rooms: crate::rooms::rooms(&state.db),
+        people: People(state),
     }
 }
 
@@ -206,66 +188,7 @@ pub async fn issue(
     if !state.config.embed_origins.contains(&req.origin) {
         return Err(ApiError::Forbidden);
     }
-    let room = room_of_org(&state, key.org_id, &code).await?;
-    let user_id =
-        crate::meetings_v1::org_person(&state, key.org_id, &req.email, req.name.as_deref()).await?;
-
-    if let Some(name) = &req.name {
-        give_name(&state.db, user_id, name).await?;
-    }
-
-    let ticket = delonix_meet_core::crypto::random_hex(32);
-    // Os vencidos saem aqui: a tabela fica do tamanho do último minuto.
-    sqlx::query("DELETE FROM entry_tickets WHERE expires_at < now() - interval '1 hour'")
-        .execute(&state.db)
-        .await?;
-    sqlx::query(
-        "INSERT INTO entry_tickets (token_hash, org_id, user_id, room_id, origin, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6)",
-    )
-    .bind(delonix_meet_core::crypto::sha256_hex(&ticket))
-    .bind(key.org_id)
-    .bind(user_id)
-    .bind(room.id)
-    .bind(&req.origin)
-    .bind(Utc::now() + chrono::Duration::seconds(TICKET_TTL_SECS))
-    .execute(&state.db)
-    .await?;
-    Ok(Json(EntryTicketResp {
-        ticket,
-        expires_in: TICKET_TTL_SECS,
-    }))
-}
-
-/// Quem foi convidado só pelo endereço ficou com a parte antes do `@` por nome.
-/// O produto que pede o bilhete sabe como a pessoa se chama: o nome entra no
-/// lugar desse, e nunca de um que a pessoa ou a organização tenham escolhido.
-async fn give_name(db: &sqlx::PgPool, user_id: Uuid, name: &str) -> Result<(), ApiError> {
-    let placeholder: bool = sqlx::query_scalar(
-        "SELECT username = split_part(email, '@', 1) AND odoo_managed AND password_hash = ''
-           FROM users WHERE id = $1",
-    )
-    .bind(user_id)
-    .fetch_one(db)
-    .await?;
-    if !placeholder || name.trim().is_empty() {
-        return Ok(());
-    }
-    let username = crate::meetings_v1::unique_username_pub(db, name).await;
-    // Só sobre o nome provisório: de dois pedidos ao mesmo tempo, o segundo já
-    // encontra o nome tomado (pela própria pessoa) e escreveria «Bruno 1». Se
-    // falhar, a pessoa entra na mesma, com o nome de antes.
-    if let Err(e) = sqlx::query(
-        "UPDATE users SET username = $2 WHERE id = $1 AND username = split_part(email, '@', 1)",
-    )
-    .bind(user_id)
-    .bind(username)
-    .execute(db)
-    .await
-    {
-        tracing::warn!(%user_id, "nome por dar a quem entra por bilhete: {e}");
-    }
-    Ok(())
+    Ok(Json(tickets(&state).issue(key.org_id, &code, req).await?))
 }
 
 /// Troca o bilhete por um token da sala. A credencial É o bilhete: 256 bits,
@@ -284,25 +207,7 @@ pub async fn redeem(
     headers: HeaderMap,
     Json(req): Json<EntryReq>,
 ) -> Result<Json<EntryResp>, ApiError> {
-    // Uma só instrução: dois pedidos com o mesmo bilhete dão uma entrada.
-    let found: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
-        "UPDATE entry_tickets t SET used_at = now()
-          WHERE t.token_hash = $1 AND t.origin = $2
-            AND t.used_at IS NULL AND t.expires_at > now()
-      RETURNING t.org_id, t.user_id, t.room_id",
-    )
-    .bind(delonix_meet_core::crypto::sha256_hex(&req.ticket))
-    .bind(&req.origin)
-    .fetch_optional(&state.db)
-    .await?;
-    let (org_id, user_id, room_id) = found.ok_or(ApiError::Unauthorized)?;
-    // A pertença volta a ler-se aqui: quem foi arquivado entretanto não entra.
-    crate::org::role_in_org(&state, org_id, user_id)
-        .await?
-        .ok_or(ApiError::Unauthorized)?;
-    let room = crate::rooms::room_by_id(&state.db, room_id)
-        .await?
-        .ok_or(ApiError::Unauthorized)?;
+    let (user_id, room) = tickets(&state).redeem(&req).await?;
     let ice_servers = crate::rooms::ice_config(&state, &headers)?;
     let username = crate::users::fetch_public(&state.db, user_id)
         .await?
