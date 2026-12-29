@@ -180,3 +180,87 @@ spec:
   selector: { app: pbx-cliente }
   ports:
     - { name: sip-udp, port: 5060, protocol: UDP }
+---
+# ---- A rede da voz ----
+# O ../10-contas-e-rede.yaml, que o `make cluster` também aplica, fecha a
+# entrada em todos os pods do namespace. As aberturas da voz vivem aqui porque é
+# aqui que a voz existe: a base não a tem.
+#
+# O listener interno do servidor (:8181), a quem lhe pede: o IVR e os ramais do
+# FreeSWITCH, e a conta SIP das centrais, que o Kamailio confere (ADR-0016).
+# SOMA-SE à política `delonix-server` da base; não a substitui.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: delonix-server-voz, namespace: ngolacloud-meet }
+spec:
+  podSelector: { matchLabels: { app: delonix-server } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - { key: app, operator: In, values: [freeswitch, kamailio] }
+      ports:
+        - { protocol: TCP, port: 8181 }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: freeswitch, namespace: ngolacloud-meet }
+spec:
+  podSelector: { matchLabels: { app: freeswitch } }
+  policyTypes: [Ingress]
+  ingress:
+    # 1. O dial-in: só o bordo entrega chamadas.
+    - from:
+        - podSelector: { matchLabels: { app: kamailio } }
+      ports:
+        - { protocol: UDP, port: 5080 }
+    # 2. O ESL manda originar chamadas: só o servidor.
+    - from:
+        - podSelector: { matchLabels: { app: delonix-server } }
+      ports:
+        - { protocol: TCP, port: 8021 }
+    # 3. Os ramais registam-se de fora do cluster, logo sem etiqueta por onde os
+    #    escolher: quem manda é a ACL do FreeSWITCH e o digest.
+    - ports:
+        - { protocol: UDP, port: 5070 }
+    # 4. O áudio, dos ramais e do PBX. É a gama por omissão do FreeSWITCH: este
+    #    Deployment não põe DELONIX_EXTERNAL_IP, que é o que a estreitaria.
+    - ports:
+        - { protocol: UDP, port: 16384, endPort: 32768 }
+---
+# O bordo: o PBX de cliente (UDP pelo tronco, TLS como central) e o FreeSWITCH,
+# que lhe manda os pedidos dentro do diálogo (Record-Route).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: kamailio, namespace: ngolacloud-meet }
+spec:
+  podSelector: { matchLabels: { app: kamailio } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions:
+              - { key: app, operator: In, values: [pbx-cliente, freeswitch] }
+      ports:
+        - { protocol: UDP, port: 5060 }
+        - { protocol: TCP, port: 5060 }
+        - { protocol: TCP, port: 5061 }
+---
+# O PBX de cliente: a sinalização vem do bordo e o áudio directamente do
+# FreeSWITCH (o Kamailio não o transporta), na gama que o Asterisk escolher.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: pbx-cliente, namespace: ngolacloud-meet }
+spec:
+  podSelector: { matchLabels: { app: pbx-cliente } }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: kamailio } }
+      ports:
+        - { protocol: UDP, port: 5060 }
+    - from:
+        - podSelector: { matchLabels: { app: freeswitch } }
+      ports:
+        - { protocol: UDP, port: 1024, endPort: 65535 }

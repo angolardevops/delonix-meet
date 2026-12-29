@@ -555,6 +555,8 @@ stage: env-file image-push ## Build + kind load + deploy k8s completo no cluster
 	@kubectl apply -f deploy/k8s/01-config.yaml
 	@bash scripts/k8s-app-secrets.sh $(STAGE_DB_HOST)
 	@$(MAKE) --no-print-directory voice-secret-k8s
+	@# As ServiceAccounts que o 02 e o 03 referem: sem elas nenhum pod nasce.
+	@kubectl apply -f deploy/k8s/10-contas-e-rede.yaml
 	@kubectl apply -f deploy/k8s/02-server.yaml
 	@kubectl apply -f deploy/k8s/03-web.yaml
 	@kubectl apply -f deploy/k8s/04-ingress.yaml
@@ -693,6 +695,8 @@ prod: env-file prod-preflight ## Deploy de produção K8s (Ansible + Helm + Mani
 	@sed "s/$(KIND_TURN_VIP)/$(TURN_PUBLIC_IP)/g" deploy/k8s/01-config.yaml | kubectl apply -f -
 	@bash scripts/k8s-app-secrets.sh $(PROD_DB_HOST)
 	@$(MAKE) --no-print-directory voice-secret-k8s
+	@# As ServiceAccounts que o 02 e o 03 referem: sem elas nenhum pod nasce.
+	@kubectl apply -f deploy/k8s/10-contas-e-rede.yaml
 	@kubectl apply -f deploy/k8s/02-server.yaml
 	@kubectl apply -f deploy/k8s/03-web.yaml
 	@sed "s/$(LAB_DOMAIN)/$(DOMAIN)/g" deploy/k8s/04-ingress.yaml | kubectl apply -f -

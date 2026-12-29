@@ -15,6 +15,11 @@ Em cada render recebido, avaliando as NetworkPolicy como o CNI as avalia:
      estão fechados (FECHADOS) — é o que apanha uma origem mal escrita;
   3. a gama de relay do coturn está aberta por inteiro.
 
+O laboratório (`make cluster`) não passa por render: aplica ficheiros à mão, com
+a voz por cima. Mede-se o conjunto que ele aplica, com os caminhos da voz. E em
+cada sítio que aplica à mão o servidor e a web (`make stage`, `make prod`,
+`make cluster`) as ServiceAccounts têm de vir antes: sem elas nenhum pod nasce.
+
 O whisper e os dados sem Helm são opt-in e não saem em render nenhum: juntam-se
 aqui a cada um, porque se aplicam por cima deste mesmo namespace.
 
@@ -29,6 +34,9 @@ import yaml
 
 NS = "ngolacloud-meet"
 OPT_IN = ["deploy/k8s/09-whisper.yaml", "deploy/k8s/52-data-plain.yaml"]
+CLUSTER = [f"deploy/k8s/{f}" for f in (
+    "10-contas-e-rede.yaml", "02-server.yaml", "03-web.yaml",
+    "cluster/coturn.yaml", "cluster/voice.yaml")]
 META_NS = "kubernetes.io/metadata.name"
 
 
@@ -74,6 +82,27 @@ FECHADOS = [
     ("Open WebUI → Postgres (Helm)", WEBUI, PG_HELM, "TCP", 5432),
     ("outro namespace → Open WebUI", ESTRANHO, WEBUI, "TCP", 8080),
     ("outro namespace → whisper", ESTRANHO, WHISPER, "TCP", 8000),
+]
+
+FS, BORDO, PBX = pod(app="freeswitch"), pod(app="kamailio"), pod(app="pbx-cliente")
+CAMINHOS_VOZ = [
+    ("FreeSWITCH → servidor interno", FS, SERVIDOR, "TCP", 8181),
+    ("bordo → servidor interno", BORDO, SERVIDOR, "TCP", 8181),
+    ("servidor → ESL", SERVIDOR, FS, "TCP", 8021),
+    ("bordo → FreeSWITCH", BORDO, FS, "UDP", 5080),
+    ("ramal de fora → FreeSWITCH", None, FS, "UDP", 5070),
+    ("áudio do PBX → FreeSWITCH", PBX, FS, "UDP", 16384),
+    ("áudio do PBX → FreeSWITCH", PBX, FS, "UDP", 32768),
+    ("áudio do FreeSWITCH → PBX", FS, PBX, "UDP", 10000),
+    ("PBX → bordo", PBX, BORDO, "UDP", 5060),
+    ("central → bordo, por TLS", PBX, BORDO, "TCP", 5061),
+    ("FreeSWITCH → bordo", FS, BORDO, "UDP", 5060),
+    ("bordo → PBX", BORDO, PBX, "UDP", 5060),
+]
+FECHADOS_VOZ = [
+    ("PBX → ESL", PBX, FS, "TCP", 8021),
+    ("PBX → FreeSWITCH sem passar pelo bordo", PBX, FS, "UDP", 5080),
+    ("PBX → servidor interno", PBX, SERVIDOR, "TCP", 8181),
 ]
 
 
@@ -141,7 +170,7 @@ def entra(docs, origem, destino, proto, porta):
         origem_casa(r, origem, destino[0]) and porta_casa(r, proto, porta, {}) for r in rs)
 
 
-def verifica(nome, docs):
+def verifica(nome, docs, caminhos=CAMINHOS, fechados=FECHADOS):
     erros = []
     for d in (x for x in docs if x["kind"] in ("Deployment", "StatefulSet")):
         tpl = d["spec"]["template"]
@@ -171,10 +200,10 @@ def verifica(nome, docs):
                     erros.append(f"[{nome}] o Service {s['metadata']['name']} manda para {quem} "
                                  f"{alvo}/{proto} e nenhuma NetworkPolicy abre essa porta")
 
-    for quem, o, d, proto, porta in CAMINHOS:
+    for quem, o, d, proto, porta in caminhos:
         if not entra(docs, o, d, proto, porta):
             erros.append(f"[{nome}] {quem} ({porta}/{proto}): a NetworkPolicy não deixa passar")
-    for quem, o, d, proto, porta in FECHADOS:
+    for quem, o, d, proto, porta in fechados:
         if entra(docs, o, d, proto, porta):
             erros.append(f"[{nome}] {quem} ({porta}/{proto}): passa, e não devia")
 
@@ -192,6 +221,30 @@ def verifica(nome, docs):
     return erros
 
 
+def contas_antes():
+    """As ServiceAccounts aplicam-se antes de quem as refere (ou no mesmo apply)."""
+    with open("Makefile", encoding="utf-8") as f:
+        make = f.read()
+    with open("scripts/cluster.sh", encoding="utf-8") as f:
+        sitios = {"scripts/cluster.sh": f.read()}
+    for alvo in ("stage", "prod"):
+        m = re.search(rf"^{alvo}:.*\n((?:\t.*\n)+)", make, re.M)
+        sitios[f"make {alvo}"] = m.group(1) if m else ""
+    erros = []
+    for sitio, texto in sitios.items():
+        # Sem os comentários: citar o ficheiro não é aplicá-lo.
+        texto = "\n".join(li for li in texto.splitlines() if not re.match(r"[\s@]*#", li))
+        contas = texto.find("deploy/k8s/10-contas-e-rede.yaml")
+        for f in ("02-server.yaml", "03-web.yaml"):
+            onde = texto.find(f"deploy/k8s/{f}")
+            if onde < 0:
+                erros.append(f"{sitio}: já não encontro o apply do {f} — este portão deixou de o saber ler")
+            elif not 0 <= contas < onde:
+                erros.append(f"{sitio}: aplica o {f} sem o 10-contas-e-rede.yaml antes — a ServiceAccount "
+                             "não existe e nenhum pod nasce (FailedCreate)")
+    return erros
+
+
 def ler(caminho):
     with open(caminho, encoding="utf-8") as f:
         return [d for d in yaml.safe_load_all(f) if d]
@@ -205,12 +258,16 @@ def main():
     erros = []
     for caminho in sys.argv[1:]:
         erros += verifica(os.path.basename(caminho).removesuffix(".yaml"), ler(caminho) + extra)
+    erros += verifica("make cluster", [d for c in CLUSTER for d in ler(c)] + extra,
+                      CAMINHOS + CAMINHOS_VOZ, FECHADOS + FECHADOS_VOZ)
+    erros += contas_antes()
     for e in erros:
         print("✗ " + e)
     if erros:
         return 1
-    print(f"  ✓ rede: em {len(sys.argv) - 1} renders, toda a carga fechada tem a sua abertura, "
-          f"{len(CAMINHOS)} caminhos passam e {len(FECHADOS)} ficam fechados")
+    print(f"  ✓ rede: em {len(sys.argv) - 1} renders e no make cluster, toda a carga fechada tem a sua abertura, "
+          f"{len(CAMINHOS)} caminhos passam e {len(FECHADOS)} ficam fechados "
+          f"(mais {len(CAMINHOS_VOZ)} e {len(FECHADOS_VOZ)} da voz); as contas vêm antes de quem as usa")
     return 0
 
 
