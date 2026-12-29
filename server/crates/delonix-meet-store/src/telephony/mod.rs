@@ -1,6 +1,7 @@
 //! Contexto `telephony`.
 
 pub mod call_log;
+pub mod cdr;
 pub mod pricing;
 pub mod routing;
 pub mod sip_account;

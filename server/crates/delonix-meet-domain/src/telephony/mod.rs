@@ -27,12 +27,14 @@
 //! `notas-ui-template/contrato-telefonia.md` e no ADR-0009.
 
 pub mod call_log;
+pub mod cdr;
 pub mod cost;
 pub mod dial_plan;
 pub mod extension;
 pub mod extension_device;
 pub mod extension_pin;
 pub mod extension_provisioning;
+pub mod freeswitch_cdr;
 pub mod money;
 pub mod number;
 pub mod ports;
