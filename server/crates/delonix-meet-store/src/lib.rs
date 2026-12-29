@@ -22,4 +22,5 @@ pub mod legal_hold;
 pub mod operations;
 pub mod organization;
 pub mod scheduling;
+pub mod telephony;
 pub mod tenant_tx;

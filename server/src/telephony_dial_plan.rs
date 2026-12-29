@@ -328,6 +328,6 @@ pub async fn test_number(
         } else {
             None
         },
-        estimated_price_per_min: r.price_per_min.map(Into::into),
+        estimated_price_per_min: r.price_per_min.map(crate::telephony_service::money_dto),
     }))
 }

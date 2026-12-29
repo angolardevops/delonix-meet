@@ -15,6 +15,7 @@
 //! - [`dial_plan`] — padrões, validação do plano e resolução «a primeira regra
 //!   que casar vale», com o invariante de EMERGÊNCIA (nunca gravada, nunca
 //!   bloqueada);
+//! - [`call_log`] — o registo das chamadas e o consumo de um mês;
 //! - [`money`] — valores monetários em décimas-milésimas (sem `f64`);
 //! - [`cost`] — preço em vigor num instante, custo de uma chamada, ASR e estado
 //!   de um tronco derivado de medidas;
@@ -25,6 +26,7 @@
 //! O contrato para quem CONSOME estas portas (frente D, canais na sala) está em
 //! `notas-ui-template/contrato-telefonia.md` e no ADR-0009.
 
+pub mod call_log;
 pub mod cost;
 pub mod dial_plan;
 pub mod extension;
