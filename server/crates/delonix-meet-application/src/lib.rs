@@ -25,6 +25,7 @@ pub mod directory_sync;
 pub mod domain_proof;
 pub mod email_proof;
 pub mod entry_rules;
+pub mod extensions;
 pub mod import;
 pub mod integration_meetings;
 pub mod invitation;

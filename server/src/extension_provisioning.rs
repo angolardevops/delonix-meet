@@ -232,24 +232,6 @@ fn invalid() -> ApiError {
     DomainError::not_found("ramais.provisioning_invalid").into()
 }
 
-/// Apaga os bilhetes de um ramal — os QR ainda por ler deixam de servir. É o
-/// que a regeneração da password pelo administrador chama: sem isto, um QR
-/// emitido antes trocava a password nova outra vez.
-pub(crate) async fn revoke_tickets(
-    db: &sqlx::PgPool,
-    org_id: Uuid,
-    extension_id: Uuid,
-) -> Result<(), ApiError> {
-    sqlx::query(
-        "DELETE FROM voice_extension_provisioning_tickets WHERE extension_id = $1 AND org_id = $2",
-    )
-    .bind(extension_id)
-    .bind(org_id)
-    .execute(db)
-    .await?;
-    Ok(())
-}
-
 #[derive(sqlx::FromRow)]
 struct RedeemRow {
     org_id: Uuid,
