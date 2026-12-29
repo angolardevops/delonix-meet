@@ -2,6 +2,7 @@
 //! quadros, canais de TV). Por agora só os canais: é o módulo-piloto do
 //! padrão Seiva (ver `docs/padrao-seiva-no-delonix-meet.md`).
 
+pub mod composition;
 pub mod live_page;
 pub mod recording_captions;
 pub mod recording_chapters;

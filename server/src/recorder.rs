@@ -22,6 +22,7 @@ use aes_gcm::{
 use delonix_meet_domain::content::composition::{
     self as compose_rules, ComposeManifest, ComposeTrack,
 };
+use delonix_meet_store::content::composition as queue;
 use std::{
     io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -1918,61 +1919,8 @@ where
 /// é baixo de propósito: a composição é cara em CPU e as vagas são repartidas
 /// por inquilino (`fair_slots`) — encher a fila de uma vez não a faria andar
 /// mais depressa, só atrasaria as chamadas vivas do mesmo pod.
-/// A fila da composição, declarada uma vez.
-///
-/// Era o sétimo `FOR UPDATE SKIP LOCKED` à mão do servidor, e nasceu DEPOIS do
-/// desenho da peça comum (#268) — a oitava cópia do padrão a entrar enquanto o
-/// trabalho de a acabar estava em curso, que é exactamente o que a catraca não
-/// apanha e o desenho avisou.
-///
-/// `tenant_column: None`: a repartição entre inquilinos desta fila já existe a
-/// jusante, nas vagas de composição (`fair_slots`), que é onde o recurso
-/// disputado (CPU do ffmpeg) está. Pôr justiça também aqui seria contá-la duas
-/// vezes.
-const FILA: delonix_meet_core::jobs::Queue = delonix_meet_core::jobs::Queue {
-    name: "recording_compose",
-    table: "recordings",
-    id_column: "id",
-    ready_when: "status = 'processing' AND compose_manifest IS NOT NULL \
-                 AND compose_attempts < {max_attempts} \
-                 AND (compose_lease_expires_at IS NULL \
-                      OR compose_lease_expires_at < now())",
-    claim_set: "compose_lease_token = md5(random()::text || clock_timestamp()::text), \
-                compose_lease_expires_at = now() + make_interval(secs => {lease_secs}), \
-                compose_attempts = compose_attempts + 1, \
-                progress_at = now()",
-    returning: "id, room_id, compose_manifest, compose_attempts",
-    order_by: "created_at",
-    tenant_column: None,
-    batch: 2,
-};
-
-/// Uma composição reivindicada para retomar.
-#[derive(sqlx::FromRow)]
-struct Retomavel {
-    id: Uuid,
-    room_id: Uuid,
-    compose_manifest: serde_json::Value,
-    compose_attempts: i32,
-}
-
 pub async fn resume_due(state: &Arc<AppState>) -> usize {
-    let claimed: Vec<Retomavel> = match crate::jobs::claim(
-        state,
-        &crate::jobs::Worker {
-            queue: FILA,
-            retry: delonix_meet_core::jobs::Retry {
-                max_attempts: compose_rules::MAX_ATTEMPTS,
-                delays: &[],
-                jitter: 0.0,
-            },
-            lease: Some(delonix_meet_core::jobs::Lease {
-                duration: compose_rules::LEASE,
-            }),
-        },
-    )
-    .await
-    {
+    let claimed = match queue::claim(&state.db).await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, "retoma de composições: reivindicação falhou");
@@ -1980,7 +1928,7 @@ pub async fn resume_due(state: &Arc<AppState>) -> usize {
         }
     };
     let mut retomadas = 0;
-    for Retomavel {
+    for queue::Resumable {
         id: rec_id,
         room_id,
         compose_manifest: raw,
@@ -1993,17 +1941,7 @@ pub async fn resume_due(state: &Arc<AppState>) -> usize {
                 // Manifesto que não se lê (de uma versão anterior do formato):
                 // não se retoma às cegas, fecha-se com a causa.
                 tracing::warn!(%rec_id, error = %e, "retoma: manifesto ilegível");
-                let _ = sqlx::query(
-                    "UPDATE recordings SET status = 'failed', compose_manifest = NULL,
-                            compose_lease_token = NULL, compose_lease_expires_at = NULL,
-                            progress_pct = NULL, progress_at = NULL,
-                            failure_reason = $2
-                      WHERE id = $1 AND status = 'processing'",
-                )
-                .bind(rec_id)
-                .bind(FALHA_INTERROMPIDA)
-                .execute(&state.db)
-                .await;
+                give_up(state, rec_id, FALHA_INTERROMPIDA).await;
                 continue;
             }
         };
@@ -2012,16 +1950,7 @@ pub async fn resume_due(state: &Arc<AppState>) -> usize {
             // perda real: dizê-la depressa vale mais do que tentar três vezes
             // o que não pode funcionar.
             tracing::warn!(%rec_id, dir = %manifest.dir.display(), "retoma: segmentos já não existem");
-            let _ = sqlx::query(
-                "UPDATE recordings SET status = 'failed', compose_manifest = NULL,
-                        compose_lease_token = NULL, compose_lease_expires_at = NULL,
-                        progress_pct = NULL, progress_at = NULL, failure_reason = $2
-                  WHERE id = $1 AND status = 'processing'",
-            )
-            .bind(rec_id)
-            .bind(FALHA_SEGMENTOS_PERDIDOS)
-            .execute(&state.db)
-            .await;
+            give_up(state, rec_id, FALHA_SEGMENTOS_PERDIDOS).await;
             continue;
         }
         tracing::info!(%rec_id, %room_id, tentativa, "retoma de composição");
@@ -2080,14 +2009,15 @@ pub async fn sweep_orphan_segments(state: &Arc<AppState>) -> u64 {
             return 0;
         }
     };
-    // Os que ainda têm dono. Uma consulta só, não uma por directório.
-    let vivos: Vec<String> = sqlx::query_scalar(
-        "SELECT compose_manifest->>'dir' FROM recordings
-          WHERE status = 'processing' AND compose_manifest IS NOT NULL",
-    )
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
+    // Os que ainda têm dono. Sem esta lista não se apaga NADA: vazia por a base não
+    // responder, dava por órfãs as gravações que ainda esperam pela retoma.
+    let vivos = match queue::claimed_dirs(&state.db).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "varredura de segmentos: a base não respondeu — nada se apaga");
+            return 0;
+        }
+    };
     // A folga NÃO é a reserva (essa são minutos): um directório pode ser de
     // uma composição a correr há quase o tecto inteiro do ffmpeg, ou de uma que
     // arrancou neste instante e cuja linha ainda não foi escrita.
@@ -2128,41 +2058,26 @@ pub async fn sweep_orphan_segments(state: &Arc<AppState>) -> u64 {
 const FALHA_INTERROMPIDA: &str = "O processamento foi interrompido (o servidor reiniciou a meio) e não foi possível retomá-lo. A equipa de operação tem o detalhe no registo.";
 const FALHA_SEGMENTOS_PERDIDOS: &str = "O processamento foi interrompido e os ficheiros temporários da gravação já não estavam disponíveis para o retomar. A equipa de operação tem o detalhe no registo.";
 
+async fn give_up(state: &AppState, rec_id: Uuid, reason: &str) {
+    if let Err(e) = queue::give_up(&state.db, rec_id, reason).await {
+        tracing::warn!(%rec_id, error = %e, "retoma: a gravação não ficou fechada");
+    }
+}
+
 pub async fn fail_stale_processing(state: &Arc<AppState>) -> u64 {
-    if let Err(e) = sqlx::query(
-        "UPDATE recordings SET status = 'ready', progress_pct = NULL, progress_at = NULL
-         WHERE status = 'transcribing' AND transcribed_at IS NULL
-           AND COALESCE(progress_at, created_at) < now() - interval '6 hours'",
-    )
-    .execute(&state.db)
-    .await
-    {
+    if let Err(e) = queue::release_silent_transcriptions(&state.db).await {
         tracing::warn!(error = %e, "varredura de transcrições paradas falhou");
     }
-    // Só o que a RETOMA já não vai apanhar: sem manifesto (linhas nascidas
-    // antes da 0099, ou cuja base falhou no `insert_processing`) ou com as
-    // tentativas esgotadas. Uma gravação retomável fica em `processing` de
-    // propósito — é assim que o `resume_due` a encontra —, e marcá-la `failed`
-    // aqui era o que fazia de qualquer rollout uma perda definitiva.
-    let limit = state.config.ffmpeg_timeout_secs as i64 + 600;
-    match sqlx::query(
-        "UPDATE recordings SET status = 'failed', progress_pct = NULL,
-                compose_lease_token = NULL, compose_lease_expires_at = NULL,
-                failure_reason = $2
-         WHERE status = 'processing' AND COALESCE(progress_at, created_at) < now() - make_interval(secs => $1)
-           AND (compose_manifest IS NULL OR compose_attempts >= $3)",
-    )
-    .bind(limit as f64)
-    .bind(FALHA_INTERROMPIDA)
-    .bind(compose_rules::MAX_ATTEMPTS)
-    .execute(&state.db)
-    .await
-    {
-        Ok(r) => {
-            if r.rows_affected() > 0 {
-                tracing::warn!(n = r.rows_affected(), "gravações presas em processamento marcadas como falhadas");
+    let limit = state.config.ffmpeg_timeout_secs + 600;
+    match queue::fail_stale(&state.db, limit, FALHA_INTERROMPIDA).await {
+        Ok(n) => {
+            if n > 0 {
+                tracing::warn!(
+                    n,
+                    "gravações presas em processamento marcadas como falhadas"
+                );
             }
-            r.rows_affected()
+            n
         }
         Err(e) => {
             tracing::warn!(error = %e, "varredura de processamento falhou");
