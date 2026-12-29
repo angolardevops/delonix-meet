@@ -121,28 +121,7 @@ pub(crate) use delonix_meet_application::call_log::money_dto;
 pub use delonix_meet_facade::call_log::MoneyDto;
 
 pub(crate) fn port_error(e: PortError) -> ApiError {
-    match e {
-        PortError::NotConfigured(m) => DomainError::precondition(
-            "telephony.not_configured",
-            format!("a infraestrutura de voz não está configurada nesta instalação ({m})"),
-        )
-        .into(),
-        PortError::Unavailable(m) => DomainError::new(
-            delonix_meet_core::ErrorKind::Unavailable,
-            "telephony.media_server_unavailable",
-            format!("o servidor de media não respondeu: {m}"),
-        )
-        .into(),
-        PortError::Rejected(m) => {
-            DomainError::precondition("telephony.media_server_rejected", m).into()
-        }
-        PortError::Protocol(m) => DomainError::new(
-            delonix_meet_core::ErrorKind::Unavailable,
-            "telephony.media_server_protocol",
-            m,
-        )
-        .into(),
-    }
+    delonix_meet_application::telephony_sip::plane_error(e).into()
 }
 
 // ============================================================

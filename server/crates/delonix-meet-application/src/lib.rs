@@ -78,6 +78,7 @@ pub mod storage_settings;
 pub mod stream_destinations;
 pub mod structure;
 pub mod telephony_pricing;
+pub mod telephony_sip;
 pub mod telephony_trunk;
 pub mod tenant;
 pub mod transcription;
