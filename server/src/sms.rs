@@ -29,7 +29,7 @@ use crate::{
 };
 pub use delonix_meet_application::sms_sending::Origin;
 use delonix_meet_application::{
-    sms_contacts::SmsContactService, sms_gateways::SmsGatewayService,
+    sms_contacts::SmsContactService, sms_delivery, sms_gateways::SmsGatewayService,
     sms_messages::SmsMessageService, sms_sending::SmsSendingService,
 };
 use delonix_meet_core::DomainError;
@@ -40,8 +40,12 @@ pub use delonix_meet_domain::telephony::sms_sending::{
     may_send, recipient_phone, Operator, Purpose, Role, SmsRecipient, Target, NUMBERING_PLAN,
 };
 use delonix_meet_domain::telephony::{
-    sms_codec,
+    sms_codec::{self, Encoded},
     sms_contacts::{MemberPhone, MemberPhones, PhoneWrite},
+    sms_delivery::{
+        concat_reference, reported_balance, Agent, OperatorChannel, Outcome, SeenDevice,
+        SmsAgentRepository,
+    },
     sms_gateways::{GatewayToken, GatewayTokens, OperatorLink},
     sms_sending::{SendQuota, SmsDirectory},
 };
@@ -57,15 +61,13 @@ use delonix_meet_facade::{
     Caller,
 };
 use delonix_meet_store::telephony::{
-    sms_contacts::PgSmsSettings, sms_gateways::PgSmsGateways, sms_messages::PgSmsMessages,
+    sms_contacts::PgSmsSettings, sms_delivery::PgSmsDelivery, sms_gateways::PgSmsGateways,
+    sms_messages::PgSmsMessages,
 };
 
 /// Intervalo de relatório pedido ao agente.
 const AGENT_POLL_SECS: u64 = 5;
-/// Uma mensagem USB não reclamada ou não confirmada ao fim disto falha.
-const STALE_MINUTES: i64 = 10;
 const CLAIM_BATCH: i64 = 5;
-const MAX_DEVICES_PER_REPORT: usize = 64;
 /// SMS por utilizador numa org, por janela. O da org (30/min) continua por cima.
 pub const USER_SENDS_PER_WINDOW: u32 = 5;
 pub const USER_SEND_WINDOW_SECS: u64 = 60;
@@ -646,11 +648,14 @@ pub async fn put_preferences(
 //  Agente USB — autenticação e superfície
 // ============================================================
 
-/// Pedido autenticado por token de gateway (`Authorization: Bearer dlxg_…`).
-pub struct SmsGatewayAuth {
-    pub gateway_id: Uuid,
-    pub org_id: Uuid,
+fn delivery(state: &AppState) -> PgSmsDelivery {
+    PgSmsDelivery {
+        db: state.db.clone(),
+    }
 }
+
+/// Pedido autenticado por token de gateway (`Authorization: Bearer dlxg_…`).
+pub struct SmsGatewayAuth(pub Agent);
 
 impl FromRequestParts<Arc<AppState>> for SmsGatewayAuth {
     type Rejection = ApiError;
@@ -662,16 +667,9 @@ impl FromRequestParts<Arc<AppState>> for SmsGatewayAuth {
         let token = crate::auth::bearer_token(&parts.headers)
             .filter(|t| t.starts_with("dlxg_"))
             .ok_or(ApiError::Unauthorized)?;
-        let row: Option<(Uuid, Uuid)> = sqlx::query_as(
-            "UPDATE sms_gateway SET last_seen_at = now()
-             WHERE token_hash = $1 AND revoked_at IS NULL
-             RETURNING id, org_id",
-        )
-        .bind(crate::crypto::sha256_hex(token))
-        .fetch_optional(&state.db)
-        .await?;
-        let (gateway_id, org_id) = row.ok_or(ApiError::Unauthorized)?;
-        Ok(SmsGatewayAuth { gateway_id, org_id })
+        let hash = crate::crypto::sha256_hex(token);
+        let agent = delivery(state).agent(&hash).await?;
+        Ok(SmsGatewayAuth(agent.ok_or(ApiError::Unauthorized)?))
     }
 }
 
@@ -716,9 +714,25 @@ pub struct DevicesResp {
     poll_interval_secs: u64,
 }
 
-fn clip(s: Option<String>) -> Option<String> {
-    s.map(|v| v.chars().take(200).collect::<String>())
-        .filter(|v| !v.is_empty())
+fn seen_device(d: DeviceReport) -> SeenDevice {
+    let balance = d.balance.as_ref();
+    SeenDevice {
+        balance: balance.and_then(|b| reported_balance(&b.amount, &b.currency)),
+        device_key: d.device_key,
+        vendor_id: d.vendor_id,
+        product_id: d.product_id,
+        manufacturer: d.manufacturer,
+        product: d.product,
+        serial: d.serial,
+        kind: d.kind,
+        transport: d.transport,
+        port: d.port,
+        capable: d.capable,
+        reason: d.reason,
+        operator_name: d.operator_name,
+        signal_percent: d.signal_percent,
+        battery_percent: d.battery_percent,
+    }
 }
 
 /// Substitui o inventário deste gateway. Um dispositivo que deixa de aparecer
@@ -736,89 +750,11 @@ fn clip(s: Option<String>) -> Option<String> {
 )]
 pub async fn agent_put_devices(
     State(state): State<Arc<AppState>>,
-    gw: SmsGatewayAuth,
+    SmsGatewayAuth(gw): SmsGatewayAuth,
     Json(req): Json<DevicesReq>,
 ) -> Result<Json<DevicesResp>, ApiError> {
-    if req.devices.len() > MAX_DEVICES_PER_REPORT {
-        return Err(ApiError::BadRequest(format!(
-            "no máximo {MAX_DEVICES_PER_REPORT} dispositivos por relatório"
-        )));
-    }
-    let mut tx = state.db.begin().await?;
-    for d in req.devices {
-        const KINDS: [&str; 5] = [
-            "modem",
-            "android_adb",
-            "android_mtp",
-            "mass_storage_modem",
-            "unknown",
-        ];
-        const TRANSPORTS: [&str; 3] = ["at_serial", "modemmanager", "none"];
-        if d.device_key.is_empty() || d.device_key.len() > 200 {
-            return Err(ApiError::BadRequest("device_key inválido".into()));
-        }
-        if !KINDS.contains(&d.kind.as_str()) || !TRANSPORTS.contains(&d.transport.as_str()) {
-            return Err(ApiError::BadRequest(
-                "kind ou transport desconhecido".into(),
-            ));
-        }
-        // Um dispositivo sem transporte não é capaz, diga o agente o que disser.
-        let capable = d.capable && d.transport != "none";
-        // Saldo: só se vier bem formado; um valor ilegível não apaga o último.
-        let balance = d.balance.as_ref().and_then(|b| {
-            use delonix_meet_domain::telephony::money::{parse_amount_e4, Currency};
-            Some((
-                parse_amount_e4(&b.amount).ok()?,
-                Currency::parse(&b.currency).ok()?,
-            ))
-        });
-        sqlx::query(
-            "INSERT INTO sms_device
-                 (gateway_id, org_id, device_key, vendor_id, product_id, manufacturer, product,
-                  serial, kind, transport, port, capable, reason, operator_name, signal_percent, last_seen_at,
-                  battery_percent, balance_e4, balance_currency, balance_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, now(),
-                     $16, $17, $18, CASE WHEN $17::bigint IS NULL THEN NULL ELSE now() END)
-             ON CONFLICT (gateway_id, device_key) DO UPDATE SET
-                 vendor_id = EXCLUDED.vendor_id, product_id = EXCLUDED.product_id,
-                 manufacturer = EXCLUDED.manufacturer, product = EXCLUDED.product,
-                 serial = EXCLUDED.serial, kind = EXCLUDED.kind, transport = EXCLUDED.transport,
-                 port = EXCLUDED.port, capable = EXCLUDED.capable, reason = EXCLUDED.reason,
-                 operator_name = EXCLUDED.operator_name, signal_percent = EXCLUDED.signal_percent,
-                 last_seen_at = now(), battery_percent = EXCLUDED.battery_percent,
-                 balance_e4 = COALESCE(EXCLUDED.balance_e4, sms_device.balance_e4),
-                 balance_currency = COALESCE(EXCLUDED.balance_currency, sms_device.balance_currency),
-                 balance_at = COALESCE(EXCLUDED.balance_at, sms_device.balance_at)",
-        )
-        .bind(gw.gateway_id)
-        .bind(gw.org_id)
-        .bind(&d.device_key)
-        .bind(d.vendor_id.chars().take(8).collect::<String>())
-        .bind(d.product_id.chars().take(8).collect::<String>())
-        .bind(clip(d.manufacturer))
-        .bind(clip(d.product))
-        .bind(clip(d.serial))
-        .bind(&d.kind)
-        .bind(&d.transport)
-        .bind(clip(d.port))
-        .bind(capable)
-        .bind(clip(d.reason))
-        .bind(clip(d.operator_name))
-        .bind(d.signal_percent.map(|s| s.clamp(0, 100)))
-        .bind(d.battery_percent.map(|b| b.clamp(0, 100)))
-        .bind(balance.map(|b| b.0))
-        .bind(balance.map(|b| b.1.as_str()))
-        .execute(&mut *tx)
-        .await?;
-    }
-    // Os que não se vêem há uma semana saem do inventário.
-    sqlx::query(
-        "DELETE FROM sms_device WHERE gateway_id = $1 AND last_seen_at < now() - interval '7 days'",
-    )
-    .bind(gw.gateway_id)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
+    let seen = req.devices.into_iter().map(seen_device).collect();
+    sms_delivery::report_devices(&delivery(&state), gw, seen).await?;
     Ok(Json(DevicesResp {
         poll_interval_secs: AGENT_POLL_SECS,
     }))
@@ -853,11 +789,6 @@ fn pdu_dto(p: sms_codec::AtPdu) -> AtPdu {
     }
 }
 
-/// Referência de concatenação: estável por mensagem, para as partes baterem.
-fn concat_reference(id: Uuid) -> u8 {
-    id.as_bytes()[15]
-}
-
 #[utoipa::path(
     post, path = "/api/integrations/sms-agent/v1/claim", tag = "sms",
     security(("api_key" = [])),
@@ -885,7 +816,7 @@ fn concat_reference(id: Uuid) -> u8 {
 // e o portão `check-filas-reivindicacao.sh` conhece-a pelo nome.
 pub async fn agent_claim(
     State(state): State<Arc<AppState>>,
-    gw: SmsGatewayAuth,
+    SmsGatewayAuth(gw): SmsGatewayAuth,
 ) -> Result<Json<ClaimResp>, ApiError> {
     // Só mensagens da org do token, dirigidas a um dispositivo DESTE gateway.
     let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
@@ -944,28 +875,12 @@ pub struct ResultReq {
 )]
 pub async fn agent_result(
     State(state): State<Arc<AppState>>,
-    gw: SmsGatewayAuth,
+    SmsGatewayAuth(gw): SmsGatewayAuth,
     Path(message_id): Path<Uuid>,
     Json(req): Json<ResultReq>,
 ) -> Result<StatusCode, ApiError> {
-    let done = sqlx::query(
-        "UPDATE sms_message
-         SET status = CASE WHEN $4 THEN 'sent' ELSE 'failed' END,
-             sent_at = CASE WHEN $4 THEN now() END,
-             error = $5, provider_ref = $6
-         WHERE id = $1 AND org_id = $2 AND claimed_by = $3 AND status = 'claimed'",
-    )
-    .bind(message_id)
-    .bind(gw.org_id)
-    .bind(gw.gateway_id)
-    .bind(req.ok)
-    .bind(clip(req.error.filter(|_| !req.ok)))
-    .bind(clip(req.provider_ref))
-    .execute(&state.db)
-    .await?;
-    if done.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
+    let outcome = Outcome::reported(req.ok, req.error, req.provider_ref);
+    sms_delivery::report_result(&delivery(&state), gw, message_id, &outcome).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1005,7 +920,7 @@ pub fn levanta_filas(filas: &mut crate::jobs::Filas, state: Arc<AppState>) {
     let s1 = state.clone();
     filas.levanta("sms_operator", Duration::from_secs(2), move || {
         let s = s1.clone();
-        async move { dispatch_operator_batch(&s).await.map_err(as_db_error) }
+        async move { sms_delivery::send_to_operators(&delivery(&s), &Smpp(&s)).await }
     });
     let s2 = state.clone();
     filas.levanta(
@@ -1013,125 +928,35 @@ pub fn levanta_filas(filas: &mut crate::jobs::Filas, state: Arc<AppState>) {
         Duration::from_secs(2 * REMINDER_SWEEP_TICKS),
         move || {
             let s = s2.clone();
-            async move { crate::sms_notify::remind_due(&s).await.map_err(as_db_error) }
+            async move { crate::sms_notify::remind_due(&s).await }
         },
     );
     filas.levanta("sms_stale", Duration::from_secs(60), move || {
         let s = state.clone();
-        async move { fail_stale(&s).await.map(|()| 0).map_err(as_db_error) }
+        async move { sms_delivery::fail_stale(&delivery(&s)).await.map(|()| 0) }
     });
 }
 
-/// O runner fala `sqlx::Error`; estas três devolvem `ApiError`. A conversão é
-/// só para o registo — nenhuma destas falhas chega a um cliente — e preserva o
-/// texto, que é o que serve a quem lê o log.
-fn as_db_error(e: ApiError) -> sqlx::Error {
-    sqlx::Error::Protocol(e.to_string())
-}
+/// As operadoras com ligação SMPP configurada nesta instalação.
+struct Smpp<'a>(&'a AppState);
 
-/// A fila do envio por operador, declarada uma vez.
-///
-/// Era um `UPDATE … FOR UPDATE SKIP LOCKED` à mão, o quinto de sete iguais no
-/// servidor. Passa pela peça comum (`crate::jobs`), e com isso **ganha a
-/// justiça entre organizações**: o lote reparte-se pelos inquilinos em vez de
-/// ser dado por ordem de chegada. Antes, uma organização com mil mensagens em
-/// fila levava todos os lotes de dez e as das outras esperavam que ela
-/// esvaziasse.
-///
-/// `Retry::ONCE` mantém a regra desta fila, que é deliberada e está escrita no
-/// `fail_stale`: **não se reenvia para não duplicar**. Uma mensagem entregue ao
-/// operador e não confirmada pode ter saído, e mandá-la outra vez custa dinheiro
-/// a quem a recebe duas vezes. Dar-lhe tentativas é uma decisão de produto, não
-/// uma consequência deste refactor.
-const FILA_OPERADOR: delonix_meet_core::jobs::Queue = delonix_meet_core::jobs::Queue {
-    name: "sms_operator",
-    table: "sms_message",
-    id_column: "id",
-    ready_when: "route = 'operator' AND status = 'queued'",
-    claim_set: "status = 'claimed', claimed_at = now()",
-    returning: "id, to_e164, body, operator",
-    order_by: "created_at",
-    tenant_column: Some("org_id"),
-    batch: 10,
-};
-
-/// Uma mensagem reivindicada para envio pelo operador.
-#[derive(sqlx::FromRow)]
-struct PorEnviar {
-    id: Uuid,
-    to_e164: String,
-    body: String,
-    operator: Option<String>,
-}
-
-async fn dispatch_operator_batch(state: &Arc<AppState>) -> Result<usize, ApiError> {
-    let rows: Vec<PorEnviar> = crate::jobs::claim(
-        state,
-        &crate::jobs::Worker {
-            queue: FILA_OPERADOR,
-            retry: delonix_meet_core::jobs::Retry::ONCE,
-            lease: None,
-        },
-    )
-    .await?;
-    let levados = rows.len();
-    for PorEnviar {
-        id,
-        to_e164: to,
-        body,
-        operator,
-    } in rows
-    {
-        let outcome = match operator.as_deref().and_then(Operator::parse) {
-            None => Err("mensagem de operador sem operador".to_string()),
-            Some(op) => match operator_link(state, op) {
-                // A configuração saiu entre o pedido e o envio (reinício sem a variável).
-                None => Err(format!(
-                    "a ligação à {} deixou de estar configurada",
-                    op.label()
-                )),
-                Some(link) => match sms_codec::encode(&body) {
-                    Err(e) => Err(e.to_string()),
-                    Ok(enc) => crate::sms_smpp::send(&link, &to, &enc, concat_reference(id))
-                        .await
-                        .map_err(|e| e.to_string()),
-                },
-            },
-        };
-        let (ok, error, provider_ref) = match outcome {
-            Ok(r) => (true, None, Some(r)),
-            Err(e) => (false, Some(e), None),
-        };
-        sqlx::query(
-            "UPDATE sms_message
-             SET status = CASE WHEN $2 THEN 'sent' ELSE 'failed' END,
-                 sent_at = CASE WHEN $2 THEN now() END, error = $3, provider_ref = $4
-             WHERE id = $1 AND status = 'claimed'",
-        )
-        .bind(id)
-        .bind(ok)
-        .bind(clip(error))
-        .bind(clip(provider_ref))
-        .execute(&state.db)
-        .await?;
+#[async_trait::async_trait]
+impl OperatorChannel for Smpp<'_> {
+    fn linked(&self, operator: Operator) -> bool {
+        operator_link(self.0, operator).is_some()
     }
-    Ok(levados)
-}
 
-/// No máximo uma vez: o que ficou parado FALHA, não volta à fila.
-async fn fail_stale(state: &AppState) -> Result<(), ApiError> {
-    sqlx::query(
-        "UPDATE sms_message SET status = 'failed',
-             error = CASE status
-                 WHEN 'queued' THEN 'nenhum gateway reclamou a mensagem a tempo'
-                 ELSE 'o envio não foi confirmado; não se reenvia para não duplicar' END
-         WHERE status IN ('queued', 'claimed')
-           AND COALESCE(claimed_at, created_at) < now() - make_interval(mins => $1)",
-    )
-    .bind(STALE_MINUTES as i32)
-    .execute(&state.db)
-    .await?;
-    Ok(())
+    async fn send(
+        &self,
+        operator: Operator,
+        to_e164: &str,
+        text: &Encoded,
+        reference: u8,
+    ) -> Result<String, String> {
+        let link = operator_link(self.0, operator).ok_or("operadora por configurar")?;
+        let sent = crate::sms_smpp::send(&link, to_e164, text, reference).await;
+        sent.map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
