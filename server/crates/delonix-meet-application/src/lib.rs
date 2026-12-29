@@ -76,6 +76,7 @@ pub mod role_admin;
 pub mod role_assignment;
 pub mod role_conflict;
 pub mod room_activity;
+pub mod room_entry;
 pub mod rooms;
 pub mod seats;
 pub mod segregation;

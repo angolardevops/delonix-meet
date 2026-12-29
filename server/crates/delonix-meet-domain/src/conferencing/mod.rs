@@ -7,4 +7,5 @@ pub mod dubbing;
 pub mod personal_room;
 pub mod ringing;
 pub mod room;
+pub mod room_access;
 pub mod room_chat;

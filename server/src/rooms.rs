@@ -7,12 +7,15 @@ use base64::Engine;
 use chrono::Utc;
 use delonix_meet_application::{
     room_activity::RoomActivityService,
-    rooms::{to_dto, RoomsService},
+    room_entry::{self, RoomEntryService},
+    rooms::{from_dto, to_dto, RoomsService},
 };
 use delonix_meet_core::{page::PageRequest, DomainError};
+pub use delonix_meet_domain::conferencing::room_access::RoomAccess;
 use delonix_meet_domain::conferencing::{
     call_quality::CallMeter,
     room::{self, NewRoom, RoomRepository, RoomRights},
+    room_access::{EntryDesk, EntryPass, RoomAccessRepository, RoomOptions},
     room_chat::RoomDoor,
 };
 pub use delonix_meet_facade::ringing::{InviteReq, InviteResp};
@@ -20,7 +23,8 @@ use delonix_meet_facade::room_activity::{ChatMessage, QosSample, TimingsReq};
 pub use delonix_meet_facade::rooms::{CreateRoomReq, PatchRoomReq, Room, RoomEntrance, RoomPage};
 use delonix_meet_facade::{room_activity::RoomActivity, rooms::Rooms};
 use delonix_meet_store::conferencing::{
-    call_quality::PgCallMeasurements, room_chat::PgChatHistory, rooms::PgRooms,
+    call_quality::PgCallMeasurements, room_access::PgRoomAccess, room_chat::PgChatHistory,
+    rooms::PgRooms,
 };
 use hmac::{Hmac, Mac};
 use rand::Rng;
@@ -94,13 +98,10 @@ pub(crate) async fn set_recording_options(
     auto_record: bool,
     record_quality: Option<&str>,
 ) -> Result<(), ApiError> {
-    sqlx::query("UPDATE rooms SET auto_record = $2, record_quality = $3 WHERE id = $1")
-        .bind(room_id)
-        .bind(auto_record)
-        .bind(record_quality)
-        .execute(db)
-        .await?;
-    Ok(())
+    let rooms = access(db);
+    Ok(rooms
+        .set_recording(room_id, auto_record, record_quality)
+        .await?)
 }
 
 /// Cria uma sala (com retry em colisão de código). Reutilizado pelo endpoint
@@ -134,18 +135,13 @@ pub(crate) async fn apply_session_options(
     room_code: &str,
     options: &crate::meetings::SessionOptions,
 ) -> Result<(), ApiError> {
-    sqlx::query(
-        "UPDATE rooms SET waiting_room = $2, format = $3, auto_record = $4, record_quality = $5
-         WHERE code = $1",
-    )
-    .bind(room_code)
-    .bind(options.waiting_room)
-    .bind(room_format_for_meeting(&options.format))
-    .bind(options.auto_record)
-    .bind(&options.record_quality)
-    .execute(db)
-    .await?;
-    Ok(())
+    let options = RoomOptions {
+        waiting_room: options.waiting_room,
+        format: room_format_for_meeting(&options.format).into(),
+        auto_record: options.auto_record,
+        record_quality: options.record_quality.clone(),
+    };
+    Ok(access(db).apply_options(room_code, &options).await?)
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -368,21 +364,6 @@ pub async fn room_entrance(
     Ok(Json(service(&state).entrance(&code).await?))
 }
 
-/// Resultado da verificação de acesso a uma sala.
-pub struct RoomAccess {
-    /// Pode aceder à sala (metadados, participação, gravações) — dono, colega
-    /// de organização do dono, ou convidado explícito de uma reunião.
-    pub authorized: bool,
-    /// Entra DIRETO, sem sala de espera — o dono, quem está na agenda da
-    /// reunião (meeting_invitees) para este código, ou um co-anfitrião de
-    /// admissões persistido. Um colega de org que só recebeu o link (sem estar
-    /// na agenda) é `authorized` mas NÃO `direct`: aguarda admissão.
-    pub direct: bool,
-    /// Pode admitir convidados: o dono ou um co-anfitrião persistido em
-    /// `room_admitters`. Vai no token (`adm`) e habilita a sala de espera.
-    pub admitter: bool,
-}
-
 /// Autorização de acesso a uma sala com distinção entre entrada direta (agenda/
 /// co-anfitrião) e entrada por link (aguarda aprovação). Fecha o buraco de
 /// qualquer utilizador entrar em qualquer sala.
@@ -391,41 +372,7 @@ pub async fn room_access(
     user_id: Uuid,
     room: &Room,
 ) -> Result<RoomAccess, ApiError> {
-    if room.owner_id == user_id {
-        return Ok(RoomAccess {
-            authorized: true,
-            direct: true,
-            admitter: true,
-        });
-    }
-    // Uma única consulta devolve os sinais: colega de org (→ authorized),
-    // convidado na agenda desta sala (→ direct) e co-anfitrião persistido
-    // (→ direct + admitter, entra sem esperar e pode admitir outros).
-    //
-    // «Colega» é membro ACTIVO dos dois lados — a mesma regra de
-    // `org::org_co_members`. Sem o filtro, um funcionário arquivado continuava
-    // a ler chat, notas e gravações das salas da ex-empresa (auditoria
-    // 2026-09-16, S3, provado ao vivo antes desta correcção).
-    let (org_mate, invitee, admitter): (bool, bool, bool) = sqlx::query_as(
-        r#"SELECT
-             EXISTS(SELECT 1 FROM org_members a JOIN org_members b ON a.org_id = b.org_id
-                    WHERE a.user_id = $1 AND b.user_id = $2
-                      AND a.archived_at IS NULL AND b.archived_at IS NULL),
-             EXISTS(SELECT 1 FROM meeting_invitees mi JOIN meetings m ON m.id = mi.meeting_id
-                    WHERE m.room_code = $3 AND mi.user_id = $1),
-             EXISTS(SELECT 1 FROM room_admitters WHERE room_id = $4 AND user_id = $1)"#,
-    )
-    .bind(user_id)
-    .bind(room.owner_id)
-    .bind(&room.code)
-    .bind(room.id)
-    .fetch_one(&state.db)
-    .await?;
-    Ok(RoomAccess {
-        authorized: org_mate || invitee || admitter,
-        direct: invitee || admitter,
-        admitter,
-    })
+    Ok(room_entry::room_access(&access(&state.db), user_id, &from_dto(room)).await?)
 }
 
 /// Concede/revoga a um utilizador o estatuto de co-anfitrião de admissões,
@@ -437,23 +384,9 @@ pub async fn set_room_admitter(
     granted_by: Uuid,
     allowed: bool,
 ) -> Result<(), ApiError> {
-    if allowed {
-        sqlx::query(
-            "INSERT INTO room_admitters (room_id, user_id, granted_by) VALUES ($1, $2, $3)
-             ON CONFLICT (room_id, user_id) DO NOTHING",
-        )
-        .bind(room_id)
-        .bind(user_id)
-        .bind(granted_by)
-        .execute(&state.db)
+    access(&state.db)
+        .set_admitter(room_id, user_id, granted_by, allowed)
         .await?;
-    } else {
-        sqlx::query("DELETE FROM room_admitters WHERE room_id = $1 AND user_id = $2")
-            .bind(room_id)
-            .bind(user_id)
-            .execute(&state.db)
-            .await?;
-    }
     Ok(())
 }
 
@@ -511,6 +444,62 @@ pub async fn join_room(
         .map(Json)
 }
 
+fn access(db: &sqlx::PgPool) -> PgRoomAccess {
+    PgRoomAccess {
+        db: db.clone(),
+        colleagues: crate::org::sql_active_colleagues,
+    }
+}
+
+/// Quem é a pessoa que entra, e a assinatura do token dela.
+struct Desk<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl EntryDesk for Desk<'_> {
+    fn was_called(&self, room_code: &str, user: Uuid) -> bool {
+        self.0.presence.is_invited(room_code, user)
+    }
+
+    async fn username(&self, user: Uuid) -> Result<String, DomainError> {
+        let user = crate::users::fetch_public(&self.0.db, user).await;
+        Ok(user.map_err(crate::sessions::to_domain)?.username)
+    }
+
+    async fn is_sso(&self, user: Uuid) -> bool {
+        crate::users::is_sso_account(&self.0.db, user).await
+    }
+
+    async fn title(&self, owner: Uuid, user: Uuid) -> Option<String> {
+        crate::org::title_alongside(self.0, owner, user).await
+    }
+
+    fn sign(&self, room: &room::Room, pass: &EntryPass) -> Result<String, DomainError> {
+        let now = Utc::now().timestamp();
+        let claims = Claims {
+            sub: pass.user_id,
+            typ: "room".into(),
+            iat: now,
+            exp: now + self.0.config.room_token_ttl_secs,
+            room: Some(room.id),
+            name: Some(pass.username.clone()),
+            topo: Some(room.topology.clone()),
+            owner: room.owner_id == pass.user_id,
+            // Sem entrada directa → sala de espera.
+            wait: room.waiting_room || !pass.access.direct,
+            adm: pass.access.admitter,
+            is_bot: false,
+            origin: Some(pass.origin.into()),
+            title: pass.title.clone(),
+            lobby: Some(!pass.access.direct),
+            wr: Some(room.waiting_room),
+            guest: false,
+            embed: pass.embed,
+            sid: pass.session,
+        };
+        sign_jwt(&self.0.config.jwt_secret, &claims).map_err(crate::sessions::to_domain)
+    }
+}
+
 /// A entrada de uma pessoa COM conta numa sala: regista a participação e
 /// assina o token de sala. Um só sítio decide quem entra directo, quem espera
 /// e quem admite — pela sessão do Meet (`join_room`) ou por um bilhete de
@@ -522,90 +511,19 @@ pub(crate) async fn enter(
     embed: bool,
     room: Room,
 ) -> Result<JoinRoomResp, ApiError> {
-    // Quem tem o código pode entrar (link-join estilo Meet), MAS só entra DIRETO
-    // quem é dono ou está na AGENDA da reunião (convidado explícito). Um colega
-    // de organização que apenas recebeu o link — ou um externo — vai para a SALA
-    // DE ESPERA e é admitido pelo anfitrião (ou por um co-anfitrião promovido).
-    // Isto reconcilia o isolamento multi-tenant com a partilha por link.
-    let mut access = room_access(state, user_id, &room).await?;
-    if state.presence.is_invited(&room.code, user_id) {
-        access.authorized = true;
-        access.direct = true;
-    }
-    let authorized = access.authorized;
-    let user = crate::users::fetch_public(&state.db, user_id).await?;
-
-    // Só regista participação (acesso a gravações/atas) para membros/convidados —
-    // um convidado externo não ganha acesso ao histórico só por ter o link.
-    if authorized {
-        sqlx::query(
-            "INSERT INTO room_participants (room_id, user_id) VALUES ($1, $2)
-             ON CONFLICT (room_id, user_id) DO NOTHING",
-        )
-        .bind(room.id)
-        .bind(user_id)
-        .execute(&state.db)
-        .await?;
-    }
-
-    // Origem e cargo decidem-se AQUI, do lado do servidor, e viajam assinados
-    // no token: o cliente não tem como se declarar «sso» nem inventar um cargo.
-    let origin = if !authorized {
-        "guest"
-    } else if crate::users::is_sso_account(&state.db, user_id).await {
-        "sso"
-    } else {
-        "password"
+    let service = RoomEntryService {
+        repository: access(&state.db),
+        desk: Desk(state),
     };
-    let title = if authorized {
-        crate::org::title_alongside(state, room.owner_id, user_id).await
-    } else {
-        None
-    };
-
-    let now = Utc::now().timestamp();
-    let room_token = sign_jwt(
-        &state.config.jwt_secret,
-        &Claims {
-            sub: user_id,
-            typ: "room".into(),
-            iat: now,
-            exp: now + state.config.room_token_ttl_secs,
-            room: Some(room.id),
-            name: Some(user.username),
-            topo: Some(room.topology.clone()),
-            owner: room.owner_id == user_id,
-            wait: room.waiting_room || !access.direct, // sem entrada direta → sala de espera
-            adm: access.admitter, // anfitrião ou co-anfitrião persistido pode admitir
-            is_bot: false,        // join normal de utilizador humano
-            origin: Some(origin.into()),
-            title,
-            lobby: Some(!access.direct),
-            wr: Some(room.waiting_room),
-            guest: false,
-            embed,
-            // A sessão de onde se entra: terminá-la fecha também este /ws.
-            sid,
-        },
-    )?;
-
-    // `scheduled` = existe uma reunião agendada (agenda/calendário) para esta
-    // sala. Chamadas instantâneas (sem agenda) são salas virtuais: o único
-    // artefacto persistente é a gravação (a ata é no-op sem reunião associada).
-    let scheduled: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM meetings WHERE room_code = $1)")
-            .bind(&room.code)
-            .fetch_one(&state.db)
-            .await?;
-
+    let entered = service.enter(user_id, sid, embed, &from_dto(&room)).await?;
     let join_preferences = crate::account::load_join_preferences(&state.db, user_id)
         .await?
         .into();
     Ok(JoinRoomResp {
         room,
-        ws_path: format!("/ws?token={room_token}"),
-        room_token,
-        scheduled,
+        ws_path: format!("/ws?token={}", entered.token),
+        room_token: entered.token,
+        scheduled: entered.scheduled,
         join_preferences,
     })
 }
