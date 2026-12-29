@@ -25,7 +25,7 @@ async fn connect_phone(app: &TestApp, a: &Account) -> String {
     let agent = gw["token"].as_str().unwrap().to_string();
     let phone = json!({"device_key": "phone-1", "vendor_id": "04e8", "product_id": "6860",
         "manufacturer": "Samsung", "product": "A14", "serial": null, "kind": "android_adb",
-        "transport": "adb", "port": null, "capable": true, "reason": null,
+        "transport": "at_serial", "port": null, "capable": true, "reason": null,
         "operator_name": "UNITEL", "signal_percent": 70});
     let (st, v) = app
         .put(
