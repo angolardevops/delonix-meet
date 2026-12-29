@@ -36,5 +36,6 @@ pub mod extension_provisioning;
 pub mod money;
 pub mod number;
 pub mod ports;
+pub mod pricing;
 pub mod routing;
 pub mod trunk;

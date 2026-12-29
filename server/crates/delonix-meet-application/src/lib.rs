@@ -77,6 +77,7 @@ pub mod stats;
 pub mod storage_settings;
 pub mod stream_destinations;
 pub mod structure;
+pub mod telephony_pricing;
 pub mod tenant;
 pub mod transcription;
 pub mod tv_broadcast;
