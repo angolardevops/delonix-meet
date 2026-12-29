@@ -15,7 +15,11 @@
 //! requested → ended   (pedido de paragem antes de alguém a ter arrancado)
 //! ```
 
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use delonix_meet_core::DomainError;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 /// A intenção de quem produz.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +118,60 @@ impl State {
         .map(State::as_str)
         .collect()
     }
+}
+
+/// Uma emissão pedida para um canal, com os estados como a base os guarda.
+#[derive(Debug, Clone)]
+pub struct Broadcast {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub channel_id: Uuid,
+    /// Ver [`Desired`].
+    pub desired_state: String,
+    /// Ver [`State`].
+    pub state: String,
+    pub failure_reason: Option<String>,
+    pub requested_by: Uuid,
+    pub requested_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+/// Um canal de uma organização: tudo o que se pergunta ao repositório é
+/// dentro dele.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelRef {
+    pub org_id: Uuid,
+    pub id: Uuid,
+}
+
+/// Descendente por `(requested_at, id)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cursor {
+    pub at: DateTime<Utc>,
+    pub id: Uuid,
+}
+
+#[async_trait]
+pub trait BroadcastRepository: Send + Sync {
+    async fn channel_exists(&self, channel: ChannelRef) -> Result<bool, DomainError>;
+    /// `None` quando o canal já tem uma emissão por terminar.
+    async fn request(
+        &self,
+        channel: ChannelRef,
+        id: Uuid,
+        requested_by: Uuid,
+    ) -> Result<Option<Broadcast>, DomainError>;
+    async fn list(
+        &self,
+        channel: ChannelRef,
+        after: Option<&Cursor>,
+        limit: i64,
+    ) -> Result<Vec<Broadcast>, DomainError>;
+    async fn get(&self, channel: ChannelRef, id: Uuid) -> Result<Option<Broadcast>, DomainError>;
+    /// Uma emissão que ninguém chegou a arrancar fecha-se logo; as outras
+    /// encerra-as o executor. `None` se já acabou ou não existe.
+    async fn stop(&self, channel: ChannelRef, id: Uuid) -> Result<Option<Broadcast>, DomainError>;
 }
 
 #[cfg(test)]

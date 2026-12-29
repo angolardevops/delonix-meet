@@ -78,6 +78,7 @@ pub mod stream_destinations;
 pub mod structure;
 pub mod tenant;
 pub mod transcription;
+pub mod tv_broadcast;
 pub mod tv_channel;
 pub mod webhooks;
 pub mod whiteboard_library;
