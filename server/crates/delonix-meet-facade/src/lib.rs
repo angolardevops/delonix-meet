@@ -16,6 +16,7 @@ pub mod agenda;
 pub mod api_key;
 pub mod availability;
 pub mod bulk;
+pub mod call_log;
 pub mod caller;
 pub mod data_export;
 pub mod department;

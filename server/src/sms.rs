@@ -2412,7 +2412,11 @@ pub async fn overview(
             let balance = match (d.balance_e4, d.balance_currency.as_deref()) {
                 (Some(e4), Some(c)) => delonix_meet_domain::telephony::money::Currency::parse(c)
                     .ok()
-                    .map(|cur| delonix_meet_domain::telephony::money::Money::new(e4, cur).into()),
+                    .map(|cur| {
+                        crate::telephony_service::money_dto(
+                            delonix_meet_domain::telephony::money::Money::new(e4, cur),
+                        )
+                    }),
                 _ => None,
             };
             SmsChannel {

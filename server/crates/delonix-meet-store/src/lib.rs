@@ -21,4 +21,5 @@ pub mod integration;
 pub mod operations;
 pub mod organization;
 pub mod scheduling;
+pub mod telephony;
 pub mod tenant_tx;

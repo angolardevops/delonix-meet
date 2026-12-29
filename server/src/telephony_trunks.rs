@@ -383,7 +383,7 @@ async fn assemble(
             let current = prices
                 .get(&r.id)
                 .and_then(|p| price_at(p, now))
-                .map(|p| MoneyDto::from(p.price_per_min));
+                .map(|p| crate::telephony_service::money_dto(p.price_per_min));
             Trunk {
                 gateway_name: gateway_name(r.id),
                 status: TrunkStatus {
@@ -1184,7 +1184,10 @@ pub async fn list_prices(
             Ok(Price {
                 id,
                 trunk_id,
-                price_per_min: Money::new(e4, Currency::parse(&cur)?).into(),
+                price_per_min: crate::telephony_service::money_dto(Money::new(
+                    e4,
+                    Currency::parse(&cur)?,
+                )),
                 valid_from,
                 in_force: in_force == Some(id),
                 created_at,
@@ -1250,7 +1253,7 @@ pub async fn create_price(
         Json(Price {
             id,
             trunk_id,
-            price_per_min: price.into(),
+            price_per_min: crate::telephony_service::money_dto(price),
             valid_from,
             in_force: valid_from <= Utc::now(),
             created_at: Utc::now(),

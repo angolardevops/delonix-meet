@@ -12,7 +12,7 @@ use delonix_meet_core::DomainError;
 use delonix_meet_domain::telephony::{
     cost::{price_at, PricePoint},
     dial_plan::{resolve, DialRule, Pattern, Resolution, ResolutionOutcome, RuleAction, TrunkRef},
-    money::{format_e4, Currency, Money},
+    money::{Currency, Money},
     number::{mask, parse_dialed, DialedNumber},
     ports::{
         gateway_name, AfterAnswer, CallEvent, CallEventSink, CallOriginator, DialLeg,
@@ -115,23 +115,8 @@ impl Adapters {
 //  Tipos de fronteira
 // ============================================================
 
-/// Dinheiro na API: texto decimal + moeda (nunca um número JSON).
-#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
-pub struct MoneyDto {
-    /// Decimal com 4 casas, p.ex. `"9.4000"`.
-    pub amount: String,
-    /// `AOA` | `USD`.
-    pub currency: String,
-}
-
-impl From<Money> for MoneyDto {
-    fn from(m: Money) -> Self {
-        Self {
-            amount: format_e4(m.amount_e4),
-            currency: m.currency.as_str().to_string(),
-        }
-    }
-}
+pub(crate) use delonix_meet_application::call_log::money_dto;
+pub use delonix_meet_facade::call_log::MoneyDto;
 
 pub(crate) fn port_error(e: PortError) -> ApiError {
     match e {
