@@ -85,18 +85,33 @@ pub fn voz_de(lingua: &str) -> Option<&'static Voz> {
 
 // ---------- As regras ----------
 
-/// Pode-se acrescentar `nova` às `activas` de uma sala cuja origem é `origem`?
+/// A língua sem a região: `pt` de `pt-PT`, `pt-AO` ou `pt_BR`.
+///
+/// É o código curto que a tradução local conhece, e é por ele que se decide se
+/// duas pessoas falam a mesma língua — o sotaque não pede tradução.
+pub fn base_language(tag: &str) -> &str {
+    tag.split(['-', '_']).next().unwrap_or(tag)
+}
+
+/// Uma frase dita em `spoken` precisa de ser dobrada para a pista `target`?
+///
+/// **A origem é de quem FALA, não da sala.** Numa reunião com um orador em
+/// francês e outro em português, a pista portuguesa dobra o primeiro e cala-se
+/// no segundo: a língua de origem já se ouve e não se sintetiza (ADR-0030).
+/// Fixar uma origem por sala tornava impossível exactamente esse caso.
+///
+/// `None` = um cliente antigo que não diz em que língua fala: dobra-se, porque
+/// calar deixava quem escolheu a pista sem saber que perdeu uma frase.
+pub fn needs_dubbing(spoken: Option<&str>, target: &str) -> bool {
+    spoken.is_none_or(|s| !base_language(s).eq_ignore_ascii_case(base_language(target)))
+}
+
+/// Pode-se acrescentar `nova` às línguas `activas` de uma sala?
 ///
 /// A ordem das recusas é a ordem pela qual elas interessam a quem pede: o que
 /// não existe antes do que não cabe, porque dizer «não cabem mais» a quem pediu
 /// uma língua que nunca vamos ter manda-o tirar outra por nada.
-pub fn pode_acrescentar(activas: &[String], origem: &str, nova: &str) -> Result<(), DomainError> {
-    if nova == origem {
-        return Err(DomainError::invalid(
-            "dubbing.same_as_source",
-            "a língua de origem já se ouve na sala — não se dobra para si mesma",
-        ));
-    }
+pub fn pode_acrescentar(activas: &[String], nova: &str) -> Result<(), DomainError> {
     if voz_de(nova).is_none() {
         return Err(DomainError::invalid(
             "dubbing.no_voice",
@@ -135,12 +150,7 @@ mod tests {
         // lista de activas, que é o que a sala guarda).
         let tres = v(&["en-US", "fr-FR", "es-ES"]);
         assert_eq!(tres.len(), MAX_LINGUAS);
-        let e = pode_acrescentar(&tres, "pt-PT", "pt-PT").unwrap_err();
-        // A origem bate primeiro — é a recusa mais barata e a mais clara.
-        assert_eq!(e.code, "dubbing.same_as_source");
-
-        // Com uma origem diferente, o tecto é que fala.
-        let e = pode_acrescentar(&tres, "en-GB", "pt-PT").unwrap_err();
+        let e = pode_acrescentar(&tres, "pt-PT").unwrap_err();
         assert_eq!(e.code, "dubbing.too_many_languages");
         assert!(
             e.message.contains('3'),
@@ -152,16 +162,31 @@ mod tests {
     #[test]
     fn tirar_uma_lingua_liberta_a_vaga() {
         let cheia = v(&["en-US", "fr-FR", "es-ES"]);
-        assert!(pode_acrescentar(&cheia, "en-GB", "pt-PT").is_err());
+        assert!(pode_acrescentar(&cheia, "pt-PT").is_err());
         // O tecto é de línguas ACTIVAS, não de línguas já pedidas na sessão.
         let depois = v(&["en-US", "fr-FR"]);
-        assert!(pode_acrescentar(&depois, "en-GB", "pt-PT").is_ok());
+        assert!(pode_acrescentar(&depois, "pt-PT").is_ok());
+    }
+
+    /// O defeito que tornava a dobragem impossível de ligar: a origem estava
+    /// fixa em `pt-PT` e a única voz é `pt-PT`, logo TODO o pedido era recusado.
+    #[test]
+    fn todas_as_vozes_do_catalogo_se_conseguem_ligar_numa_sala_vazia() {
+        assert!(!CATALOGO.is_empty());
+        for voz in CATALOGO {
+            assert!(pode_acrescentar(&[], voz.lingua).is_ok(), "{}", voz.lingua);
+        }
     }
 
     #[test]
-    fn a_lingua_de_origem_nao_conta_nem_se_dobra_para_si_mesma() {
-        let e = pode_acrescentar(&[], "pt-PT", "pt-PT").unwrap_err();
-        assert_eq!(e.code, "dubbing.same_as_source");
+    fn a_lingua_de_quem_fala_nao_se_dobra_para_si_mesma() {
+        assert!(needs_dubbing(Some("fr-FR"), "pt-PT"));
+        assert!(!needs_dubbing(Some("pt-PT"), "pt-PT"));
+        // O sotaque não pede tradução.
+        assert!(!needs_dubbing(Some("pt-AO"), "pt-PT"));
+        assert!(!needs_dubbing(Some("PT"), "pt-PT"));
+        // Cliente antigo, que não diz em que língua fala.
+        assert!(needs_dubbing(None, "pt-PT"));
     }
 
     #[test]
@@ -171,7 +196,7 @@ mod tests {
         // espaço. A recusa tem de ser «não há voz», e ANTES de «não cabem
         // mais».
         let cheia = v(&["en-US", "fr-FR", "es-ES"]);
-        let e = pode_acrescentar(&cheia, "en-GB", "ja-JP").unwrap_err();
+        let e = pode_acrescentar(&cheia, "ja-JP").unwrap_err();
         assert_eq!(e.code, "dubbing.no_voice");
     }
 
@@ -196,7 +221,7 @@ mod tests {
     #[test]
     fn repetir_uma_lingua_activa_e_recusado() {
         let a = v(&["pt-PT"]);
-        let e = pode_acrescentar(&a, "en-GB", "pt-PT").unwrap_err();
+        let e = pode_acrescentar(&a, "pt-PT").unwrap_err();
         assert_eq!(e.code, "dubbing.already_on");
     }
 }

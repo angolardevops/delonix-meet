@@ -3902,3 +3902,30 @@ com o produto sabotado.
 
 **Ficheiros:** `web/e2e/tempos.mjs`, `web/e2e/lib/tempos-veredicto.mjs`,
 `web/e2e/lib/tempos-veredicto.test.mjs`.
+
+### R314 — A dobragem estava fundida, testada, e era impossível de ligar
+
+**Sintoma.** Nenhum: ninguém se queixou porque não havia botão. Medido a
+2026-12-28 ao ler o ADR-0030 contra o código, com a suite toda verde.
+
+**Causa.** Quatro defeitos independentes em série, cada um suficiente:
+
+1. a origem da sala estava fixa em `pt-PT` e a única voz é `pt-PT` — ligar era
+   recusado sempre, com `same_as_source`;
+2. `ai::translate` só conhece códigos curtos (`pt`) e recebia `pt-PT` — toda a
+   frase se calava, e o aquecimento do modelo (`en-US`) também nunca aqueceu;
+3. o cliente entregava o stream `dub-<língua>` ao `setPeers`, que procura um
+   participante com esse id — não há nenhum, e o som deitava-se fora;
+4. `setLingua` existia no hook e nenhum ecrã a chamava.
+
+Os testes provavam as peças: o do SFU chamava `publish_dub_audio` directamente,
+com `en-US`, uma língua que o catálogo nem tem.
+
+**Regra.** Uma funcionalidade só está feita com UM teste que entra por onde a
+pessoa entra (aqui, a mensagem do `/ws`) e sai por onde ela sai, com falsos só
+no que é de terceiros. E um catálogo prova-se por inteiro: cada entrada tem de
+se conseguir ligar e traduzir.
+
+**Ficheiros:** `server/tests/dubbing.rs`, `server/src/dubbing.rs`,
+`server/crates/delonix-meet-domain/src/conferencing/dubbing.rs`,
+`web/src/room/dobragem.ts`, `web/src/room/useDobragem.ts`.

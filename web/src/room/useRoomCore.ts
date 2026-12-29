@@ -43,6 +43,9 @@ export interface Presentation {
  * setter.
  */
 export interface RoomCore {
+  /** A pista de dobragem que este dispositivo recebe (`dub-<língua>`), se alguma. */
+  dubStream: { lang: string; stream: MediaStream } | null
+  setDubStream: Dispatch<SetStateAction<{ lang: string; stream: MediaStream } | null>>
   code: string
   signal: RoomSignal
   roomState: RoomState
@@ -117,6 +120,7 @@ export function useRoomCore(code: string, initialState: RoomState): RoomCore {
   const [peers, setPeers] = useState<RemotePeer[]>([])
   const [presentation, setPresentation] = useState<Presentation | null>(null)
   const [sharing, setSharing] = useState(false)
+  const [dubStream, setDubStream] = useState<{ lang: string; stream: MediaStream } | null>(null)
   const [speaking, setSpeaking] = useState<Set<string>>(() => new Set())
   const updateSpeaking = useCallback(
     (s: Set<string>) => setSpeaking((prev) => (sameSet(prev, s) ? prev : new Set(s))),
@@ -153,6 +157,8 @@ export function useRoomCore(code: string, initialState: RoomState): RoomCore {
     setPresentation,
     sharing,
     setSharing,
+    dubStream,
+    setDubStream,
     speaking,
     updateSpeaking,
     callRef: useRef<Call | null>(null),

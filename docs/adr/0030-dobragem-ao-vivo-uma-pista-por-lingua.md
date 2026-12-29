@@ -252,6 +252,31 @@ como de Portugal, a GPL-3.0 do motor aceita-se confinada a uma imagem própria n
 molde da D3, e o tecto é de 3 línguas activas por sala. Este ADR passa a
 **Aceite** e a dobragem pode ser construída.
 
+## Estado da execução (2026-12-28)
+
+A cadeia entrou no #346 e **não se conseguia ouvir**: cada peça passava nos seus
+testes e nenhum percorria o caminho de uma pessoa (R314). O que ficou decidido
+ao corrigi-la, e que afina o texto acima:
+
+- **A língua de origem é de quem FALA, não da sala.** Cada frase traz a língua
+  em que foi dita; a pista portuguesa dobra o orador francês e cala-se no
+  português. Uma origem única por sala recusava sempre a única voz que há.
+- **Baixa-se o original só com a pista a falar**, e só o de quem se sabe que
+  fala outra língua. Uma frase falhada põe a pista em `stalled` e o original
+  volta sozinho — é o «Risco que se nomeia», cumprido.
+- **O atraso mostrado é o medido**: do fim da fala ao primeiro som, por língua.
+- **Uma sala E2EE não se dobra** (`dubbing.e2ee`): a voz nasce no servidor, que
+  não tem a chave.
+- **As vagas são próprias** (`DUBBING_MAX_CONCURRENT`, 3 por nó), repartidas por
+  organização com o `fair_slots`. Não se partilha o tecto do `ai_studio` (§5):
+  com a omissão de 1 por organização, um resumo no Estúdio calava a dobragem.
+- **Ligar exige `studio.generate_captions`**, que por omissão só o proprietário
+  e o administrador têm. Numa conta particular decide o dono da sala.
+
+**Por fazer:** a tool `room_live_translation_set` (§5); o `tts-server` no chart
+e nos manifestos, sem os quais isto não chega a um cluster; e vozes que não a
+portuguesa — o catálogo tem uma, logo só se dobra PARA português.
+
 ## Consequências
 
 - **Boas:** o atraso é um número medido e não uma promessa; a soberania
