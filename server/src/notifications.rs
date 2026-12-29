@@ -106,7 +106,7 @@ pub struct ApiDoc;
 
 /// A minha caixa de notificações, mais recentes primeiro.
 #[utoipa::path(
-    get, path = "/api/users/me/notifications", tag = "notifications",
+    get, path = "/api/users/me/notifications", operation_id = "list_notifications", tag = "notifications",
     security(("session" = [])),
     params(ListQuery),
     responses(
@@ -160,7 +160,7 @@ pub async fn list(
 
 /// Uma notificação minha.
 #[utoipa::path(
-    get, path = "/api/users/me/notifications/{notification_id}", tag = "notifications",
+    get, path = "/api/users/me/notifications/{notification_id}", operation_id = "get_notification", tag = "notifications",
     security(("session" = [])),
     params(("notification_id" = Uuid, Path)),
     responses(
@@ -188,7 +188,7 @@ pub async fn get_one(
 /// Marca como lida ou não lida. Marcar como lida o que já está lido mantém a
 /// data da primeira leitura.
 #[utoipa::path(
-    patch, path = "/api/users/me/notifications/{notification_id}", tag = "notifications",
+    patch, path = "/api/users/me/notifications/{notification_id}", operation_id = "update_notification", tag = "notifications",
     security(("session" = [])),
     params(("notification_id" = Uuid, Path)),
     request_body = UpdateNotificationReq,
@@ -246,7 +246,7 @@ pub async fn mark_all_read(
 
 /// Apaga uma notificação minha.
 #[utoipa::path(
-    delete, path = "/api/users/me/notifications/{notification_id}", tag = "notifications",
+    delete, path = "/api/users/me/notifications/{notification_id}", operation_id = "delete_notification", tag = "notifications",
     security(("session" = [])),
     params(("notification_id" = Uuid, Path)),
     responses(

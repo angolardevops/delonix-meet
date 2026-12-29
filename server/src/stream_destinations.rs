@@ -106,7 +106,7 @@ pub struct ApiDoc;
 
 /// Destinos da organização, paginados por data de criação.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/stream-destinations", tag = "stream-destinations",
+    get, path = "/api/orgs/{org_id}/stream-destinations", operation_id = "list_stream_destinations", tag = "stream-destinations",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ListQuery),
     responses(
@@ -132,7 +132,7 @@ pub async fn list(
 
 /// Cria um destino. A chave (se vier) é cifrada e devolvida só nesta resposta.
 #[utoipa::path(
-    post, path = "/api/orgs/{org_id}/stream-destinations", tag = "stream-destinations",
+    post, path = "/api/orgs/{org_id}/stream-destinations", operation_id = "create_stream_destination", tag = "stream-destinations",
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     request_body = CreateStreamDestinationReq,
@@ -159,7 +159,7 @@ pub async fn create(
 
 /// Um destino (sem a chave).
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/stream-destinations/{dest_id}", tag = "stream-destinations",
+    get, path = "/api/orgs/{org_id}/stream-destinations/{dest_id}", operation_id = "get_stream_destination", tag = "stream-destinations",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("dest_id" = Uuid, Path)),
     responses(
@@ -179,7 +179,7 @@ pub async fn get_one(
 
 /// Altera rótulo, URL ou estado. A chave NÃO se altera aqui: é `rotate-key`.
 #[utoipa::path(
-    patch, path = "/api/orgs/{org_id}/stream-destinations/{dest_id}", tag = "stream-destinations",
+    patch, path = "/api/orgs/{org_id}/stream-destinations/{dest_id}", operation_id = "update_stream_destination", tag = "stream-destinations",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("dest_id" = Uuid, Path)),
     request_body = UpdateStreamDestinationReq,
@@ -228,7 +228,7 @@ pub async fn rotate_key(
 
 /// Apaga um destino.
 #[utoipa::path(
-    delete, path = "/api/orgs/{org_id}/stream-destinations/{dest_id}", tag = "stream-destinations",
+    delete, path = "/api/orgs/{org_id}/stream-destinations/{dest_id}", operation_id = "delete_stream_destination", tag = "stream-destinations",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("dest_id" = Uuid, Path)),
     responses(

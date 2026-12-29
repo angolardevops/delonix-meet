@@ -420,7 +420,7 @@ async fn sms_admin(state: &AppState, org_id: Uuid, user_id: Uuid) -> Result<Call
 /// Admin vê as mensagens da org; um membro vê só as que ELE enviou, com o
 /// número mascarado — é assim que acompanha o estado do SMS que mandou.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/sms/messages", tag = "sms",
+    get, path = "/api/orgs/{org_id}/sms/messages", operation_id = "list_sms_messages", tag = "sms",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), PageQuery),
     responses(

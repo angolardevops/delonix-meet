@@ -133,7 +133,7 @@ async fn carregar(state: &AppState, org_id: Uuid) -> Result<Option<OrgMailSettin
 /// O SMTP desta organização. `404` quando ela não configurou nenhum — e aí o
 /// correio dela sai pelo relay do operador.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/mail-settings", tag = "org",
+    get, path = "/api/orgs/{org_id}/mail-settings", operation_id = "get_mail_settings", tag = "org",
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     responses(
@@ -158,7 +158,7 @@ pub async fn get_settings(
 
 /// Grava (ou substitui) o SMTP desta organização.
 #[utoipa::path(
-    put, path = "/api/orgs/{org_id}/mail-settings", tag = "org",
+    put, path = "/api/orgs/{org_id}/mail-settings", operation_id = "put_mail_settings", tag = "org",
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     request_body = PutOrgMailSettingsReq,
@@ -420,7 +420,7 @@ const COLUNAS_MSG: &str = "id, purpose, to_address, subject, status, attempt, er
 /// (são da pessoa, não da empresa), e por isso nunca entram nesta listagem —
 /// nem o seu token de uso único, que vai no corpo.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/mail-messages", tag = "org",
+    get, path = "/api/orgs/{org_id}/mail-messages", operation_id = "list_mail_messages", tag = "org",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), MailListQuery),
     responses(

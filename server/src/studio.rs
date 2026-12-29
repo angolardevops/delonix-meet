@@ -868,7 +868,7 @@ struct RedeemRow {
 /// O telefone troca o código por um token de fonte. Rota PÚBLICA (sem conta),
 /// com rate-limit por IP e 5 tentativas por código.
 #[utoipa::path(
-    post, path = "/api/studio-pairings", tag = "studio",
+    post, path = "/api/studio-pairings", operation_id = "redeem_studio_pairing", tag = "studio",
     request_body = RedeemReq,
     responses(
         (status = 201, body = Pairing),

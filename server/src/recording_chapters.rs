@@ -79,7 +79,7 @@ fn service(
 /// torna-o manual (a próxima geração automática já não lhe toca). Um corpo
 /// sem `t_ms` nem `title` não corrige nada e deixa a origem como está.
 #[utoipa::path(
-    patch, path = "/api/recordings/{recording_id}/chapters/{chapter_id}", tag = "recordings",
+    patch, path = "/api/recordings/{recording_id}/chapters/{chapter_id}", operation_id = "update_recording_chapter", tag = "recordings",
     security(("session" = [])),
     params(("recording_id" = Uuid, Path, description = "Gravação."), ("chapter_id" = Uuid, Path, description = "Capítulo.")),
     request_body = PatchChapterReq,
@@ -135,7 +135,7 @@ pub async fn generation(
 /// sem LLM, ou com uma resposta sem capítulos utilizáveis → `503`. O estado da
 /// última geração lê-se em `GET …/chapters/generation`.
 #[utoipa::path(
-    post, path = "/api/recordings/{recording_id}/chapters/generate", tag = "recordings",
+    post, path = "/api/recordings/{recording_id}/chapters/generate", operation_id = "generate_recording_chapters", tag = "recordings",
     security(("session" = [])),
     params(("recording_id" = Uuid, Path, description = "Gravação.")),
     responses(

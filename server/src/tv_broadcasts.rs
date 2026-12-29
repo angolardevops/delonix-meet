@@ -118,7 +118,7 @@ pub async fn request_live(
 
 /// Histórico de emissões do canal, da mais recente para a mais antiga.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/tv/channels/{channel_id}/broadcasts", tag = "tv-broadcasts",
+    get, path = "/api/orgs/{org_id}/tv/channels/{channel_id}/broadcasts", operation_id = "list_tv_broadcasts", tag = "tv-broadcasts",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("channel_id" = Uuid, Path), ListQuery),
     responses(
@@ -145,7 +145,7 @@ pub async fn list(
 
 /// Uma sessão.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/tv/channels/{channel_id}/broadcasts/{broadcast_id}", tag = "tv-broadcasts",
+    get, path = "/api/orgs/{org_id}/tv/channels/{channel_id}/broadcasts/{broadcast_id}", operation_id = "get_tv_broadcast", tag = "tv-broadcasts",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("channel_id" = Uuid, Path), ("broadcast_id" = Uuid, Path)),
     responses(

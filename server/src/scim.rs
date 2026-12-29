@@ -689,7 +689,7 @@ pub struct ApiDoc;
 /// organização desligada dava um token que nunca autenticava (o defeito que o
 /// Odoo já teve).
 #[utoipa::path(
-    post, path = "/api/orgs/{org_id}/scim/rotate-token", tag = "scim",
+    post, path = "/api/orgs/{org_id}/scim/rotate-token", operation_id = "rotate_scim_token", tag = "scim",
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     responses(

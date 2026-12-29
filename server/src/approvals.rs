@@ -254,7 +254,7 @@ async fn can_see_queue(state: &AppState, org_id: Uuid, user: Uuid) -> Result<boo
 
 /// Pedidos de aprovação da organização (quem gere papéis vê todos; os outros, os seus).
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/approval-requests", tag = "authorization",
+    get, path = "/api/orgs/{org_id}/approval-requests", operation_id = "list_approval_requests", tag = "authorization",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ListQuery),
     responses(
@@ -343,7 +343,7 @@ async fn load(
 
 /// Um pedido.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/approval-requests/{request_id}", tag = "authorization",
+    get, path = "/api/orgs/{org_id}/approval-requests/{request_id}", operation_id = "get_approval_request", tag = "authorization",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("request_id" = Uuid, Path)),
     responses(

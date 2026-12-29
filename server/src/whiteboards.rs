@@ -44,7 +44,7 @@ pub struct ApiDoc;
 /// Guarda um quadro na biblioteca da organização do utilizador (a primeira,
 /// se tiver várias). PNG até 8 MiB, validado pela assinatura.
 #[utoipa::path(
-    post, path = "/api/whiteboards", tag = "whiteboards",
+    post, path = "/api/whiteboards", operation_id = "save_whiteboard", tag = "whiteboards",
     security(("session" = [])),
     request_body = SaveReq,
     responses(
@@ -65,7 +65,7 @@ pub async fn save(
 /// Lista os quadros das organizações a que o utilizador pertence (máx. 200,
 /// mais recentes primeiro).
 #[utoipa::path(
-    get, path = "/api/whiteboards", tag = "whiteboards",
+    get, path = "/api/whiteboards", operation_id = "list_whiteboards", tag = "whiteboards",
     security(("session" = [])),
     params(crate::search::SearchParams),
     responses(
@@ -88,7 +88,7 @@ pub async fn list(
 
 /// Metadados de um quadro (sem a imagem).
 #[utoipa::path(
-    get, path = "/api/whiteboards/{whiteboard_id}", tag = "whiteboards",
+    get, path = "/api/whiteboards/{whiteboard_id}", operation_id = "get_whiteboard", tag = "whiteboards",
     security(("session" = [])),
     params(("whiteboard_id" = Uuid, Path)),
     responses(
@@ -211,7 +211,7 @@ pub async fn signed_url(
 
 /// Apaga um quadro — dono ou admin da org.
 #[utoipa::path(
-    delete, path = "/api/whiteboards/{whiteboard_id}", tag = "whiteboards",
+    delete, path = "/api/whiteboards/{whiteboard_id}", operation_id = "delete_whiteboard", tag = "whiteboards",
     security(("session" = [])),
     params(("whiteboard_id" = Uuid, Path)),
     responses(

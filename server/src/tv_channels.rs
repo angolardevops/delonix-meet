@@ -111,7 +111,7 @@ pub struct ApiDoc;
 
 /// Canais da organização, paginados por data de criação.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/tv/channels", tag = "tv-channels",
+    get, path = "/api/orgs/{org_id}/tv/channels", operation_id = "list_tv_channels", tag = "tv-channels",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ListQuery),
     responses(
@@ -137,7 +137,7 @@ pub async fn list(
 
 /// Cria um canal (em `draft`).
 #[utoipa::path(
-    post, path = "/api/orgs/{org_id}/tv/channels", tag = "tv-channels",
+    post, path = "/api/orgs/{org_id}/tv/channels", operation_id = "create_tv_channel", tag = "tv-channels",
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     request_body = CreateTvChannelReq,
@@ -163,7 +163,7 @@ pub async fn create(
 
 /// Um canal.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/tv/channels/{channel_id}", tag = "tv-channels",
+    get, path = "/api/orgs/{org_id}/tv/channels/{channel_id}", operation_id = "get_tv_channel", tag = "tv-channels",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("channel_id" = Uuid, Path)),
     responses(
@@ -189,7 +189,7 @@ pub async fn get_one(
 /// outra pessoa o alterou, é `409` e nada se escreve (RNF-10). O endereço
 /// (`slug`) não se altera: é a identidade pública do canal.
 #[utoipa::path(
-    patch, path = "/api/orgs/{org_id}/tv/channels/{channel_id}", tag = "tv-channels",
+    patch, path = "/api/orgs/{org_id}/tv/channels/{channel_id}", operation_id = "update_tv_channel", tag = "tv-channels",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("channel_id" = Uuid, Path)),
     request_body = UpdateTvChannelReq,
@@ -217,7 +217,7 @@ pub async fn update(
 
 /// Apaga um canal.
 #[utoipa::path(
-    delete, path = "/api/orgs/{org_id}/tv/channels/{channel_id}", tag = "tv-channels",
+    delete, path = "/api/orgs/{org_id}/tv/channels/{channel_id}", operation_id = "delete_tv_channel", tag = "tv-channels",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("channel_id" = Uuid, Path)),
     responses(

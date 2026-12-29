@@ -14988,7 +14988,7 @@
     },
     "/api/auth/login/mfa/passkey": {
       "post": {
-        "operationId": "login",
+        "operationId": "login_with_passkey",
         "requestBody": {
           "content": {
             "application/json": {
@@ -15466,7 +15466,7 @@
     },
     "/api/diagrams": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_diagrams",
         "responses": {
           "200": {
             "content": {
@@ -15505,7 +15505,7 @@
     },
     "/api/diagrams/{diagram_id}": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "delete_diagram",
         "parameters": [
           {
             "in": "path",
@@ -15552,7 +15552,7 @@
         ]
       },
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_diagram",
         "parameters": [
           {
             "description": "O id que o cliente escolheu (`uid('d')`), não um UUID.",
@@ -15607,7 +15607,7 @@
         ]
       },
       "put": {
-        "operationId": "save",
+        "operationId": "save_diagram",
         "parameters": [
           {
             "in": "path",
@@ -15764,7 +15764,7 @@
     },
     "/api/entry": {
       "post": {
-        "operationId": "redeem",
+        "operationId": "redeem_entry",
         "requestBody": {
           "content": {
             "application/json": {
@@ -16056,7 +16056,7 @@
     },
     "/api/mcp": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "mcp_delete",
         "responses": {
           "401": {
             "content": {
@@ -16083,7 +16083,7 @@
         ]
       },
       "get": {
-        "operationId": "get",
+        "operationId": "mcp_get",
         "responses": {
           "401": {
             "content": {
@@ -16172,7 +16172,7 @@
     },
     "/api/meetings": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_meetings",
         "parameters": [
           {
             "description": "Texto livre: sem acentos, prefixos, erros de escrita.",
@@ -16293,7 +16293,7 @@
         ]
       },
       "post": {
-        "operationId": "create",
+        "operationId": "create_meeting",
         "requestBody": {
           "content": {
             "application/json": {
@@ -16403,7 +16403,7 @@
     },
     "/api/meetings/{meeting_id}": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "delete_meeting",
         "parameters": [
           {
             "description": "Id da reunião",
@@ -16451,7 +16451,7 @@
         ]
       },
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_meeting",
         "parameters": [
           {
             "description": "Id da reunião",
@@ -16507,7 +16507,7 @@
         ]
       },
       "patch": {
-        "operationId": "patch",
+        "operationId": "update_meeting",
         "parameters": [
           {
             "description": "Id da reunião",
@@ -18112,7 +18112,7 @@
     },
     "/api/net-probe": {
       "get": {
-        "operationId": "download",
+        "operationId": "download_net_probe",
         "parameters": [
           {
             "description": "Quantos bytes de ruído devolver (limitado).",
@@ -18162,7 +18162,7 @@
         ]
       },
       "post": {
-        "operationId": "upload",
+        "operationId": "upload_net_probe",
         "requestBody": {
           "content": {
             "application/octet-stream": {
@@ -18515,7 +18515,7 @@
     },
     "/api/oauth/register": {
       "post": {
-        "operationId": "register",
+        "operationId": "register_oauth_client",
         "requestBody": {
           "content": {
             "application/json": {
@@ -18566,7 +18566,7 @@
     "/api/oauth/revoke": {
       "post": {
         "description": "Só revoga refresh tokens. Um access token de MCP vive 15 minutos e é\nverificado contra a sessão em cada pedido — quem quer cortar JÁ termina a\nsessão, que é a porta que existe para isso.",
-        "operationId": "revoke",
+        "operationId": "revoke_oauth_token",
         "requestBody": {
           "content": {
             "application/json": {
@@ -18909,7 +18909,7 @@
     "/api/orgs/{org_id}/ai/status": {
       "get": {
         "description": "Contrato (para o `#[utoipa::path]` na integração com o #81):\n- método/caminho: `GET /api/orgs/{org_id}/ai/status`, `org_id` UUID;\n- autenticação: sessão (`AuthUser`), membro activo da organização;\n- pedido: sem corpo;\n- `200` [`AiStatus`]: `{\"configured\": bool, \"reachable\": bool, \"model\": string,\n  \"model_installed\": bool|null, \"error\": string|null}` — sempre `200` para um\n  membro: é um estado, e a causa vai em `error`;\n- `401` sem sessão · `404` não é membro (não se confirma que a org existe).",
-        "operationId": "status",
+        "operationId": "get_ai_status",
         "parameters": [
           {
             "description": "Organização.",
@@ -19144,7 +19144,7 @@
     },
     "/api/orgs/{org_id}/api-keys": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_api_keys",
         "parameters": [
           {
             "description": "Organização.",
@@ -19213,7 +19213,7 @@
         ]
       },
       "post": {
-        "operationId": "create",
+        "operationId": "create_api_key",
         "parameters": [
           {
             "description": "Organização.",
@@ -19301,7 +19301,7 @@
     },
     "/api/orgs/{org_id}/api-keys/{key_id}": {
       "delete": {
-        "operationId": "revoke",
+        "operationId": "revoke_api_key",
         "parameters": [
           {
             "description": "Organização.",
@@ -19372,7 +19372,7 @@
     },
     "/api/orgs/{org_id}/approval-requests": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_approval_requests",
         "parameters": [
           {
             "in": "path",
@@ -19467,7 +19467,7 @@
     },
     "/api/orgs/{org_id}/approval-requests/{request_id}": {
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_approval_request",
         "parameters": [
           {
             "in": "path",
@@ -19735,7 +19735,7 @@
     },
     "/api/orgs/{org_id}/audit-events": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_audit_events",
         "parameters": [
           {
             "description": "Organização.",
@@ -22536,7 +22536,7 @@
     "/api/orgs/{org_id}/integrations/odoo/rotate-token": {
       "post": {
         "description": "Invalida o token anterior e ACTIVA a integração (`odoo_enabled = true`).",
-        "operationId": "rotate_token",
+        "operationId": "rotate_odoo_token",
         "parameters": [
           {
             "in": "path",
@@ -23048,7 +23048,7 @@
     },
     "/api/orgs/{org_id}/legal-holds": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_legal_holds",
         "parameters": [
           {
             "description": "Organização.",
@@ -23114,7 +23114,7 @@
         ]
       },
       "post": {
-        "operationId": "create",
+        "operationId": "create_legal_hold",
         "parameters": [
           {
             "description": "Organização.",
@@ -23290,7 +23290,7 @@
     },
     "/api/orgs/{org_id}/live-pages": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_live_pages",
         "parameters": [
           {
             "in": "path",
@@ -23393,7 +23393,7 @@
         ]
       },
       "post": {
-        "operationId": "create",
+        "operationId": "create_live_page",
         "parameters": [
           {
             "in": "path",
@@ -23487,7 +23487,7 @@
     },
     "/api/orgs/{org_id}/live-pages/{page_id}": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "delete_live_page",
         "parameters": [
           {
             "in": "path",
@@ -23564,7 +23564,7 @@
         ]
       },
       "patch": {
-        "operationId": "update",
+        "operationId": "update_live_page",
         "parameters": [
           {
             "in": "path",
@@ -23661,7 +23661,7 @@
     "/api/orgs/{org_id}/mail-messages": {
       "get": {
         "description": "**Para que serve:** até aqui, uma mensagem que falhava deixava o erro numa\nlinha que a API não expunha — quem configurou um relay descobria o problema\npor um email que nunca chegou. A verificação do relay\n(`POST …/mail-settings/check`) diz se a ligação está boa; isto diz o que\naconteceu a cada mensagem.\n\n**O que NÃO aparece aqui:** o correio que não é da organização. A reposição\nde password e a prova de endereço enfileiram com `org_id` nulo de propósito\n(são da pessoa, não da empresa), e por isso nunca entram nesta listagem —\nnem o seu token de uso único, que vai no corpo.",
-        "operationId": "list_messages",
+        "operationId": "list_mail_messages",
         "parameters": [
           {
             "in": "path",
@@ -23825,7 +23825,7 @@
         ]
       },
       "get": {
-        "operationId": "get_settings",
+        "operationId": "get_mail_settings",
         "parameters": [
           {
             "in": "path",
@@ -23890,7 +23890,7 @@
         ]
       },
       "put": {
-        "operationId": "put_settings",
+        "operationId": "put_mail_settings",
         "parameters": [
           {
             "in": "path",
@@ -26524,7 +26524,7 @@
     "/api/orgs/{org_id}/scim/rotate-token": {
       "post": {
         "description": "Invalida o anterior e LIGA a superfície no mesmo passo: rodar a chave numa\norganização desligada dava um token que nunca autenticava (o defeito que o\nOdoo já teve).",
-        "operationId": "rotate_token",
+        "operationId": "rotate_scim_token",
         "parameters": [
           {
             "in": "path",
@@ -27045,7 +27045,7 @@
     },
     "/api/orgs/{org_id}/sms/messages": {
       "get": {
-        "operationId": "list_messages",
+        "operationId": "list_sms_messages",
         "parameters": [
           {
             "in": "path",
@@ -28687,7 +28687,7 @@
     },
     "/api/orgs/{org_id}/stream-destinations": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_stream_destinations",
         "parameters": [
           {
             "in": "path",
@@ -28771,7 +28771,7 @@
         ]
       },
       "post": {
-        "operationId": "create",
+        "operationId": "create_stream_destination",
         "parameters": [
           {
             "in": "path",
@@ -28865,7 +28865,7 @@
     },
     "/api/orgs/{org_id}/stream-destinations/{dest_id}": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "delete_stream_destination",
         "parameters": [
           {
             "in": "path",
@@ -28922,7 +28922,7 @@
         ]
       },
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_stream_destination",
         "parameters": [
           {
             "in": "path",
@@ -28986,7 +28986,7 @@
         ]
       },
       "patch": {
-        "operationId": "update",
+        "operationId": "update_stream_destination",
         "parameters": [
           {
             "in": "path",
@@ -31647,7 +31647,7 @@
     },
     "/api/orgs/{org_id}/telephony/sip-settings": {
       "get": {
-        "operationId": "get_settings",
+        "operationId": "get_sip_settings",
         "parameters": [
           {
             "in": "path",
@@ -31712,7 +31712,7 @@
         ]
       },
       "put": {
-        "operationId": "put_settings",
+        "operationId": "put_sip_settings",
         "parameters": [
           {
             "in": "path",
@@ -32279,7 +32279,7 @@
     },
     "/api/orgs/{org_id}/telephony/trunks": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_trunks",
         "parameters": [
           {
             "in": "path",
@@ -32383,7 +32383,7 @@
         ]
       },
       "post": {
-        "operationId": "create",
+        "operationId": "create_trunk",
         "parameters": [
           {
             "in": "path",
@@ -32497,7 +32497,7 @@
     },
     "/api/orgs/{org_id}/telephony/trunks/{trunk_id}": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "delete_trunk",
         "parameters": [
           {
             "in": "path",
@@ -32574,7 +32574,7 @@
         ]
       },
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_trunk",
         "parameters": [
           {
             "in": "path",
@@ -32658,7 +32658,7 @@
         ]
       },
       "patch": {
-        "operationId": "update",
+        "operationId": "update_trunk",
         "parameters": [
           {
             "in": "path",
@@ -33772,7 +33772,7 @@
     },
     "/api/orgs/{org_id}/tv/channels": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_tv_channels",
         "parameters": [
           {
             "in": "path",
@@ -33856,7 +33856,7 @@
         ]
       },
       "post": {
-        "operationId": "create",
+        "operationId": "create_tv_channel",
         "parameters": [
           {
             "in": "path",
@@ -33950,7 +33950,7 @@
     },
     "/api/orgs/{org_id}/tv/channels/{channel_id}": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "delete_tv_channel",
         "parameters": [
           {
             "in": "path",
@@ -34017,7 +34017,7 @@
         ]
       },
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_tv_channel",
         "parameters": [
           {
             "in": "path",
@@ -34081,7 +34081,7 @@
         ]
       },
       "patch": {
-        "operationId": "update",
+        "operationId": "update_tv_channel",
         "parameters": [
           {
             "in": "path",
@@ -34177,7 +34177,7 @@
     },
     "/api/orgs/{org_id}/tv/channels/{channel_id}/broadcasts": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_tv_broadcasts",
         "parameters": [
           {
             "in": "path",
@@ -34353,7 +34353,7 @@
     },
     "/api/orgs/{org_id}/tv/channels/{channel_id}/broadcasts/{broadcast_id}": {
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_tv_broadcast",
         "parameters": [
           {
             "in": "path",
@@ -35303,7 +35303,7 @@
     "/api/orgs/{org_id}/voice/rooms": {
       "post": {
         "description": "A sala de voz pertence à primeira organização do utilizador. O `room_code`\né normalizado para minúsculas e tem de ser de uma sala cujo DONO é membro\nACTIVO dessa organização; senão `404` (`voice.room_not_found`), a mesma\nresposta de um código inexistente.",
-        "operationId": "create_room",
+        "operationId": "create_voice_room",
         "parameters": [
           {
             "in": "path",
@@ -35390,7 +35390,7 @@
     },
     "/api/orgs/{org_id}/voice/rooms/{voice_room_id}": {
       "get": {
-        "operationId": "get_room",
+        "operationId": "get_voice_room",
         "parameters": [
           {
             "in": "path",
@@ -35594,7 +35594,7 @@
     },
     "/api/orgs/{org_id}/webhooks": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_webhooks",
         "parameters": [
           {
             "in": "path",
@@ -35652,7 +35652,7 @@
         ]
       },
       "post": {
-        "operationId": "create",
+        "operationId": "create_webhook",
         "parameters": [
           {
             "in": "path",
@@ -35729,7 +35729,7 @@
     },
     "/api/orgs/{org_id}/webhooks/{hook_id}": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "delete_webhook",
         "parameters": [
           {
             "in": "path",
@@ -35776,7 +35776,7 @@
         ]
       },
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_webhook",
         "parameters": [
           {
             "in": "path",
@@ -36254,7 +36254,7 @@
     },
     "/api/password-resets/request": {
       "post": {
-        "operationId": "request",
+        "operationId": "request_password_reset",
         "requestBody": {
           "content": {
             "application/json": {
@@ -36305,7 +36305,7 @@
     },
     "/api/public/extension-provisioning/{token}": {
       "get": {
-        "operationId": "redeem",
+        "operationId": "redeem_extension_provisioning",
         "parameters": [
           {
             "description": "O bilhete do QR (64 hex).",
@@ -36796,7 +36796,7 @@
         ]
       },
       "patch": {
-        "operationId": "update",
+        "operationId": "update_recording",
         "parameters": [
           {
             "in": "path",
@@ -36883,7 +36883,7 @@
     },
     "/api/recordings/{recording_id}/captions": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_recording_captions",
         "parameters": [
           {
             "description": "Gravação.",
@@ -36955,7 +36955,7 @@
     "/api/recordings/{recording_id}/captions/generate": {
       "post": {
         "description": "- Na língua da transcrição: constrói o VTT dos segmentos já — `201` + rascunho.\n- Noutra língua: tradução segmento a segmento pelo LLM local, em segundo\n  plano — `202` + a legenda em `generating`; o progresso lê-se em\n  `GET …/captions/{lang}`.",
-        "operationId": "generate",
+        "operationId": "generate_recording_captions",
         "parameters": [
           {
             "description": "Gravação.",
@@ -37053,7 +37053,7 @@
     },
     "/api/recordings/{recording_id}/captions/{lang}": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "delete_recording_captions",
         "parameters": [
           {
             "description": "Gravação.",
@@ -37121,7 +37121,7 @@
         ]
       },
       "get": {
-        "operationId": "get",
+        "operationId": "get_recording_captions",
         "parameters": [
           {
             "description": "Gravação.",
@@ -37196,7 +37196,7 @@
         ]
       },
       "patch": {
-        "operationId": "patch",
+        "operationId": "update_recording_captions",
         "parameters": [
           {
             "description": "Gravação.",
@@ -37664,7 +37664,7 @@
     "/api/recordings/{recording_id}/chapters/generate": {
       "post": {
         "description": "Síncrono com tecto de 300 s: é o LLM local, e o resultado é o que o ecrã\nmostra a seguir. Sem transcrição, ou com outra geração a decorrer → `409`;\nsem LLM, ou com uma resposta sem capítulos utilizáveis → `503`. O estado da\núltima geração lê-se em `GET …/chapters/generation`.",
-        "operationId": "generate",
+        "operationId": "generate_recording_chapters",
         "parameters": [
           {
             "description": "Gravação.",
@@ -37952,7 +37952,7 @@
         ]
       },
       "patch": {
-        "operationId": "patch",
+        "operationId": "update_recording_chapter",
         "parameters": [
           {
             "description": "Gravação.",
@@ -38058,7 +38058,7 @@
     },
     "/api/recordings/{recording_id}/clips": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_recording_clips",
         "parameters": [
           {
             "description": "Gravação.",
@@ -38133,7 +38133,7 @@
         ]
       },
       "post": {
-        "operationId": "create",
+        "operationId": "create_recording_clip",
         "parameters": [
           {
             "description": "Gravação de origem.",
@@ -38231,7 +38231,7 @@
     },
     "/api/recordings/{recording_id}/clips/{clip_id}": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "delete_recording_clip",
         "parameters": [
           {
             "description": "Gravação.",
@@ -38300,7 +38300,7 @@
         ]
       },
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_recording_clip",
         "parameters": [
           {
             "description": "Gravação.",
@@ -38432,7 +38432,7 @@
     },
     "/api/recordings/{recording_id}/clips/{clip_id}/content": {
       "get": {
-        "operationId": "content",
+        "operationId": "download_recording_clip",
         "parameters": [
           {
             "description": "Gravação.",
@@ -38902,7 +38902,7 @@
     "/api/recordings/{recording_id}/content": {
       "get": {
         "description": "Os metadados em JSON estão em `GET /api/recordings/{id}/metadata`: este\ncaminho é o `src` do leitor de vídeo e o link de download do web, e não\nmuda de representação.",
-        "operationId": "download",
+        "operationId": "download_recording",
         "parameters": [
           {
             "description": "`bytes=<início>-<fim>`, `bytes=<início>-` ou `bytes=-<sufixo>`. Uma só faixa: com várias, responde-se o ficheiro inteiro.",
@@ -40471,7 +40471,7 @@
     },
     "/api/rooms/{room_code}/dial-outs": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_dial_outs",
         "parameters": [
           {
             "description": "Código da sala.",
@@ -40574,7 +40574,7 @@
         ]
       },
       "post": {
-        "operationId": "create",
+        "operationId": "create_dial_out",
         "parameters": [
           {
             "description": "Código da sala.",
@@ -41546,7 +41546,7 @@
     "/api/rooms/{room_code}/recordings": {
       "get": {
         "description": "Devolve a MESMA representação da biblioteca e do recurso\n(`RecordingLibraryItem`): o `status` diz se há ficheiro (`processing` e\n`failed` não têm), e o `can_download` se quem pede o pode descarregar.\n\nSem paginação: devolve a lista de uma sala inteira (dívida — a rota já\nnão paginava, e cada linha custa agora o que custa na biblioteca).",
-        "operationId": "list",
+        "operationId": "list_room_recordings",
         "parameters": [
           {
             "description": "Código da sala.",
@@ -41614,7 +41614,7 @@
         ]
       },
       "post": {
-        "operationId": "upload",
+        "operationId": "upload_room_recording",
         "parameters": [
           {
             "description": "Código da sala.",
@@ -42036,7 +42036,7 @@
     },
     "/api/studio-pairings": {
       "post": {
-        "operationId": "redeem",
+        "operationId": "redeem_studio_pairing",
         "requestBody": {
           "content": {
             "application/json": {
@@ -42107,7 +42107,7 @@
     },
     "/api/users": {
       "get": {
-        "operationId": "search",
+        "operationId": "search_users",
         "parameters": [
           {
             "description": "Termo (email ou username), 2+ caracteres.",
@@ -42434,7 +42434,7 @@
     },
     "/api/users/me/data-exports": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_data_exports",
         "parameters": [
           {
             "description": "1-100, omissão 50.",
@@ -42499,7 +42499,7 @@
         ]
       },
       "post": {
-        "operationId": "create",
+        "operationId": "create_data_export",
         "responses": {
           "202": {
             "content": {
@@ -42562,7 +42562,7 @@
     },
     "/api/users/me/data-exports/{export_id}": {
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_data_export",
         "parameters": [
           {
             "in": "path",
@@ -42619,7 +42619,7 @@
     },
     "/api/users/me/data-exports/{export_id}/content": {
       "get": {
-        "operationId": "content",
+        "operationId": "download_data_export",
         "parameters": [
           {
             "in": "path",
@@ -42740,7 +42740,7 @@
     },
     "/api/users/me/email-verification": {
       "get": {
-        "operationId": "status",
+        "operationId": "get_email_verification",
         "responses": {
           "200": {
             "content": {
@@ -42774,7 +42774,7 @@
         ]
       },
       "post": {
-        "operationId": "request",
+        "operationId": "request_email_verification",
         "responses": {
           "200": {
             "content": {
@@ -43384,7 +43384,7 @@
     },
     "/api/users/me/notifications": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_notifications",
         "parameters": [
           {
             "description": "1-100, omissão 50.",
@@ -43496,7 +43496,7 @@
     },
     "/api/users/me/notifications/{notification_id}": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "delete_notification",
         "parameters": [
           {
             "in": "path",
@@ -43544,7 +43544,7 @@
         ]
       },
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_notification",
         "parameters": [
           {
             "in": "path",
@@ -43599,7 +43599,7 @@
         ]
       },
       "patch": {
-        "operationId": "update",
+        "operationId": "update_notification",
         "parameters": [
           {
             "in": "path",
@@ -43767,7 +43767,7 @@
     },
     "/api/users/me/passkeys": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_passkeys",
         "responses": {
           "200": {
             "content": {
@@ -43970,7 +43970,7 @@
     },
     "/api/users/me/passkeys/{passkey_id}": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "delete_passkey",
         "parameters": [
           {
             "in": "path",
@@ -44038,7 +44038,7 @@
         ]
       },
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_passkey",
         "parameters": [
           {
             "in": "path",
@@ -44205,7 +44205,7 @@
     },
     "/api/users/me/push": {
       "get": {
-        "operationId": "status",
+        "operationId": "get_push_status",
         "responses": {
           "200": {
             "content": {
@@ -44605,7 +44605,7 @@
     },
     "/api/users/me/saved-searches": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_saved_searches",
         "parameters": [
           {
             "description": "Só os deste recurso.",
@@ -44678,7 +44678,7 @@
         ]
       },
       "post": {
-        "operationId": "create",
+        "operationId": "create_saved_search",
         "requestBody": {
           "content": {
             "application/json": {
@@ -44761,7 +44761,7 @@
     },
     "/api/users/me/saved-searches/{saved_search_id}": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "delete_saved_search",
         "parameters": [
           {
             "in": "path",
@@ -44819,7 +44819,7 @@
         ]
       },
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_saved_search",
         "parameters": [
           {
             "in": "path",
@@ -44874,7 +44874,7 @@
         ]
       },
       "patch": {
-        "operationId": "update",
+        "operationId": "update_saved_search",
         "parameters": [
           {
             "in": "path",
@@ -45549,7 +45549,7 @@
     },
     "/api/whiteboards": {
       "get": {
-        "operationId": "list",
+        "operationId": "list_whiteboards",
         "parameters": [
           {
             "description": "Texto livre: sem acentos, prefixos, erros de escrita.",
@@ -45670,7 +45670,7 @@
         ]
       },
       "post": {
-        "operationId": "save",
+        "operationId": "save_whiteboard",
         "requestBody": {
           "content": {
             "application/json": {
@@ -45729,7 +45729,7 @@
     },
     "/api/whiteboards/{whiteboard_id}": {
       "delete": {
-        "operationId": "delete",
+        "operationId": "delete_whiteboard",
         "parameters": [
           {
             "in": "path",
@@ -45787,7 +45787,7 @@
         ]
       },
       "get": {
-        "operationId": "get_one",
+        "operationId": "get_whiteboard",
         "parameters": [
           {
             "in": "path",

@@ -183,7 +183,7 @@ async fn admin(state: &AppState, org_id: Uuid, user_id: Uuid) -> Result<Caller, 
 
 /// Configuração SIP da org (sem a password).
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/telephony/sip-settings", tag = "telephony",
+    get, path = "/api/orgs/{org_id}/telephony/sip-settings", operation_id = "get_sip_settings", tag = "telephony",
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     responses(
@@ -204,7 +204,7 @@ pub async fn get_settings(
 
 /// Substitui a configuração SIP (singleton).
 #[utoipa::path(
-    put, path = "/api/orgs/{org_id}/telephony/sip-settings", tag = "telephony",
+    put, path = "/api/orgs/{org_id}/telephony/sip-settings", operation_id = "put_sip_settings", tag = "telephony",
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     request_body = PutSipSettingsReq,

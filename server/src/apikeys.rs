@@ -184,7 +184,7 @@ async fn caller(
 /// Chaves de API da organização (só admin). Nunca devolve a chave nem o hash,
 /// só o prefixo, os escopos, a expiração e o último uso.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/api-keys", tag = "api-keys",
+    get, path = "/api/orgs/{org_id}/api-keys", operation_id = "list_api_keys", tag = "api-keys",
     security(("session" = [])),
     params(("org_id" = Uuid, Path, description = "Organização.")),
     responses(
@@ -206,7 +206,7 @@ pub async fn list(
 /// Emite uma chave `dlx_` nova (só admin). A chave completa só aparece nesta
 /// resposta; guarda-se o SHA-256.
 #[utoipa::path(
-    post, path = "/api/orgs/{org_id}/api-keys", tag = "api-keys",
+    post, path = "/api/orgs/{org_id}/api-keys", operation_id = "create_api_key", tag = "api-keys",
     security(("session" = [])),
     params(("org_id" = Uuid, Path, description = "Organização.")),
     request_body = CreateKeyReq,
@@ -232,7 +232,7 @@ pub async fn create(
 /// que é de outra organização — dá `404 api_key.not_found`, sem confirmar que
 /// existe noutro sítio.
 #[utoipa::path(
-    delete, path = "/api/orgs/{org_id}/api-keys/{key_id}", tag = "api-keys",
+    delete, path = "/api/orgs/{org_id}/api-keys/{key_id}", operation_id = "revoke_api_key", tag = "api-keys",
     security(("session" = [])),
     params(("org_id" = Uuid, Path, description = "Organização."), ("key_id" = Uuid, Path, description = "Chave a revogar.")),
     responses(

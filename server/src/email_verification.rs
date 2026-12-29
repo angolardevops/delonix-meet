@@ -71,7 +71,7 @@ fn to_api(e: DomainError) -> ApiError {
 // e o seu JSON é contrato da web (`login_response_serializa_como_antes`).
 /// O estado da prova do endereço da própria conta.
 #[utoipa::path(
-    get, path = "/api/users/me/email-verification", tag = "users",
+    get, path = "/api/users/me/email-verification", operation_id = "get_email_verification", tag = "users",
     security(("session" = [])),
     responses(
         (status = 200, body = EmailVerificationStatus),
@@ -88,7 +88,7 @@ pub async fn status(
 
 /// Pede o email de prova do endereço da própria conta.
 #[utoipa::path(
-    post, path = "/api/users/me/email-verification", tag = "users",
+    post, path = "/api/users/me/email-verification", operation_id = "request_email_verification", tag = "users",
     security(("session" = [])),
     responses(
         (status = 200, body = EmailVerificationStatus, description = "`verified`: o endereço já estava provado e nada foi enviado."),

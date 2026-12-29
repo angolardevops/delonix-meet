@@ -511,7 +511,7 @@ pub(crate) async fn probe_status(
 ///   membro: é um estado, e a causa vai em `error`;
 /// - `401` sem sessão · `404` não é membro (não se confirma que a org existe).
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/ai/status", tag = "studio",
+    get, path = "/api/orgs/{org_id}/ai/status", operation_id = "get_ai_status", tag = "studio",
     security(("session" = [])),
     params(("org_id" = Uuid, Path, description = "Organização.")),
     responses(

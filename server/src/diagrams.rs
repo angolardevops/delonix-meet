@@ -133,7 +133,7 @@ fn validar(req: &SaveReq) -> Result<(String, String), ApiError> {
 
 /// `GET /api/diagrams` — os diagramas de quem pede, mais recentes primeiro.
 #[utoipa::path(
-    get, path = "/api/diagrams", tag = "diagrams",
+    get, path = "/api/diagrams", operation_id = "list_diagrams", tag = "diagrams",
     security(("session" = [])),
     responses(
         (status = 200, body = Vec<DiagramSummary>, description = "Até 500, do mais recente para o mais antigo. Nunca os de outra pessoa, nem com a mesma organização."),
@@ -157,7 +157,7 @@ pub async fn list(
 
 /// `GET /api/diagrams/{diagram_id}` — um diagrama com o documento.
 #[utoipa::path(
-    get, path = "/api/diagrams/{diagram_id}", tag = "diagrams",
+    get, path = "/api/diagrams/{diagram_id}", operation_id = "get_diagram", tag = "diagrams",
     security(("session" = [])),
     params(("diagram_id" = String, Path, description = "O id que o cliente escolheu (`uid('d')`), não um UUID.")),
     responses(
@@ -210,7 +210,7 @@ pub async fn get_one(
 
 /// `PUT /api/diagrams/{diagram_id}` — grava (cria ou substitui).
 #[utoipa::path(
-    put, path = "/api/diagrams/{diagram_id}", tag = "diagrams",
+    put, path = "/api/diagrams/{diagram_id}", operation_id = "save_diagram", tag = "diagrams",
     security(("session" = [])),
     params(("diagram_id" = String, Path)),
     request_body = SaveReq,
@@ -305,7 +305,7 @@ pub async fn save(
 
 /// `DELETE /api/diagrams/{diagram_id}` — apaga.
 #[utoipa::path(
-    delete, path = "/api/diagrams/{diagram_id}", tag = "diagrams",
+    delete, path = "/api/diagrams/{diagram_id}", operation_id = "delete_diagram", tag = "diagrams",
     security(("session" = [])),
     params(("diagram_id" = String, Path)),
     responses(

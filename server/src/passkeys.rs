@@ -317,7 +317,7 @@ pub async fn security(
 
 /// As minhas chaves de acesso (no máximo 20 por conta).
 #[utoipa::path(
-    get, path = "/api/users/me/passkeys", tag = "security",
+    get, path = "/api/users/me/passkeys", operation_id = "list_passkeys", tag = "security",
     security(("session" = [])),
     responses(
         (status = 200, body = PasskeyList),
@@ -333,7 +333,7 @@ pub async fn list(
 
 /// Uma chave de acesso minha.
 #[utoipa::path(
-    get, path = "/api/users/me/passkeys/{passkey_id}", tag = "security",
+    get, path = "/api/users/me/passkeys/{passkey_id}", operation_id = "get_passkey", tag = "security",
     security(("session" = [])),
     params(("passkey_id" = Uuid, Path)),
     responses(
@@ -412,7 +412,7 @@ pub async fn finish_registration(
 /// Remove uma chave de acesso. Exige reautenticação recente, e recusa remover
 /// o último factor quando a organização exige 2FA.
 #[utoipa::path(
-    delete, path = "/api/users/me/passkeys/{passkey_id}", tag = "security",
+    delete, path = "/api/users/me/passkeys/{passkey_id}", operation_id = "delete_passkey", tag = "security",
     security(("session" = [])),
     params(("passkey_id" = Uuid, Path)),
     responses(
@@ -469,7 +469,7 @@ pub async fn login_options(
 /// Passo 2: verifica a asserção e abre a sessão. O refresh token vai no
 /// cabeçalho `Set-Cookie: dlx_refresh=…; HttpOnly; SameSite=Strict; Path=/api/auth`.
 #[utoipa::path(
-    post, path = "/api/auth/login/mfa/passkey", tag = "auth",
+    post, path = "/api/auth/login/mfa/passkey", operation_id = "login_with_passkey", tag = "auth",
     request_body = PasskeyLoginReq,
     responses(
         (status = 200, description = "Sessão aberta. Define o cookie `dlx_refresh`.", body = crate::auth::AuthOk),

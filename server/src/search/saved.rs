@@ -209,7 +209,7 @@ fn unique_to_conflict(e: sqlx::Error) -> ApiError {
 
 /// Os meus favoritos e os partilhados na minha organização.
 #[utoipa::path(
-    get, path = "/api/users/me/saved-searches", tag = "search",
+    get, path = "/api/users/me/saved-searches", operation_id = "list_saved_searches", tag = "search",
     security(("session" = [])),
     params(ListSavedQuery),
     responses(
@@ -265,7 +265,7 @@ pub async fn list(
 
 /// Guarda uma pesquisa.
 #[utoipa::path(
-    post, path = "/api/users/me/saved-searches", tag = "search",
+    post, path = "/api/users/me/saved-searches", operation_id = "create_saved_search", tag = "search",
     security(("session" = [])),
     request_body = CreateSavedSearch,
     responses(
@@ -342,7 +342,7 @@ pub async fn create(
 
 /// Um favorito (meu, ou partilhado na minha organização).
 #[utoipa::path(
-    get, path = "/api/users/me/saved-searches/{saved_search_id}", tag = "search",
+    get, path = "/api/users/me/saved-searches/{saved_search_id}", operation_id = "get_saved_search", tag = "search",
     security(("session" = [])),
     params(("saved_search_id" = Uuid, Path)),
     responses(
@@ -373,7 +373,7 @@ async fn owned(state: &AppState, me: Uuid, id: Uuid) -> Result<Row, ApiError> {
 
 /// Altera nome, consulta, partilha ou «por omissão». Só o dono.
 #[utoipa::path(
-    patch, path = "/api/users/me/saved-searches/{saved_search_id}", tag = "search",
+    patch, path = "/api/users/me/saved-searches/{saved_search_id}", operation_id = "update_saved_search", tag = "search",
     security(("session" = [])),
     params(("saved_search_id" = Uuid, Path)),
     request_body = UpdateSavedSearch,
@@ -451,7 +451,7 @@ pub async fn update(
 
 /// Apaga um favorito. Só o dono.
 #[utoipa::path(
-    delete, path = "/api/users/me/saved-searches/{saved_search_id}", tag = "search",
+    delete, path = "/api/users/me/saved-searches/{saved_search_id}", operation_id = "delete_saved_search", tag = "search",
     security(("session" = [])),
     params(("saved_search_id" = Uuid, Path)),
     responses(

@@ -242,7 +242,7 @@ pub struct ApiDoc;
 
 /// Webhooks da organização. Só administradores.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/webhooks", tag = "webhooks",
+    get, path = "/api/orgs/{org_id}/webhooks", operation_id = "list_webhooks", tag = "webhooks",
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     responses(
@@ -262,7 +262,7 @@ pub async fn list(
 
 /// Cria um webhook. O URL passa pela guarda anti-SSRF.
 #[utoipa::path(
-    post, path = "/api/orgs/{org_id}/webhooks", tag = "webhooks",
+    post, path = "/api/orgs/{org_id}/webhooks", operation_id = "create_webhook", tag = "webhooks",
     security(("session" = [])),
     params(("org_id" = Uuid, Path)),
     request_body = WebhookReq,
@@ -285,7 +285,7 @@ pub async fn create(
 
 /// Um webhook (sem o segredo).
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/webhooks/{hook_id}", tag = "webhooks",
+    get, path = "/api/orgs/{org_id}/webhooks/{hook_id}", operation_id = "get_webhook", tag = "webhooks",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("hook_id" = Uuid, Path)),
     responses(
@@ -442,7 +442,7 @@ mod tests {
 
 /// Apaga um webhook.
 #[utoipa::path(
-    delete, path = "/api/orgs/{org_id}/webhooks/{hook_id}", tag = "webhooks",
+    delete, path = "/api/orgs/{org_id}/webhooks/{hook_id}", operation_id = "delete_webhook", tag = "webhooks",
     security(("session" = [])),
     params(("org_id" = Uuid, Path), ("hook_id" = Uuid, Path)),
     responses(

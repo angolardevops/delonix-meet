@@ -283,7 +283,7 @@ pub struct AuditQuery {
 /// Últimos eventos de auditoria da org (só admins), mais recentes primeiro.
 /// Inclui os eventos sem org cujo actor é membro da organização.
 #[utoipa::path(
-    get, path = "/api/orgs/{org_id}/audit-events", tag = "audit",
+    get, path = "/api/orgs/{org_id}/audit-events", operation_id = "list_audit_events", tag = "audit",
     security(("session" = [])),
     params(("org_id" = Uuid, Path, description = "Organização."), AuditQuery, crate::search::SearchParams),
     responses(

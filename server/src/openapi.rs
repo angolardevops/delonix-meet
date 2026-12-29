@@ -328,3 +328,45 @@ pub fn to_pretty(doc: &utoipa::openapi::OpenApi) -> String {
     let value = serde_json::to_value(doc).expect("OpenAPI serializável");
     serde_json::to_string_pretty(&value).expect("JSON") + "\n"
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// O `operationId` é a chave por que um cliente gerado chama a operação:
+    /// com dois `list` no mesmo documento, o segundo substitui o primeiro em
+    /// silêncio. O utoipa usa o nome do handler por omissão, por isso um nome
+    /// genérico precisa de `operation_id = "list_…"` no `#[utoipa::path]`.
+    #[test]
+    fn every_operation_has_its_own_id() {
+        for (surface, doc) in [
+            ("bff", bff()),
+            ("v1", v1()),
+            ("operator", operator()),
+            ("integrations", integrations()),
+        ] {
+            let doc = serde_json::to_value(&doc).unwrap();
+            let mut seen: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (path, item) in doc["paths"].as_object().unwrap() {
+                for (verb, op) in item.as_object().unwrap() {
+                    // Ao lado dos verbos só pode haver `parameters`, `summary`, …
+                    if op.get("responses").is_none() {
+                        continue;
+                    }
+                    let id = op["operationId"].as_str().unwrap_or_default();
+                    seen.entry(id.to_owned())
+                        .or_default()
+                        .push(format!("{verb} {path}"));
+                }
+            }
+            assert!(!seen.is_empty(), "{surface}: documento sem operações");
+            assert!(!seen.contains_key(""), "{surface}: {:?} sem nome", seen[""]);
+            seen.retain(|_, places| places.len() > 1);
+            assert!(
+                seen.is_empty(),
+                "{surface}: operationId repetido — dá-lhe um próprio com `operation_id`: {seen:#?}"
+            );
+        }
+    }
+}
