@@ -22,6 +22,7 @@ use delonix_meet_application::{
     meeting_invitation::MeetingInvitationService, meeting_reading::MeetingReadingService,
 };
 use delonix_meet_core::DomainError;
+use delonix_meet_domain::conferencing::ringing::{RingCall, RingRepository};
 use delonix_meet_domain::scheduling::calendar;
 pub(crate) use delonix_meet_domain::scheduling::calendar::Method as IcsMethod;
 use delonix_meet_domain::scheduling::invitation::InvitationNotices;
@@ -383,61 +384,6 @@ async fn meeting_for(state: &AppState, id: Uuid, user_id: Uuid) -> Result<Meetin
     let reader = PgMeetingReader::new(state.db.clone());
     ensure_participant(reader.standing(id, user_id).await?)?;
     load_meeting(&state.db, id).await?.ok_or(ApiError::NotFound)
-}
-
-/// Convidados que ainda não estão na sala (participantes ativos menos quem
-/// já está dentro e o próprio anfitrião). O alvo do "toca ao vivo" que
-/// `start`, `ring_upcoming_meetings` (cron) e `meetings_v1::ring` (API
-/// pública) reimplementavam cada um à sua maneira (ADR-0004, Fase 3).
-pub(crate) async fn invitees_to_ring(
-    state: &AppState,
-    meeting_id: Uuid,
-    owner_id: Uuid,
-    room_code: &str,
-) -> std::collections::HashSet<Uuid> {
-    let already_in: std::collections::HashSet<Uuid> =
-        match sqlx::query_as::<_, (Uuid,)>("SELECT id FROM rooms WHERE code = $1")
-            .bind(room_code)
-            .fetch_optional(&state.db)
-            .await
-            .ok()
-            .flatten()
-        {
-            Some((rid,)) => state.hub.users_in_room(rid),
-            None => Default::default(),
-        };
-
-    let invitees: Vec<(Uuid,)> = sqlx::query_as(
-        "SELECT user_id FROM meeting_invitees WHERE meeting_id = $1 AND status <> 'declined'",
-    )
-    .bind(meeting_id)
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
-
-    invitees
-        .into_iter()
-        .map(|(uid,)| uid)
-        .filter(|uid| !already_in.contains(uid) && *uid != owner_id)
-        .collect()
-}
-
-/// Regista a chamada e toca aos alvos já filtrados por `invitees_to_ring`.
-/// O `register_call` é o que falta para quem atende entrar directo na sala
-/// em vez de cair na sala de espera — mesma mecânica nos três chamadores.
-pub(crate) async fn register_and_ring(
-    state: &Arc<AppState>,
-    room_code: &str,
-    owner_id: Uuid,
-    owner_name: &str,
-    targets: std::collections::HashSet<Uuid>,
-    kind: &str,
-    title: &str,
-) -> (Vec<Uuid>, Vec<Uuid>) {
-    state
-        .presence
-        .register_call(room_code.to_string(), owner_id, targets.clone());
-    crate::presence::ring_users(state, owner_id, owner_name, targets, room_code, kind, title).await
 }
 
 fn agenda(state: &AppState) -> AgendaService<PgAgenda> {
@@ -882,25 +828,21 @@ async fn begin_meeting(
     // Estilo Teams: a reunião começou → "desperta" os convidados. Quem está
     // online recebe a chamada a tocar (aceitar entra na sala); quem não está
     // fica com chamada perdida. Quem recusou o convite não é incomodado.
-    let targets = invitees_to_ring(state, meeting_id, host, code).await;
+    let ringing = crate::presence::ringing(state);
+    let targets = ringing.invitees_to_ring(meeting_id, host, code).await;
     if targets.is_empty() {
         return Ok(());
     }
-    let (caller_name,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = $1")
-        .bind(host)
-        .fetch_one(&state.db)
-        .await?;
-    let (ringing, offline) = register_and_ring(
-        state,
-        code,
-        host,
-        &caller_name,
-        targets,
-        &meeting.kind,
-        &meeting.title,
-    )
-    .await;
-    tracing::info!(meeting = %meeting_id, ringing = ringing.len(), offline = offline.len(), "meeting start ring");
+    let name = ringing.repository.username(host).await?;
+    let call = RingCall {
+        room_code: code.to_string(),
+        kind: meeting.kind,
+        caller: host,
+        caller_name: name.ok_or(ApiError::NotFound)?,
+        title: meeting.title,
+    };
+    let rung = ringing.ring(&call, targets).await;
+    tracing::info!(meeting = %meeting_id, ringing = rung.ringing.len(), offline = rung.offline.len(), "meeting start ring");
     Ok(())
 }
 
@@ -1472,47 +1414,7 @@ pub async fn extend_recurrence_horizon(db: &sqlx::PgPool) {
 /// Cron: corre a cada minuto. Encontra reuniões que começam no próximo minuto
 /// e envia chamada via Presence aos convidados que ainda não estão na sala.
 pub async fn ring_upcoming_meetings(state: &Arc<AppState>) {
-    let rows: Vec<(Uuid, String, String, String, Option<String>, Uuid)> = sqlx::query_as(
-        "SELECT m.id, m.title, m.kind, u.username AS owner_name, m.room_code, m.owner_id
-         FROM meetings m
-         JOIN users u ON u.id = m.owner_id
-         WHERE m.starts_at >= now()
-           AND m.starts_at < now() + interval '1 minute'
-           AND m.room_code IS NOT NULL",
-    )
-    .fetch_all(&state.db)
-    .await
-    .unwrap_or_default();
-
-    for (meeting_id, title, kind, owner_name, room_code, owner_id) in rows {
-        let room_code = match room_code {
-            Some(c) => c,
-            None => continue,
-        };
-
-        let targets = invitees_to_ring(state, meeting_id, owner_id, &room_code).await;
-        if targets.is_empty() {
-            continue;
-        }
-        crate::notifications::meeting_starting(state, meeting_id, &title, &room_code, &targets)
-            .await;
-        let (ringing, offline) = register_and_ring(
-            state,
-            &room_code,
-            owner_id,
-            &owner_name,
-            targets,
-            &kind,
-            &title,
-        )
-        .await;
-        tracing::info!(
-            meeting = %meeting_id,
-            ringing = ringing.len(),
-            offline = offline.len(),
-            "auto-ring de reunião agendada"
-        );
-    }
+    crate::presence::ringing(state).ring_upcoming().await;
 }
 
 /// As reuniões de uma página de pesquisa, pelos ids e na ordem pedida. Volta

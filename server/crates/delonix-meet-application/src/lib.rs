@@ -70,6 +70,7 @@ pub mod recording_sharing;
 pub mod recording_upload;
 pub mod recurrence;
 pub mod registration;
+pub mod ringing;
 pub mod role;
 pub mod role_admin;
 pub mod role_assignment;

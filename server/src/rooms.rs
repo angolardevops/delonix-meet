@@ -15,7 +15,8 @@ use delonix_meet_domain::conferencing::{
     room::{self, NewRoom, RoomRepository, RoomRights},
     room_chat::RoomDoor,
 };
-pub use delonix_meet_facade::room_activity::{ChatMessage, QosSample, TimingsReq};
+pub use delonix_meet_facade::ringing::{InviteReq, InviteResp};
+use delonix_meet_facade::room_activity::{ChatMessage, QosSample, TimingsReq};
 pub use delonix_meet_facade::rooms::{CreateRoomReq, PatchRoomReq, Room, RoomEntrance, RoomPage};
 use delonix_meet_facade::{room_activity::RoomActivity, rooms::Rooms};
 use delonix_meet_store::conferencing::{
@@ -812,24 +813,6 @@ pub async fn room_waiting(
 
 // ---------- Convidar membros para sala em curso ----------
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct InviteReq {
-    /// 1–50 utilizadores. Só contam colegas activos de organização (o próprio
-    /// e estranhos são filtrados em silêncio).
-    pub targets: Vec<Uuid>,
-    /// `video` | `voice` (omissão `video`).
-    #[serde(default)]
-    pub kind: Option<String>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct InviteResp {
-    /// Destinatários com dispositivo ligado, a tocar.
-    pub ringing: Vec<Uuid>,
-    /// Destinatários sem ligação: ficam com chamada perdida.
-    pub offline: Vec<Uuid>,
-}
-
 /// Faz tocar os dispositivos de colegas de organização para a sala em curso.
 /// Sem acesso à sala devolve **403**.
 #[utoipa::path(
@@ -857,51 +840,8 @@ pub async fn invite_to_room(
         return Err(ApiError::Forbidden);
     }
 
-    let kind = req.kind.as_deref().unwrap_or("video");
-    if !matches!(kind, "video" | "voice") {
-        return Err(ApiError::BadRequest(
-            "kind must be 'video' or 'voice'".into(),
-        ));
-    }
-    if req.targets.is_empty() || req.targets.len() > 50 {
-        return Err(ApiError::BadRequest("targets must be 1–50 users".into()));
-    }
-
-    let caller_user = crate::users::fetch_public(&state.db, auth.user_id).await?;
-
-    // Isolamento multi-tenant: só colegas da mesma org.
-    let co: std::collections::HashSet<Uuid> = crate::org::org_co_members(&state, auth.user_id)
-        .await
-        .into_iter()
-        .collect();
-    let targets: std::collections::HashSet<Uuid> = req
-        .targets
-        .into_iter()
-        .filter(|u| *u != auth.user_id && co.contains(u))
-        .collect();
-
-    if targets.is_empty() {
-        return Err(ApiError::BadRequest("sem destinatários válidos".into()));
-    }
-
-    // Registar a chamada no hub (para que accept/decline funcione e não vá para a sala de espera).
-    state
-        .presence
-        .register_call(room.code.clone(), auth.user_id, targets.clone());
-
-    let title = format!("Convite de {} para a reunião", caller_user.username);
-    let (ringing, offline) = crate::presence::ring_users(
-        &state,
-        auth.user_id,
-        &caller_user.username,
-        targets,
-        &room.code,
-        kind,
-        &title,
-    )
-    .await;
-
-    Ok(Json(InviteResp { ringing, offline }))
+    let ringing = crate::presence::ringing(&state);
+    Ok(Json(ringing.invite(auth.user_id, &room.code, req).await?))
 }
 
 /// `POST /api/rooms/{code}/join-timings` — uma vez por sessão.
