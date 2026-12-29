@@ -200,12 +200,11 @@ mod tests {
     use super::*;
     use chrono::{DateTime, Utc};
     use delonix_meet_domain::telephony::{
-        cost::PricePoint,
+        cost::{PricePoint, RegistrationState},
         dial_plan::{DialRule, DialRuleInput},
         money::Money,
         ports::{GatewayStatus, PortError, SipSnapshot},
         routing::{SavedPlan, Trunk},
-        trunk::RegistrationState,
     };
     use seiva_core::testing::RecordingAuditSink;
     use std::sync::Mutex;
