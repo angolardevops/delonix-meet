@@ -101,7 +101,6 @@ use delonix_meet_application::{
 use delonix_meet_core::DomainError;
 use delonix_meet_domain::telephony::{
     dial_plan::{ResolutionOutcome, RuleAction},
-    extension as ext_rules,
     extension_registry::{NumberingPolicy, SipCredentials, SipPassword, Workforce},
     extension_routing::{Destination, ExtensionRouting, OutboundPlan},
 };
