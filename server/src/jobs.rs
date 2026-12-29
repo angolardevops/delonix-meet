@@ -13,24 +13,9 @@
 //!
 //! O molde é o do `meetings::run_quarantine_sweeper`, que é o que está certo.
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use delonix_meet_core::jobs::{Lease, Queue, Retry};
 use tokio_util::sync::CancellationToken;
-
-/// Uma fila montada: a declaração, a política e — quando a fila reserva — o
-/// prazo da posse.
-///
-/// Não leva o ritmo: esse é do [`Filas::levanta`]. A `lease` é `None` nas filas
-/// cujo trabalho é instantâneo, e `Some` nas que escrevem um prazo no
-/// `claim_set` com o marcador `{lease_secs}` — a transcrição, cujo prazo vem no
-/// pedido do *worker* e por isso não pode ser uma constante da fila.
-pub struct Worker {
-    pub queue: Queue,
-    pub retry: Retry,
-    pub lease: Option<Lease>,
-}
 
 /// Corre `uma_volta` a cada `every` até o token ser cancelado.
 ///
@@ -126,20 +111,11 @@ impl Default for Filas {
     }
 }
 
-/// Reivindica trabalho desta fila. Atalho para o adaptador, para um módulo de
-/// fila não ter de importar o `store` e o `core` só para uma chamada.
-pub async fn claim<T>(state: &Arc<crate::AppState>, w: &Worker) -> Result<Vec<T>, sqlx::Error>
-where
-    T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
-{
-    delonix_meet_store::jobs::claim(&state.db, &w.queue, &w.retry, w.lease.map(|l| l.duration))
-        .await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     /// **O defeito que isto guarda.** Treze dos catorze ciclos de fundo não
     /// param no shutdown: são abortados a meio da volta. Este sai no topo do
