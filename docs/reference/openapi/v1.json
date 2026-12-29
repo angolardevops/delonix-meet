@@ -130,7 +130,7 @@
             "type": "boolean"
           },
           "room_deleted": {
-            "description": "`false` quando a sala foi mantida por ter gravações (ou a reunião não\ntinha sala).",
+            "description": "`false` quando a sala foi mantida (tem gravações, ou está retida por ordem\nlegal) ou a reunião não tinha sala.",
             "type": "boolean"
           }
         },
