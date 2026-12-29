@@ -11,5 +11,6 @@ pub mod sip_account;
 pub mod sms_contacts;
 pub mod sms_delivery;
 pub mod sms_gateways;
+pub mod sms_meetings;
 pub mod sms_messages;
 pub mod trunk_config;

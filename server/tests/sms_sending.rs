@@ -258,3 +258,86 @@ async fn a_refused_message_does_not_spend_the_senders_quota(db: sqlx::PgPool) {
     let (st, v) = send(&app, &a, org, "", number).await;
     assert!(st == 429 && says(&v, "rate_limited"), "{st} {v}");
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn a_meeting_tells_its_guests_by_sms_or_says_why_not(db: sqlx::PgPool) {
+    let app = TestApp::spawn(db.clone()).await;
+    let a = app.new_org("alfa.test").await;
+    let b = app.new_org("beta.test").await;
+    let carla = app.add_member(&a, "carla", "member").await;
+    let dino = app.add_member(&a, "dino", "member").await;
+    let elsa = app.add_member(&a, "elsa", "member").await;
+    let org = a.org();
+    let starts = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    let meeting = json!({"title": "Coordenação", "kind": "video", "starts_at": starts,
+        "duration_min": 30, "sms_invite": true, "sms_reminder_min": 15,
+        "invitee_ids": [carla.user_id, dino.user_id, elsa.user_id]});
+
+    // Quem não pode enviar não agenda com SMS: nem a reunião fica.
+    let before: i64 = sqlx::query_scalar("SELECT count(*) FROM meetings")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    let (st, v) = app
+        .post("/api/meetings", Some(&carla.token), meeting.clone())
+        .await;
+    assert!(st == 403 && says(&v, "permission_denied"), "{st} {v}");
+    let after: i64 = sqlx::query_scalar("SELECT count(*) FROM meetings")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+
+    // A Carla tem número; o Dino desligou; a Elsa não tem número.
+    for (who, phone) in [(&carla, "923000111"), (&dino, "923000222")] {
+        let path = format!("/api/orgs/{org}/members/{}/phone", who.user_id);
+        let (st, v) = app
+            .put(&path, Some(&a.token), json!({"phone": phone}))
+            .await;
+        assert_eq!(st, 200, "{v}");
+    }
+    let (st, _) = app
+        .put(
+            "/api/users/me/sms-preferences",
+            Some(&dino.token),
+            json!({"meeting_opt_out": true}),
+        )
+        .await;
+    assert_eq!(st, 200);
+
+    // Sem por onde sair, a reunião marca-se na mesma e diz porquê.
+    let (st, v) = app
+        .post("/api/meetings", Some(&a.token), meeting.clone())
+        .await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["sms"]["invite"]["queued"], 0);
+    assert!(says(&v["sms"], "sms.no_route"), "{v}");
+
+    connect_phone(&app, &a).await;
+    let (st, v) = app.post("/api/meetings", Some(&a.token), meeting).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["sms"]["reminder_min"], 15);
+    assert_eq!(v["sms"]["invite"]["queued"], 1);
+    let reason = |who: &Account| {
+        let skipped = v["sms"]["invite"]["skipped"].as_array().unwrap();
+        let mine = skipped
+            .iter()
+            .find(|s| s["user_id"] == who.user_id.as_str());
+        mine.map(|s| s["reason"].as_str().unwrap().to_string())
+    };
+    assert_eq!(reason(&dino).as_deref(), Some("sms.recipient_opted_out"));
+    assert_eq!(reason(&elsa).as_deref(), Some("sms.recipient_no_phone"));
+    assert_eq!(reason(&carla), None);
+
+    let (_, all) = app.get(&messages(org), Some(&a.token)).await;
+    let sent = &all["items"][0];
+    assert_eq!(all["items"].as_array().unwrap().len(), 1, "{all}");
+    assert_eq!(sent["purpose"], "meeting_invite");
+    assert_eq!(sent["to"], "+244923000111");
+    assert_eq!(sent["meeting_id"], v["id"]);
+    assert!(says(&sent["body"], "convite para") && says(&sent["body"], "Coordenacao"));
+
+    // Um convidado de outra organização nunca recebe por esta.
+    let (_, other) = app.get(&messages(b.org()), Some(&b.token)).await;
+    assert_eq!(other["items"], json!([]));
+}

@@ -20,6 +20,7 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
@@ -27,17 +28,16 @@ use uuid::Uuid;
 use crate::{
     auth::AuthUser, error::ApiError, seiva_ports::AuditTrail, sms_smpp::SmppLink, AppState,
 };
-pub use delonix_meet_application::sms_sending::Origin;
 use delonix_meet_application::{
     sms_contacts::SmsContactService, sms_delivery, sms_gateways::SmsGatewayService,
     sms_messages::SmsMessageService, sms_sending::SmsSendingService,
 };
 use delonix_meet_core::DomainError;
 pub use delonix_meet_domain::telephony::sms_contacts::{
-    normalize_msisdn, phone_from_directory, DirectoryField, DirectoryPhone, SendPolicy,
+    normalize_msisdn, phone_from_directory, DirectoryField, DirectoryPhone,
 };
 pub use delonix_meet_domain::telephony::sms_sending::{
-    may_send, recipient_phone, Operator, Purpose, Role, SmsRecipient, Target, NUMBERING_PLAN,
+    Operator, Role, SmsRecipient, NUMBERING_PLAN,
 };
 use delonix_meet_domain::telephony::{
     sms_codec::{self, Encoded},
@@ -928,7 +928,11 @@ pub fn levanta_filas(filas: &mut crate::jobs::Filas, state: Arc<AppState>) {
         Duration::from_secs(2 * REMINDER_SWEEP_TICKS),
         move || {
             let s = s2.clone();
-            async move { crate::sms_notify::remind_due(&s).await }
+            async move {
+                crate::sms_notify::meeting_sms(&s)
+                    .remind_due(Utc::now())
+                    .await
+            }
         },
     );
     filas.levanta("sms_stale", Duration::from_secs(60), move || {
