@@ -13,9 +13,9 @@
 //! apresentá-la como emissão (RNF-14). Pôr no ar é `broadcast.go_live`, distinta
 //! de preparar o canal (`broadcast.manage_channels`, RF-19).
 //!
-//! Abaixo ficam, sem rota, as primitivas do **lease com fencing** que o
-//! executor usará ([`claim`], [`renew`], [`report`]): provadas aqui contra
-//! Postgres, para que a próxima fatia as encontre prontas.
+//! As primitivas do **lease com fencing** que o executor usará (`claim`,
+//! `renew`, `report`) estão em `delonix_meet_store::content::tv_broadcast` e
+//! são provadas aqui, contra Postgres.
 
 use axum::{
     extract::{Path, Query, State},
@@ -23,49 +23,20 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{DateTime, Utc};
-use delonix_meet_core::{
-    page::{Page, PageRequest},
-    DomainError,
-};
-use delonix_meet_domain::content::tv_broadcast::State as BState;
+use delonix_meet_application::tv_broadcast::TvBroadcastService;
+use delonix_meet_core::page::PageRequest;
 use delonix_meet_domain::identity::authorization::{Capability, ResourceScope};
-use serde::{Deserialize, Serialize};
+use delonix_meet_facade::{
+    tv_broadcast::{TvBroadcast, TvBroadcastPage, TvBroadcasts},
+    Caller,
+};
+use delonix_meet_store::content::tv_broadcast::PgBroadcasts;
+use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
 
+use crate::seiva_ports::{AuditTrail, RandomIds};
 use crate::{auth::AuthUser, error::ApiError, AppState};
-
-/// Quanto dura um lease sem ser renovado. O executor renova a meio.
-#[allow(dead_code)] // usado pelo executor (próxima fatia) e pelos testes
-pub(crate) const LEASE_SECS: f64 = 30.0;
-
-#[derive(Debug, Clone, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct TvBroadcast {
-    pub id: Uuid,
-    pub org_id: Uuid,
-    pub channel_id: Uuid,
-    /// A intenção de quem produz: `live` | `stopped`.
-    pub desired_state: String,
-    /// O que o executor observou: `requested` | `starting` | `live` | `ending` | `ended` | `failed`.
-    /// Só `live` quer dizer que o sinal está a sair.
-    pub state: String,
-    pub failure_reason: Option<String>,
-    pub requested_by: Uuid,
-    pub requested_at: DateTime<Utc>,
-    pub started_at: Option<DateTime<Utc>>,
-    pub ended_at: Option<DateTime<Utc>>,
-}
-
-const COLUMNS: &str = "id, org_id, channel_id, desired_state, state, failure_reason, \
-                       requested_by, requested_at, started_at, ended_at";
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct TvBroadcastPage {
-    pub items: Vec<TvBroadcast>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
-}
 
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -75,13 +46,17 @@ pub struct ListQuery {
     pub page_token: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Cursor {
-    at: DateTime<Utc>,
-    id: Uuid,
+fn service(state: &AppState) -> TvBroadcastService<PgBroadcasts, RandomIds, AuditTrail> {
+    TvBroadcastService {
+        broadcasts: PgBroadcasts {
+            db: state.db.clone(),
+        },
+        ids: RandomIds,
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
-async fn require_go_live(state: &AppState, org_id: Uuid, user: Uuid) -> Result<(), ApiError> {
+async fn require_go_live(state: &AppState, org_id: Uuid, user: Uuid) -> Result<Caller, ApiError> {
     crate::org::require_capability(
         state,
         org_id,
@@ -89,12 +64,12 @@ async fn require_go_live(state: &AppState, org_id: Uuid, user: Uuid) -> Result<(
         Capability::BroadcastGoLive,
         ResourceScope::Organization,
     )
-    .await
-    .map(|_| ())
+    .await?;
+    Ok(Caller::verified(user, org_id))
 }
 
 /// Ver o histórico: quem prepara OU quem põe no ar.
-async fn require_view(state: &AppState, org_id: Uuid, user: Uuid) -> Result<(), ApiError> {
+async fn require_view(state: &AppState, org_id: Uuid, user: Uuid) -> Result<Caller, ApiError> {
     match crate::org::require_capability(
         state,
         org_id,
@@ -104,24 +79,8 @@ async fn require_view(state: &AppState, org_id: Uuid, user: Uuid) -> Result<(), 
     )
     .await
     {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(Caller::verified(user, org_id)),
         Err(_) => require_go_live(state, org_id, user).await,
-    }
-}
-
-/// O canal existe nesta organização (senão `404`, também para o de outra).
-async fn require_channel(state: &AppState, org_id: Uuid, channel_id: Uuid) -> Result<(), ApiError> {
-    let found: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM tv_channels WHERE id = $1 AND org_id = $2)",
-    )
-    .bind(channel_id)
-    .bind(org_id)
-    .fetch_one(&state.db)
-    .await?;
-    if found {
-        Ok(())
-    } else {
-        Err(ApiError::NotFound)
     }
 }
 
@@ -150,42 +109,9 @@ pub async fn request_live(
     auth: AuthUser,
     Path((org_id, channel_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
-    require_go_live(&state, org_id, auth.user_id).await?;
-    require_channel(&state, org_id, channel_id).await?;
-    let id = Uuid::new_v4();
-    let inserted: Result<TvBroadcast, sqlx::Error> = sqlx::query_as(&format!(
-        "INSERT INTO tv_broadcast_sessions (id, org_id, channel_id, requested_by)
-         VALUES ($1, $2, $3, $4) RETURNING {COLUMNS}"
-    ))
-    .bind(id)
-    .bind(org_id)
-    .bind(channel_id)
-    .bind(auth.user_id)
-    .fetch_one(&state.db)
-    .await;
-    let session = match inserted {
-        Ok(s) => s,
-        Err(e)
-            if e.as_database_error()
-                .and_then(|d| d.constraint())
-                .is_some_and(|c| c == "tv_broadcast_one_active_idx") =>
-        {
-            return Err(DomainError::conflict(
-                "tv.broadcast.already_active",
-                "este canal já tem uma emissão por terminar — pare-a antes de pedir outra",
-            )
-            .into())
-        }
-        Err(e) => return Err(e.into()),
-    };
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "tv.broadcast.requested",
-        &format!("{id} (canal {channel_id})"),
-    )
-    .await;
+    let caller = require_go_live(&state, org_id, auth.user_id).await?;
+    let session = service(&state).request_live(&caller, channel_id).await?;
+    let id = session.id;
     let location = format!("/api/orgs/{org_id}/tv/channels/{channel_id}/broadcasts/{id}");
     Ok((StatusCode::CREATED, [(LOCATION, location)], Json(session)).into_response())
 }
@@ -208,54 +134,13 @@ pub async fn list(
     Path((org_id, channel_id)): Path<(Uuid, Uuid)>,
     Query(q): Query<ListQuery>,
 ) -> Result<Json<TvBroadcastPage>, ApiError> {
-    require_view(&state, org_id, auth.user_id).await?;
-    require_channel(&state, org_id, channel_id).await?;
+    let caller = require_view(&state, org_id, auth.user_id).await?;
     let page = PageRequest {
         page_size: q.page_size,
         page_token: q.page_token,
     };
-    let size = page.size();
-    let cursor: Option<Cursor> = page.cursor()?;
-    let rows: Vec<TvBroadcast> = sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM tv_broadcast_sessions
-          WHERE org_id = $1 AND channel_id = $2
-            AND ($3::timestamptz IS NULL OR (requested_at, id) < ($3, $4))
-          ORDER BY requested_at DESC, id DESC
-          LIMIT $5"
-    ))
-    .bind(org_id)
-    .bind(channel_id)
-    .bind(cursor.as_ref().map(|c| c.at))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let p = Page::from_overfetch(rows, size, |s| Cursor {
-        at: s.requested_at,
-        id: s.id,
-    });
-    Ok(Json(TvBroadcastPage {
-        items: p.items,
-        next_page_token: p.next_page_token,
-    }))
-}
-
-async fn fetch(
-    state: &AppState,
-    org_id: Uuid,
-    channel_id: Uuid,
-    id: Uuid,
-) -> Result<TvBroadcast, ApiError> {
-    sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM tv_broadcast_sessions
-          WHERE id = $1 AND org_id = $2 AND channel_id = $3"
-    ))
-    .bind(id)
-    .bind(org_id)
-    .bind(channel_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)
+    let found = service(&state).list(&caller, channel_id, page).await?;
+    Ok(Json(found))
 }
 
 /// Uma sessão.
@@ -274,8 +159,9 @@ pub async fn get_one(
     auth: AuthUser,
     Path((org_id, channel_id, id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<TvBroadcast>, ApiError> {
-    require_view(&state, org_id, auth.user_id).await?;
-    Ok(Json(fetch(&state, org_id, channel_id, id).await?))
+    let caller = require_view(&state, org_id, auth.user_id).await?;
+    let found = service(&state).get(&caller, channel_id, id).await?;
+    Ok(Json(found))
 }
 
 /// Pede a paragem. Idempotente: parar uma sessão que já acabou devolve-a como
@@ -297,125 +183,19 @@ pub async fn request_stop(
     auth: AuthUser,
     Path((org_id, channel_id, id)): Path<(Uuid, Uuid, Uuid)>,
 ) -> Result<Json<TvBroadcast>, ApiError> {
-    require_go_live(&state, org_id, auth.user_id).await?;
-    let updated: Option<TvBroadcast> = sqlx::query_as(&format!(
-        "UPDATE tv_broadcast_sessions SET
-            desired_state = 'stopped',
-            state = CASE WHEN state = 'requested' THEN 'ended' ELSE state END,
-            ended_at = CASE WHEN state = 'requested' THEN now() ELSE ended_at END
-          WHERE id = $1 AND org_id = $2 AND channel_id = $3 AND ended_at IS NULL
-          RETURNING {COLUMNS}"
-    ))
-    .bind(id)
-    .bind(org_id)
-    .bind(channel_id)
-    .fetch_optional(&state.db)
-    .await?;
-    let Some(session) = updated else {
-        // Nenhuma linha por terminar: já acabou (devolve-se como está) ou não existe (404).
-        return Ok(Json(fetch(&state, org_id, channel_id, id).await?));
-    };
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "tv.broadcast.stop_requested",
-        &format!("{id} (canal {channel_id})"),
-    )
-    .await;
-    Ok(Json(session))
-}
-
-// ---------------------------------------------------------------------------
-//  Lease com fencing — as primitivas do executor (RNF-10)
-// ---------------------------------------------------------------------------
-
-/// Toma (ou renova) o lease da sessão para `executor`. `Some(token)` se o
-/// lease é seu; `None` se outro o tem válido ou a sessão já acabou. Quem toma
-/// o lease de OUTRO executor sobe o `fencing_token`: o antigo, ao acordar de
-/// uma pausa, já não consegue escrever com o seu.
-#[allow(dead_code)] // usado pelo executor (próxima fatia) e pelos testes
-pub(crate) async fn claim(
-    db: &sqlx::PgPool,
-    session: Uuid,
-    executor: &str,
-) -> Result<Option<i64>, sqlx::Error> {
-    sqlx::query_scalar(
-        "UPDATE tv_broadcast_sessions SET
-            executor_id = $2,
-            lease_expires_at = now() + make_interval(secs => $3),
-            fencing_token = CASE WHEN executor_id IS DISTINCT FROM $2
-                                 THEN fencing_token + 1 ELSE fencing_token END
-          WHERE id = $1 AND ended_at IS NULL
-            AND (executor_id IS NULL OR executor_id = $2 OR lease_expires_at < now())
-          RETURNING fencing_token",
-    )
-    .bind(session)
-    .bind(executor)
-    .bind(LEASE_SECS)
-    .fetch_optional(db)
-    .await
-}
-
-/// Renova o lease. `false` se já não é o dono — outro o tomou (token novo) ou
-/// a sessão acabou. O executor que recebe `false` tem de parar de escrever.
-#[allow(dead_code)] // usado pelo executor (próxima fatia) e pelos testes
-pub(crate) async fn renew(
-    db: &sqlx::PgPool,
-    session: Uuid,
-    executor: &str,
-    token: i64,
-) -> Result<bool, sqlx::Error> {
-    let r = sqlx::query(
-        "UPDATE tv_broadcast_sessions
-            SET lease_expires_at = now() + make_interval(secs => $4)
-          WHERE id = $1 AND executor_id = $2 AND fencing_token = $3 AND ended_at IS NULL",
-    )
-    .bind(session)
-    .bind(executor)
-    .bind(token)
-    .bind(LEASE_SECS)
-    .execute(db)
-    .await?;
-    Ok(r.rows_affected() == 1)
-}
-
-/// O executor regista o estado observado. Atómico: só aplica se o lease e o
-/// token ainda são seus E a transição é permitida a partir do estado actual.
-/// `false` = recusada (executor obsoleto, ou transição inválida).
-#[allow(dead_code)] // usado pelo executor (próxima fatia) e pelos testes
-pub(crate) async fn report(
-    db: &sqlx::PgPool,
-    session: Uuid,
-    executor: &str,
-    token: i64,
-    to: BState,
-    failure_reason: Option<&str>,
-) -> Result<bool, sqlx::Error> {
-    let from = BState::sources_of(to);
-    let r = sqlx::query(
-        "UPDATE tv_broadcast_sessions SET
-            state = $5,
-            failure_reason = CASE WHEN $5 = 'failed' THEN $6 ELSE failure_reason END,
-            started_at = CASE WHEN $5 = 'live' THEN COALESCE(started_at, now()) ELSE started_at END,
-            ended_at = CASE WHEN $5 IN ('ended', 'failed') THEN now() ELSE ended_at END
-          WHERE id = $1 AND executor_id = $2 AND fencing_token = $3
-            AND ended_at IS NULL AND state = ANY($4)",
-    )
-    .bind(session)
-    .bind(executor)
-    .bind(token)
-    .bind(&from)
-    .bind(to.as_str())
-    .bind(failure_reason)
-    .execute(db)
-    .await?;
-    Ok(r.rows_affected() == 1)
+    let caller = require_go_live(&state, org_id, auth.user_id).await?;
+    let stopped = service(&state)
+        .request_stop(&caller, channel_id, id)
+        .await?;
+    Ok(Json(stopped))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use chrono::{DateTime, Utc};
+    use delonix_meet_domain::content::tv_broadcast::State as BState;
+    use delonix_meet_store::content::tv_broadcast::{claim, renew, report};
+    use uuid::Uuid;
 
     /// Uma org, um utilizador, um canal e uma sessão `requested`.
     async fn seed(db: &sqlx::PgPool) -> Uuid {
