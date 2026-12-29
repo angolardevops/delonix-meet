@@ -33,23 +33,24 @@ use axum::{
     extract::{Path, State},
     Json,
 };
-use chrono::{DateTime, Utc};
-use delonix_meet_application::{integration_meetings::IntegrationMeetingsService, meeting_options};
+use delonix_meet_application::integration_meetings::IntegrationMeetingsService;
 use delonix_meet_core::DomainError;
 use delonix_meet_domain::scheduling::meeting_event::Moment;
 use delonix_meet_domain::scheduling::{
-    integration_meetings::{usable_email, OrgPeople, Resolved, RoomLinks},
-    meeting_booking::{NewMeeting, Recurrence, DESCRIPTION_MAX_CHARS},
-    session_options::{refuse_auto_record_on_e2ee, Options},
+    integration_meetings::{usable_email, IntegrationBooking, OrgPeople, Resolved, RoomLinks},
+    meeting_booking::NewMeeting,
+    session_options::Options,
 };
 use delonix_meet_facade::integration_meetings::IntegrationMeetings;
 pub use delonix_meet_facade::integration_meetings::{
-    DeleteMeetingResp, InviteeReq, InviteeResp, MeetingResp, PatchMeetingReq, SkippedInvitee,
+    CreateMeetingReq, DeleteMeetingResp, InviteeReq, InviteeResp, MeetingResp, PatchMeetingReq,
+    SkippedInvitee,
 };
 use delonix_meet_store::scheduling::{
-    integration_meetings::PgIntegrationMeetings, meeting_booking, session_options::PgSessionOptions,
+    integration_meetings::{claim_ref, PgIntegrationMeetings},
+    meeting_booking,
+    session_options::PgSessionOptions,
 };
-use serde::Deserialize;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -62,49 +63,6 @@ use crate::{
 };
 
 // ---------- DTOs ----------
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateMeetingReq {
-    /// Referência do sistema chamador. Opcional, mas **sem ela não há
-    /// idempotência** — recomendada para qualquer integração de calendário.
-    #[serde(default)]
-    pub external_ref: Option<String>,
-    /// Obrigatório; cortado a 120 caracteres.
-    pub title: String,
-    #[serde(default)]
-    pub description: String,
-    pub starts_at: DateTime<Utc>,
-    /// 1-1440 minutos.
-    #[serde(default = "default_duration")]
-    #[schema(default = 30)]
-    pub duration_min: i32,
-    /// Email do anfitrião. **Obrigatório**: é ele que fica `owner_id` da sala
-    /// e o único que pode admitir convidados (ver `signaling::decide_waiting`).
-    pub host_email: String,
-    #[serde(default)]
-    pub host_name: Option<String>,
-    /// No máximo 200.
-    #[serde(default)]
-    pub invitees: Vec<InviteeReq>,
-    /// `video` (omissão) | `voice`.
-    #[serde(default = "default_kind")]
-    #[schema(default = "video")]
-    pub kind: String,
-    /// Com `auto_record: true` é recusado (`422 meeting.auto_record_e2ee`).
-    #[serde(default)]
-    pub e2ee: bool,
-    /// `format`, `waiting_room`, `auto_record`, `record_quality` — as mesmas
-    /// opções e regras da BFF (R184). Passam à sala logo aqui.
-    #[serde(flatten)]
-    pub options: SessionOptions,
-}
-
-fn default_duration() -> i32 {
-    30
-}
-fn default_kind() -> String {
-    "video".into()
-}
 
 /// Documentação OpenAPI das rotas deste módulo (`openapi.rs` junta-as à v1).
 #[derive(utoipa::OpenApi)]
@@ -334,12 +292,95 @@ impl RoomLinks for Links<'_> {
     }
 }
 
+struct Booking<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl IntegrationBooking for Booking<'_> {
+    type Pending = Vec<Attempt>;
+
+    async fn ensure_may_create(&self, org_id: Uuid, host: Uuid) -> Result<(), DomainError> {
+        let checked = crate::org::require_session_create(self.0, host, Some(org_id)).await;
+        checked.map_err(crate::sessions::to_domain)
+    }
+
+    async fn open_room(
+        &self,
+        host: Uuid,
+        title: &str,
+        options: &Options,
+        e2ee: bool,
+    ) -> Result<String, DomainError> {
+        let opened = open_room(&self.0.db, host, title, options, e2ee).await;
+        opened.map_err(crate::sessions::to_domain)
+    }
+
+    async fn book(
+        &self,
+        org_id: Uuid,
+        new: &NewMeeting,
+        external_ref: Option<&str>,
+    ) -> Result<Option<(Uuid, Vec<Attempt>)>, DomainError> {
+        let booked = book(self.0, org_id, new, external_ref).await;
+        booked.map_err(crate::sessions::to_domain)
+    }
+
+    async fn announce(&self, pending: Vec<Attempt>) {
+        crate::webhooks::envia(self.0, pending).await;
+    }
+}
+
+async fn open_room(
+    db: &sqlx::PgPool,
+    host: Uuid,
+    title: &str,
+    options: &Options,
+    e2ee: bool,
+) -> Result<String, ApiError> {
+    let format = crate::rooms::room_format_for_meeting(&options.format);
+    let waiting_room = options.waiting_room;
+    let room =
+        crate::rooms::insert_room(db, host, title, "sfu", waiting_room, e2ee, format).await?;
+    let options = SessionOptions {
+        format: options.format.clone(),
+        waiting_room,
+        auto_record: options.auto_record,
+        record_quality: options.record_quality.clone(),
+    };
+    crate::rooms::apply_session_options(db, &room.code, &options).await?;
+    Ok(room.code)
+}
+
+async fn book(
+    state: &AppState,
+    org_id: Uuid,
+    new: &NewMeeting,
+    external_ref: Option<&str>,
+) -> Result<Option<(Uuid, Vec<Attempt>)>, ApiError> {
+    // ANTES da transacção: as consultas do dono usam a pool.
+    let audience = crate::meetings::event_audience(state, new.host).await;
+    let mut tx = state.db.begin().await?;
+    let id = meeting_booking::insert(&mut tx, new).await?;
+    if let Some(reference) = external_ref {
+        if !claim_ref(&mut tx, org_id, reference, id).await? {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+    }
+    let meeting = crate::meetings::load_meeting(&mut *tx, id).await?;
+    let meeting = meeting.ok_or(ApiError::NotFound)?;
+    let queued =
+        crate::meetings::register_event(&mut tx, &audience, &meeting, Moment::Created).await?;
+    tx.commit().await?;
+    Ok(Some((id, queued)))
+}
+
 type Service<'a> = IntegrationMeetingsService<
     PgIntegrationMeetings,
     PgSessionOptions,
     People<'a>,
     Links<'a>,
     AuditTrail,
+    Booking<'a>,
 >;
 
 fn service(state: &AppState) -> Service<'_> {
@@ -352,13 +393,8 @@ fn service(state: &AppState) -> Service<'_> {
         people: People(state),
         links: Links(state),
         audit: AuditTrail::new(state.db.clone()),
+        booking: Booking(state),
     }
-}
-
-/// A reunião que a `external_ref` já tinha.
-async fn existing(service: &Service<'_>, org_id: Uuid, id: Uuid) -> Result<MeetingResp, ApiError> {
-    let meeting = service.find(org_id, id).await?;
-    Ok(service.answer(org_id, meeting, vec![], true).await?)
 }
 
 /// A reunião inteira, para tocar aos convidados. Só a da organização da chave.
@@ -431,202 +467,7 @@ pub async fn create(
     Json(req): Json<CreateMeetingReq>,
 ) -> Result<Json<MeetingResp>, ApiError> {
     key.require(Scope::MeetingsWrite)?;
-    let title: String = req.title.trim().chars().take(120).collect();
-    if title.is_empty() {
-        return Err(ApiError::BadRequest("title é obrigatório".into()));
-    }
-    if !matches!(req.kind.as_str(), "video" | "voice") {
-        return Err(ApiError::BadRequest(
-            "kind tem de ser 'video' ou 'voice'".into(),
-        ));
-    }
-    if !(1..=24 * 60).contains(&req.duration_min) {
-        return Err(ApiError::BadRequest(
-            "duration_min tem de estar entre 1 e 1440".into(),
-        ));
-    }
-    if req.invitees.len() > 200 {
-        return Err(ApiError::BadRequest("máximo de 200 convidados".into()));
-    }
-    // A mesma validação das opções que a BFF usa (regra 8).
-    meeting_options::validate(&req.options)?;
-    refuse_auto_record_on_e2ee(req.options.auto_record, req.e2ee)?;
-    let external_ref: Option<String> = req
-        .external_ref
-        .as_deref()
-        .map(|r| r.trim().chars().take(200).collect::<String>())
-        .filter(|r| !r.is_empty());
-
-    // Idempotência: já existe uma reunião para esta referência nesta org?
-    if let Some(ext) = &external_ref {
-        let found: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT meeting_id FROM meeting_external_refs
-             WHERE org_id = $1 AND external_ref = $2",
-        )
-        .bind(key.org_id)
-        .bind(ext)
-        .fetch_optional(&state.db)
-        .await?;
-        if let Some((meeting_id,)) = found {
-            // A linha de mapeamento cai em CASCATA com a reunião (migração 0031),
-            // portanto se a linha existe a reunião existe. Quando mesmo assim não
-            // se consegue resolver, o estado é incoerente e dizê-lo é o correcto.
-            //
-            // BUG CORRIGIDO AQUI: isto era `if let Ok(...)`, e o `Err` caía para o
-            // "criar de novo" logo abaixo. Esse caminho não podia ter sucesso: a
-            // linha de mapeamento velha continua lá, portanto o INSERT do
-            // `external_ref` colide sempre; o tratamento da colisão APAGA a
-            // reunião e a sala acabadas de criar, relê o MESMO `meeting_id` que
-            // já falhara e propaga o erro à mesma. Ou seja — devolvia erro na
-            // mesma, depois de escrever e apagar na base de dados para nada.
-            return Ok(Json(
-                existing(&service(&state), key.org_id, meeting_id).await?,
-            ));
-        }
-    }
-
-    // Anfitrião: sem um utilizador humano real a sala fica sem quem admita.
-    let host_email = usable_email(&req.host_email)
-        .ok_or_else(|| ApiError::BadRequest("host_email inválido".into()))?;
-    let host_id =
-        match resolve_org_user(&state, key.org_id, &host_email, req.host_name.as_deref()).await? {
-            Resolved::User(uid) => uid,
-            Resolved::ForeignOrg => {
-                return Err(ApiError::Conflict(
-                    "o anfitrião pertence a outra organização".into(),
-                ))
-            }
-            Resolved::OutsideDomain => {
-                return Err(delonix_meet_core::DomainError::precondition(
-                    "meeting.host_outside_org_domain",
-                    "o anfitrião não tem conta e o email não é do domínio da organização",
-                )
-                .into())
-            }
-            Resolved::Invalid => return Err(ApiError::BadRequest("host_email inválido".into())),
-        };
-
-    // A sala nasce já aqui (e não só no `start`) porque o chamador precisa do
-    // link para o gravar no evento de calendário dele.
-    // `sessions.create` sobre o anfitrião, na org da chave (ADR-0008 §1).
-    crate::org::require_session_create(&state, host_id, Some(key.org_id)).await?;
-    let room = crate::rooms::insert_room(
-        &state.db,
-        host_id,
-        &title,
-        "sfu",
-        req.options.waiting_room,
-        req.e2ee,
-        crate::rooms::room_format_for_meeting(&req.options.format),
-    )
-    .await?;
-    crate::rooms::apply_session_options(&state.db, &room.code, &req.options).await?;
-
-    // `org_id` é a organização da CHAVE que está a criar — não uma inferência
-    // a partir de quem o anfitrião é membro de quê. É exactamente o que
-    // `meeting_in_org` (e as equivalentes em `apikeys.rs`) passam a exigir
-    // (migração 0104) em vez de pertença do dono.
-    let new = NewMeeting {
-        host: host_id,
-        org_id: Some(key.org_id),
-        title: title.clone(),
-        description: req
-            .description
-            .trim()
-            .chars()
-            .take(DESCRIPTION_MAX_CHARS)
-            .collect(),
-        kind: req.kind.clone(),
-        starts_at: req.starts_at,
-        duration_min: req.duration_min,
-        room_ref: None,
-        room_code: room.code.clone(),
-        recurrence: Recurrence::none(),
-        options: Options {
-            format: req.options.format.clone(),
-            waiting_room: req.options.waiting_room,
-            auto_record: req.options.auto_record,
-            record_quality: req.options.record_quality.clone(),
-        },
-        sms_reminder_min: None,
-        // Entram a seguir, por email.
-        invitees: vec![],
-        external_emails: vec![],
-    };
-    let mut tx = state.db.begin().await?;
-    let id = meeting_booking::insert(&mut tx, &new).await?;
-    let meeting = crate::meetings::load_meeting(&mut *tx, id).await?;
-    let meeting = meeting.ok_or(ApiError::NotFound)?;
-    tx.commit().await?;
-
-    if let Some(ext) = &external_ref {
-        let res = sqlx::query(
-            "INSERT INTO meeting_external_refs (org_id, external_ref, meeting_id)
-             VALUES ($1, $2, $3)",
-        )
-        .bind(key.org_id)
-        .bind(ext)
-        .bind(meeting.id)
-        .execute(&state.db)
-        .await;
-        if let Err(sqlx::Error::Database(db)) = &res {
-            if db.is_unique_violation() {
-                // Corrida com outro pedido para a mesma referência: desfaz o
-                // que criámos e devolve o vencedor. A sala cai por cascata
-                // não — `rooms` não referencia `meetings`, por isso é
-                // apagada explicitamente.
-                let _ = sqlx::query("DELETE FROM meetings WHERE id = $1")
-                    .bind(meeting.id)
-                    .execute(&state.db)
-                    .await;
-                let _ = sqlx::query("DELETE FROM rooms WHERE id = $1")
-                    .bind(room.id)
-                    .execute(&state.db)
-                    .await;
-                let (winner,): (Uuid,) = sqlx::query_as(
-                    "SELECT meeting_id FROM meeting_external_refs
-                     WHERE org_id = $1 AND external_ref = $2",
-                )
-                .bind(key.org_id)
-                .bind(ext)
-                .fetch_one(&state.db)
-                .await?;
-                return Ok(Json(existing(&service(&state), key.org_id, winner).await?));
-            }
-        }
-        res?;
-    }
-
-    let service = service(&state);
-    let created = service.find(key.org_id, meeting.id).await?;
-    let skipped = service.invite(key.org_id, &created, &req.invitees).await?;
-
-    // NOTA DE ÂMBITO (trabalho nº3): aqui a transacção agrupa só o REGISTO das
-    // entregas, não a escrita de negócio. A `/api/v1` cria a reunião mais
-    // acima, passa por um caminho de IDEMPOTÊNCIA que pode sair antes
-    // (`meeting_external_refs` com conflito) e chama o `add_invitees`, que usa
-    // a pool — enfiar uma transacção por aí exigiria mudar essa função e tratar
-    // o rollback do caminho de saída, com risco para a idempotência, que é o
-    // contrato desta rota. Fica anotado: a janela entre o commit da reunião e
-    // este registo NÃO está fechada nesta superfície.
-    //
-    // O que ganha mesmo assim: as entregas das várias organizações nascem todas
-    // ou nenhuma, e uma vez nascidas o varredor e o `retry_due` recuperam-nas.
-    // O dono lê-se ANTES da transacção (as consultas usam a pool).
-    let fila = announce(&state, &meeting, Moment::Created).await;
-    crate::webhooks::envia(&state, fila).await;
-    crate::audit::log(
-        &state.db,
-        Some(key.org_id),
-        host_id,
-        "meeting.created_via_api",
-        &title,
-    )
-    .await;
-
-    Ok(Json(
-        service.answer(key.org_id, created, skipped, false).await?,
-    ))
+    Ok(Json(service(&state).create(key.org_id, req).await?))
 }
 
 /// `PATCH /api/v1/meetings/{id}` — reagendar / renomear / actualizar convidados.

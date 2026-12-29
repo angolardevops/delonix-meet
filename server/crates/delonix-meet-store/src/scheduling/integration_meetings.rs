@@ -7,7 +7,7 @@ use delonix_meet_domain::{
     identity::own_account::not_found,
     scheduling::integration_meetings::{Change, IntegrationMeetingRepository, Meeting},
 };
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 /// `in_org` é a regra de `m` pertencer à organização de uma expressão SQL.
@@ -43,6 +43,26 @@ impl From<MeetingRow> for Meeting {
     }
 }
 
+/// Dá a referência à reunião, na transacção que a cria. `false` = já era de outra;
+/// se outro pedido a está a gravar, espera por ele para o saber.
+pub async fn claim_ref(
+    conn: &mut PgConnection,
+    org_id: Uuid,
+    external_ref: &str,
+    meeting_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let claimed = sqlx::query(
+        "INSERT INTO meeting_external_refs (org_id, external_ref, meeting_id)
+         VALUES ($1, $2, $3) ON CONFLICT (org_id, external_ref) DO NOTHING",
+    )
+    .bind(org_id)
+    .bind(external_ref)
+    .bind(meeting_id)
+    .execute(conn)
+    .await?;
+    Ok(claimed.rows_affected() == 1)
+}
+
 #[async_trait]
 impl IntegrationMeetingRepository for PgIntegrationMeetings {
     async fn find(&self, org_id: Uuid, id: Uuid) -> Result<Option<Meeting>, DomainError> {
@@ -56,6 +76,21 @@ impl IntegrationMeetingRepository for PgIntegrationMeetings {
         .await
         .map_err(DomainError::internal)?;
         Ok(row.map(Into::into))
+    }
+
+    async fn by_external_ref(
+        &self,
+        org_id: Uuid,
+        external_ref: &str,
+    ) -> Result<Option<Uuid>, DomainError> {
+        sqlx::query_scalar(
+            "SELECT meeting_id FROM meeting_external_refs WHERE org_id = $1 AND external_ref = $2",
+        )
+        .bind(org_id)
+        .bind(external_ref)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(DomainError::internal)
     }
 
     async fn external_ref(&self, id: Uuid) -> Result<Option<String>, DomainError> {

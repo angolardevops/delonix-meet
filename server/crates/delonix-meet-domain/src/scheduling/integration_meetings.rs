@@ -6,9 +6,13 @@ use chrono::{DateTime, Utc};
 use delonix_meet_core::DomainError;
 use uuid::Uuid;
 
-use super::meeting_booking::DESCRIPTION_MAX_CHARS;
+use super::{
+    meeting_booking::{NewMeeting, DESCRIPTION_MAX_CHARS},
+    session_options::Options,
+};
 
 const TITLE_MAX_CHARS: usize = 120;
+const EXTERNAL_REF_MAX_CHARS: usize = 200;
 pub const MAX_INVITEES: usize = 200;
 
 #[derive(Debug, Clone)]
@@ -36,11 +40,31 @@ fn bad(message: &'static str) -> DomainError {
 }
 
 pub fn clean_title(raw: &str) -> Result<String, DomainError> {
+    some_title(raw).ok_or_else(|| bad("title não pode ser vazio"))
+}
+
+/// O título de uma reunião nova.
+pub fn required_title(raw: &str) -> Result<String, DomainError> {
+    some_title(raw).ok_or_else(|| bad("title é obrigatório"))
+}
+
+fn some_title(raw: &str) -> Option<String> {
     let title: String = raw.trim().chars().take(TITLE_MAX_CHARS).collect();
-    if title.is_empty() {
-        return Err(bad("title não pode ser vazio"));
+    (!title.is_empty()).then_some(title)
+}
+
+pub fn ensure_kind(kind: &str) -> Result<(), DomainError> {
+    match kind {
+        "video" | "voice" => Ok(()),
+        _ => Err(bad("kind tem de ser 'video' ou 'voice'")),
     }
-    Ok(title)
+}
+
+/// A referência do sistema chamador; em branco é como não a ter.
+#[must_use]
+pub fn clean_external_ref(raw: Option<&str>) -> Option<String> {
+    let text: String = raw?.trim().chars().take(EXTERNAL_REF_MAX_CHARS).collect();
+    (!text.is_empty()).then_some(text)
 }
 
 pub fn ensure_duration(minutes: i32) -> Result<(), DomainError> {
@@ -115,6 +139,22 @@ pub enum Resolved {
 }
 
 impl Resolved {
+    /// Sem uma pessoa real como anfitriã, a sala fica sem quem admita.
+    pub fn host(self) -> Result<Uuid, DomainError> {
+        match self {
+            Self::User(id) => Ok(id),
+            Self::ForeignOrg => Err(DomainError::conflict(
+                "conflict",
+                "o anfitrião pertence a outra organização",
+            )),
+            Self::OutsideDomain => Err(DomainError::precondition(
+                "meeting.host_outside_org_domain",
+                "o anfitrião não tem conta e o email não é do domínio da organização",
+            )),
+            Self::Invalid => Err(bad("host_email inválido")),
+        }
+    }
+
     /// Porque é que um convidado ficou de fora.
     #[must_use]
     pub fn refusal(self) -> Option<&'static str> {
@@ -146,12 +186,46 @@ pub trait RoomLinks: Send + Sync {
     async fn link(&self, org_id: Uuid, room_code: &str) -> String;
 }
 
-/// Só [`Self::find`] verifica a organização. O resto é de quem já a verificou.
+/// Marcar uma reunião em nome do anfitrião.
+#[async_trait]
+pub trait IntegrationBooking: Send + Sync {
+    /// O que fica por enviar depois de gravar.
+    type Pending: Send;
+
+    /// `sessions.create` do anfitrião, na organização da chave (ADR-0008 §1).
+    async fn ensure_may_create(&self, org_id: Uuid, host: Uuid) -> Result<(), DomainError>;
+    /// Abre a sala, já com as opções da reunião, e devolve o código.
+    async fn open_room(
+        &self,
+        host: Uuid,
+        title: &str,
+        options: &Options,
+        e2ee: bool,
+    ) -> Result<String, DomainError>;
+    /// A reunião, a referência e o registo do `meeting.created` numa só
+    /// transacção. `None` = outro pedido gravou esta referência primeiro, e
+    /// deste não ficou nada.
+    async fn book(
+        &self,
+        org_id: Uuid,
+        new: &NewMeeting,
+        external_ref: Option<&str>,
+    ) -> Result<Option<(Uuid, Self::Pending)>, DomainError>;
+    async fn announce(&self, pending: Self::Pending);
+}
+
+/// Só [`Self::find`] e [`Self::by_external_ref`] verificam a organização. O resto é de quem já a verificou.
 #[async_trait]
 pub trait IntegrationMeetingRepository: Send + Sync {
     /// Por `meetings.org_id`, gravado na criação — nunca por inferência da
     /// pertença do dono (auditoria 2026-10-08, T1).
     async fn find(&self, org_id: Uuid, id: Uuid) -> Result<Option<Meeting>, DomainError>;
+    /// A reunião que esta organização já marcou com a referência.
+    async fn by_external_ref(
+        &self,
+        org_id: Uuid,
+        external_ref: &str,
+    ) -> Result<Option<Uuid>, DomainError>;
     async fn external_ref(&self, id: Uuid) -> Result<Option<String>, DomainError>;
     async fn email_of(&self, user_id: Uuid) -> Result<Option<String>, DomainError>;
     /// (email, pessoa), por email.
