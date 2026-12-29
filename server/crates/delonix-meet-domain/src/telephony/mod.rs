@@ -27,6 +27,7 @@
 //! `notas-ui-template/contrato-telefonia.md` e no ADR-0009.
 
 pub mod call_log;
+pub mod caller_ticket;
 pub mod cdr;
 pub mod cost;
 pub mod dial_in;
@@ -43,6 +44,7 @@ pub mod extension_routing;
 pub mod freeswitch_cdr;
 pub mod money;
 pub mod number;
+pub mod outbound_calls;
 pub mod ports;
 pub mod pricing;
 pub mod routing;

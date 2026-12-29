@@ -2540,8 +2540,7 @@ pub async fn run() {
             let db = db.clone();
             async move {
                 let a = dial_outs::finish_stale_all(&db).await?;
-                let b = telephony_service::finish_stale_all(&db).await;
-                let b = b.map_err(delonix_meet_core::DomainError::internal)?;
+                let b = telephony_service::finish_stale_all(&db).await?;
                 Ok::<_, delonix_meet_core::DomainError>((a + b) as usize)
             }
         });

@@ -15,6 +15,9 @@
 //! identifica ninguém. Sem bilhete, ou com um bilhete gasto, expirado ou de
 //! outra sala, a chamada entra como sempre entrou — «Telefone», anónimo.
 
+pub use delonix_meet_domain::telephony::caller_ticket::CallerIdentity;
+use delonix_meet_domain::telephony::caller_ticket::{CallerTickets, NewTicket};
+use delonix_meet_store::telephony::caller_ticket::PgCallerTickets;
 use uuid::Uuid;
 
 use crate::{error::ApiError, AppState};
@@ -35,14 +38,8 @@ pub(crate) fn channel_var() -> String {
     format!("sip_h_{}", crate::phone_bridge::sip::CALLER_TICKET_HEADER)
 }
 
-/// Quem o bilhete identifica.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CallerIdentity {
-    /// O nome com que entra no censo: o da pessoa, ou a etiqueta do ramal da
-    /// empresa.
-    pub display_name: String,
-    /// A pessoa. `None` num ramal da empresa.
-    pub member_id: Option<Uuid>,
+fn tickets(db: &sqlx::PgPool) -> PgCallerTickets {
+    PgCallerTickets { db: db.clone() }
 }
 
 /// Emite um bilhete para `room_code`. Devolve o valor em claro — sai UMA vez,
@@ -55,24 +52,15 @@ pub(crate) async fn issue(
     who: &CallerIdentity,
 ) -> Result<String, ApiError> {
     let token = delonix_meet_core::crypto::random_hex(32);
-    // Os gastos e os expirados não ficam a acumular.
-    sqlx::query("DELETE FROM voice_caller_tickets WHERE expires_at < now() - interval '1 hour'")
-        .execute(&state.db)
-        .await?;
-    sqlx::query(
-        "INSERT INTO voice_caller_tickets
-             (token_hash, org_id, room_code, extension_id, member_id, display_name, expires_at)
-         VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7))",
-    )
-    .bind(delonix_meet_core::crypto::sha256_hex(&token))
-    .bind(org_id)
-    .bind(room_code)
-    .bind(extension_id)
-    .bind(who.member_id)
-    .bind(who.display_name.chars().take(120).collect::<String>())
-    .bind(TICKET_TTL_SECS)
-    .execute(&state.db)
-    .await?;
+    let ticket = NewTicket {
+        token_hash: delonix_meet_core::crypto::sha256_hex(&token),
+        org_id,
+        room_code,
+        extension_id,
+        who,
+        ttl_secs: TICKET_TTL_SECS,
+    };
+    tickets(&state.db).issue(&ticket).await?;
     Ok(token)
 }
 
@@ -82,35 +70,19 @@ pub(crate) async fn redeem(
     token: &str,
     room_code: &str,
 ) -> Option<CallerIdentity> {
-    let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
-        "UPDATE voice_caller_tickets SET used_at = now()
-          WHERE token_hash = $1 AND room_code = $2 AND used_at IS NULL AND expires_at > now()
-          RETURNING display_name, member_id",
-    )
-    .bind(delonix_meet_core::crypto::sha256_hex(token))
-    .bind(room_code)
-    .fetch_optional(db)
-    .await
-    .map_err(|e| tracing::warn!(error = %e, "bilhete de identidade da chamada: leitura falhou"))
-    .ok()
-    .flatten();
-    row.map(|(display_name, member_id)| CallerIdentity {
-        display_name,
-        member_id,
-    })
+    let hash = delonix_meet_core::crypto::sha256_hex(token);
+    let found = tickets(db).redeem(&hash, room_code).await;
+    found
+        .map_err(|e| tracing::warn!(error = %e, "bilhete de identidade da chamada: leitura falhou"))
+        .ok()
+        .flatten()
 }
 
 /// Invalida um bilhete que não entrou em sala nenhuma (a ponte recusou o
 /// `INVITE` que o trazia). Idempotente; um bilhete que não existe não é erro.
 pub(crate) async fn discard(db: &sqlx::PgPool, token: &str) {
-    if let Err(e) = sqlx::query(
-        "UPDATE voice_caller_tickets SET used_at = now(), expires_at = now()
-          WHERE token_hash = $1 AND used_at IS NULL",
-    )
-    .bind(delonix_meet_core::crypto::sha256_hex(token))
-    .execute(db)
-    .await
-    {
+    let hash = delonix_meet_core::crypto::sha256_hex(token);
+    if let Err(e) = tickets(db).discard(&hash).await {
         tracing::warn!(error = %e, "bilhete de identidade da chamada: invalidação falhou");
     }
 }

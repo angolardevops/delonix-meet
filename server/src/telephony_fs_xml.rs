@@ -35,6 +35,7 @@ use axum::{
 use delonix_meet_domain::telephony::{
     dial_plan::{ResolutionOutcome, RuleAction},
     ports::gateway_name,
+    routing::GatewayDirectory,
     trunk::password_aad,
 };
 use uuid::Uuid;
@@ -426,31 +427,7 @@ async fn dialplan(state: &AppState, form: &HashMap<String, String>) -> Result<Re
 }
 
 async fn gateways(state: &AppState) -> Result<Response, ApiError> {
-    #[derive(sqlx::FromRow)]
-    struct Row {
-        id: Uuid,
-        org_id: Uuid,
-        host: String,
-        port: i32,
-        transport: String,
-        srtp: String,
-        register: bool,
-        username: String,
-        password_sealed: String,
-    }
-    let rows: Vec<Row> = sqlx::query_as(
-        // Os troncos de TODAS as organizações vão num só documento, e o
-        // mod_xml_curl deita fora a resposta inteira acima do seu limite: o
-        // tecto por organização vale também aqui, para as linhas que já lá
-        // estavam antes de ele existir.
-        "SELECT id, org_id, host, port, transport, srtp, register, username, password_sealed
-           FROM (SELECT t.*, row_number() OVER (PARTITION BY org_id ORDER BY position, id) AS n
-                   FROM telephony_trunks t WHERE enabled) t
-          WHERE n <= $1 ORDER BY org_id, position, id",
-    )
-    .bind(delonix_meet_domain::telephony::trunk::MAX_TRUNKS_PER_ORG)
-    .fetch_all(&state.db)
-    .await?;
+    let rows = crate::telephony_service::routing(state).gateways().await?;
     // O host só é verificado quando o tronco se GRAVA (`telephony_trunks`):
     // um nome que então não resolvia foi aceite, e o FreeSWITCH resolve-o por
     // conta própria a cada registo. Voltar a perguntar ao DNS aqui punha o DNS
