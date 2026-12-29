@@ -122,10 +122,6 @@ impl Adapters {
 
 pub use delonix_meet_facade::call_log::MoneyDto;
 
-pub(crate) fn port_error(e: PortError) -> ApiError {
-    delonix_meet_application::telephony_sip::plane_error(e).into()
-}
-
 // ============================================================
 //  Leitura do que a org configurou
 // ============================================================
