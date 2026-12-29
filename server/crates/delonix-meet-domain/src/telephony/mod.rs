@@ -31,6 +31,7 @@ pub mod cdr;
 pub mod cost;
 pub mod dial_plan;
 pub mod extension;
+pub mod extension_access;
 pub mod extension_device;
 pub mod extension_pin;
 pub mod extension_provisioning;

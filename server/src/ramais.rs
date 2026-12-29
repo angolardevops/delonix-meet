@@ -1292,10 +1292,10 @@ mod tests {
         PutExtensionRangeReq,
         AssignedExtension,
         AssignMissingResp,
-        crate::extension_pin::MyExtension,
-        crate::extension_pin::SetPinReq,
-        crate::extension_pin::GeneratedPin,
-        crate::extension_provisioning::ProvisioningTicket,
+        delonix_meet_facade::extension_access::MyExtension,
+        delonix_meet_facade::extension_access::SetPinReq,
+        delonix_meet_facade::extension_access::GeneratedPin,
+        delonix_meet_facade::extension_access::ProvisioningTicket,
         crate::voice_devices::DeviceInfo,
         crate::voice_devices::PutDeviceReq
     ))
