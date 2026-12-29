@@ -8,7 +8,11 @@
 //! Sem IO: quem gera os bytes aleatórios, guarda o hash e conta as falhas é
 //! `server/src/extension_pin.rs`.
 
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use delonix_meet_core::DomainError;
 use std::collections::HashSet;
+use uuid::Uuid;
 
 /// Um PIN tem exactamente seis dígitos.
 pub const PIN_LEN: usize = 6;
@@ -258,6 +262,169 @@ pub fn free_numbers<'a>(
         .take(count)
         .map(|n| n.to_string())
         .filter(move |n| !taken.contains(n) && n != meeting_access_number)
+}
+
+/// O que a verificação de um PIN conclui.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PinCheck {
+    Valid {
+        extension_id: Uuid,
+        member_id: Option<Uuid>,
+        display_name: String,
+    },
+    /// PIN errado — e também ramal inexistente, inactivo ou de pessoa
+    /// arquivada: quem liga não distingue os casos.
+    Invalid,
+    /// O RAMAL está bloqueado por falhas. Não se verifica nada enquanto durar.
+    Locked { retry_after_secs: i64 },
+    /// O ramal existe mas não tem PIN.
+    NotSet,
+    /// A ORIGEM da chamada está travada: nada foi verificado, e o ramal não
+    /// foi tocado (R279).
+    OriginLocked { retry_after_secs: i64 },
+}
+
+/// De onde vem a chamada: o número de quem liga e a rede que a entregou.
+/// Servem para TRAVAR, não para autenticar: o número pode ser forjado.
+#[derive(Debug, Clone, Default)]
+pub struct CallOrigin {
+    pub caller_number: String,
+    pub network_ip: String,
+}
+
+impl CallOrigin {
+    fn clean(raw: &str, max: usize) -> String {
+        raw.trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | ':' | '-' | '_'))
+            .take(max)
+            .collect()
+    }
+
+    /// A chave do travão: `<rede>|<número>`. Sem número (chamada anónima),
+    /// todas as anónimas da mesma rede partilham UMA chave — é o travão mais
+    /// apertado, de propósito.
+    pub fn key(&self) -> String {
+        format!(
+            "{}|{}",
+            Self::clean(&self.network_ip, 64),
+            Self::clean(&self.caller_number, 32)
+        )
+    }
+
+    /// Para a auditoria: o administrador vê de onde vieram as tentativas.
+    pub fn describe(&self) -> String {
+        let number = Self::clean(&self.caller_number, 32);
+        let net = Self::clean(&self.network_ip, 64);
+        format!(
+            "origem {} via {}",
+            if number.is_empty() {
+                "sem número"
+            } else {
+                &number
+            },
+            if net.is_empty() {
+                "rede desconhecida"
+            } else {
+                &net
+            },
+        )
+    }
+}
+
+/// O que cobrar à origem devolveu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OriginCharge {
+    /// Travada: não se verifica nada.
+    Locked(i64),
+    /// Cobrada uma falha; `lock` se foi esta que a travou.
+    Charged { lock: Option<OriginLock> },
+}
+
+/// O bloqueio que uma cobrança causou, e como a origem estava ANTES dela —
+/// para um acerto o poder desfazer sem perder nada ([`PinCheckRepository::refund_origin`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OriginLock {
+    /// Quanto dura (é o que vai para a auditoria).
+    pub secs: i64,
+    /// O nível com que a origem ficou.
+    pub level: i32,
+    pub prev_window_started_at: Option<DateTime<Utc>>,
+    pub prev_locked_until: Option<DateTime<Utc>>,
+}
+
+/// O que uma tentativa contra um ramal deu, com a linha dele presa.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinAttempt {
+    /// O ramal deixou de existir ou de estar activo.
+    Gone,
+    Locked(i64),
+    NotSet,
+    Valid {
+        extension_id: Uuid,
+        member_id: Option<Uuid>,
+        display_name: String,
+    },
+    Failed(AfterFailure),
+}
+
+/// O que diz se um PIN bate com o hash guardado.
+pub type PinMatcher<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
+
+#[async_trait]
+pub trait PinCheckRepository: Send + Sync {
+    /// Esquece as origens que já não contam.
+    async fn forget_stale_origins(&self) -> Result<(), DomainError>;
+    /// Cobra uma falha à origem ANTES de verificar — e devolve-a se o PIN estiver
+    /// certo ([`Self::refund_origin`]). Contar depois deixava dez pedidos em paralelo
+    /// da mesma origem passarem todos pelo «ainda não travada» e chegarem ao
+    /// ramal: cinco deles bloqueavam-no. Cobrando primeiro, com a linha da origem
+    /// em `FOR UPDATE`, só `ORIGIN_THROTTLE.max_failures` chegam a ver um ramal.
+    async fn charge_origin(&self, key: &str) -> Result<OriginCharge, DomainError>;
+    /// Um acerto devolve à origem a falha que se lhe cobrou — e só essa: o
+    /// contador fica como estava antes deste pedido. Zerá-lo deixava quem tem um
+    /// PIN válido alternar «dois palpites, um acerto» sem nunca ser travado.
+    ///
+    /// Dois casos:
+    /// - a cobrança só contou uma falha: desconta-se UMA (as que outros pedidos
+    ///   da mesma origem contaram entretanto ficam — repor um retrato apagava-as);
+    /// - a cobrança TRAVOU a origem: desfaz-se o bloqueio e repõem-se os valores
+    ///   de antes dela — a janela onde estava (não «agora», que a esticava), o
+    ///   nível anterior e o `locked_until` do bloqueio anterior, que é a memória
+    ///   por onde o nível se esquece. Só se a linha ainda estiver como a cobrança
+    ///   a deixou; travada, ninguém mais lhe mexeu.
+    async fn refund_origin(&self, key: &str, lock: Option<&OriginLock>) -> Result<(), DomainError>;
+    /// `None` se não há ramal activo com este número; senão, a pessoa dele.
+    async fn owner(&self, org: Uuid, extension: &str) -> Result<Option<Option<Uuid>>, DomainError>;
+    /// Uma tentativa, com a linha do ramal presa do princípio ao fim: duas
+    /// simultâneas contam como duas, e a que chega depois do bloqueio já o vê.
+    async fn attempt(
+        &self,
+        org: Uuid,
+        extension: &str,
+        matches: PinMatcher<'_>,
+    ) -> Result<PinAttempt, DomainError>;
+}
+
+/// A pertença de uma pessoa à organização do ramal.
+#[async_trait]
+pub trait ExtensionPeople: Send + Sync {
+    async fn is_active(&self, org: Uuid, member: Uuid) -> Result<bool, DomainError>;
+}
+
+/// A comparação com o hash.
+pub trait PinVerifier: Send + Sync {
+    fn matches(&self, pin: &str, hash: &str) -> bool;
+    /// Um Argon2 contra um hash que não é de ninguém: os caminhos que não têm PIN
+    /// para verificar (ramal inexistente, PIN por definir, ramal BLOQUEADO)
+    /// custam o mesmo tempo que um PIN errado. A resposta ao IVR distingue-os; o
+    /// tempo deixa de o fazer — senão «bloqueado» respondia mais depressa que
+    /// «não existe», e dava para enumerar ramais pelo relógio.
+    ///
+    /// A única recusa que NÃO queima é a da origem travada (`OriginLocked`): não
+    /// leu ramal nenhum, por isso o tempo dela não diz nada sobre ramais; e é o
+    /// ramo que tem de ser barato, porque é o que responde a quem está a abusar.
+    fn burn(&self, pin: &str);
 }
 
 #[cfg(test)]

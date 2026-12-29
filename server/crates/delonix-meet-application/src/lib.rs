@@ -27,6 +27,7 @@ pub mod email_proof;
 pub mod entry_rules;
 pub mod extension_access;
 pub mod extension_devices;
+pub mod extension_pin_check;
 pub mod extensions;
 pub mod import;
 pub mod integration_meetings;
