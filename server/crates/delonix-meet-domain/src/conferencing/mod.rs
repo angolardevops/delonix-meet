@@ -2,6 +2,7 @@
 
 pub mod call_quality;
 pub mod channels;
+pub mod dial_outs;
 pub mod dubbing;
 pub mod personal_room;
 pub mod room;
