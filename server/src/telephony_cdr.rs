@@ -28,7 +28,6 @@ use chrono::{DateTime, TimeZone, Utc};
 use delonix_meet_core::DomainError;
 use delonix_meet_domain::telephony::{
     cost::{call_cost, price_at, PricePoint},
-    money::{Currency, Money},
     ports::{trunk_id_from_gateway, CallDetail, CallOutcome, CdrSource, Direction, PortError},
 };
 use serde::Serialize;
@@ -336,22 +335,10 @@ pub(crate) async fn trunk_prices(
     state: &AppState,
     trunk_id: Uuid,
 ) -> Result<Vec<PricePoint>, ApiError> {
-    let rows: Vec<(Uuid, DateTime<Utc>, i64, String)> = sqlx::query_as(
-        "SELECT id, valid_from, price_per_min_e4, currency FROM telephony_trunk_prices WHERE trunk_id = $1",
-    )
-    .bind(trunk_id)
-    .fetch_all(&state.db)
-    .await?;
-    rows.into_iter()
-        .map(|(id, valid_from, e4, cur)| {
-            Ok(PricePoint {
-                id,
-                valid_from,
-                price_per_min: Money::new(e4, Currency::parse(&cur)?),
-            })
-        })
-        .collect::<Result<_, DomainError>>()
-        .map_err(Into::into)
+    use delonix_meet_domain::telephony::routing::RoutingRepository;
+    Ok(crate::telephony_service::routing(state)
+        .trunk_prices(trunk_id)
+        .await?)
 }
 
 /// `POST /internal/v1/telephony/call-records` — o `mod_json_cdr` do FreeSWITCH.
