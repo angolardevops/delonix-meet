@@ -168,14 +168,15 @@ impl DialInRooms for PgDialIn {
             NumberChoice::Dedicated => (None, true),
             NumberChoice::Shared => (None, false),
         };
-        // Um número do pool tem `org_id` nulo, e `NULL … DESC` fica à FRENTE: o
-        // pool ganha a um número próprio.
+        // O da própria organização primeiro. Ordena-se por `IS NULL` e não por
+        // `org_id = $1`: num número do pool essa comparação dá nulo, e um nulo
+        // fica à frente em `DESC`.
         let row: Option<NumberRow> = sqlx::query_as(&format!(
             "SELECT {NUMBER_COLUMNS} FROM voice_did
               WHERE active AND extension_id IS NULL
                 AND (org_id = $1 OR (org_id IS NULL AND NOT $3))
                 AND ($2::uuid IS NULL OR id = $2)
-              ORDER BY (org_id = $1) DESC, created_at LIMIT 1"
+              ORDER BY org_id IS NULL, created_at LIMIT 1"
         ))
         .bind(org)
         .bind(chosen)
