@@ -45,6 +45,44 @@ pub struct MessagePage {
     pub next_page_token: Option<String>,
 }
 
+#[derive(Deserialize, ToSchema)]
+pub struct SendReq {
+    /// Modo admin: número escrito à mão.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// Modo contacto: o servidor resolve o número do membro. O cliente NUNCA
+    /// manda o número neste modo.
+    #[serde(default)]
+    pub user_id: Option<Uuid>,
+    pub body: String,
+    #[serde(default = "auto_route")]
+    pub route: String,
+}
+fn auto_route() -> String {
+    "auto".into()
+}
+
+#[facade(version = "v1")]
+pub trait SmsSending {
+    /// Para qualquer número, ou para um contacto.
+    #[requires("org.administer")]
+    async fn send_as_administrator(
+        &self,
+        caller: &Caller,
+        req: SendReq,
+        idempotency_key: Option<String>,
+    ) -> Result<Message, DomainError>;
+
+    /// Só para um contacto, e só se a política da organização o deixar.
+    #[requires("org.member")]
+    async fn send_as_member(
+        &self,
+        caller: &Caller,
+        req: SendReq,
+        idempotency_key: Option<String>,
+    ) -> Result<Message, DomainError>;
+}
+
 #[facade(version = "v1")]
 pub trait SmsMessages {
     #[requires("org.administer")]

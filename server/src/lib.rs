@@ -86,7 +86,6 @@ mod sfu;
 mod sfu_e2e;
 mod signaling;
 mod sms;
-mod sms_codec;
 mod sms_notify;
 mod sms_smpp;
 mod storage;
