@@ -8,7 +8,6 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
-use serde::Serialize;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -25,6 +24,7 @@ use delonix_meet_domain::identity::registration::{upgrade_to_company, OrgKind, U
 use delonix_meet_domain::organization::member::{Member, MemberRepository, NewMember};
 use delonix_meet_domain::organization::profile;
 use delonix_meet_domain::organization::stats::{Overview, Period, Quality, StatsRepository};
+use delonix_meet_domain::telephony::sms_contacts::{MemberPhone, PhoneWrite};
 use delonix_meet_facade::domain_proof::{DomainProof, DomainVerificationStatus};
 pub use delonix_meet_facade::member::Employee;
 use delonix_meet_facade::member::{AddEmployeeReq, AddEmployeeResp, Members, UpdateEmployeeReq};
@@ -1086,15 +1086,6 @@ pub(crate) async fn sms_recipients(
     .await?)
 }
 
-/// Uma escrita MANUAL do telefone (o próprio ou um admin).
-pub(crate) enum PhoneWrite {
-    /// Número já normalizado, ou `None` para apagar. Fica `manual`: a
-    /// sincronização do directório deixa de lhe tocar.
-    Manual(Option<String>),
-    /// Apaga e devolve o campo ao directório (a próxima sincronização preenche).
-    FollowDirectory,
-}
-
 /// Grava o telefone de um membro activo. `false` se não for membro activo.
 pub(crate) async fn set_member_phone(
     state: &AppState,
@@ -1102,10 +1093,7 @@ pub(crate) async fn set_member_phone(
     user_id: Uuid,
     write: PhoneWrite,
 ) -> Result<bool, ApiError> {
-    let (phone, source) = match write {
-        PhoneWrite::Manual(p) => (p, Some("manual")),
-        PhoneWrite::FollowDirectory => (None, None),
-    };
+    let (phone, source) = write.into_parts();
     let res = sqlx::query(
         "UPDATE org_members SET phone_e164 = $3, phone_source = $4, phone_updated_at = now()
          WHERE org_id = $1 AND user_id = $2 AND archived_at IS NULL",
@@ -1146,27 +1134,25 @@ pub(crate) async fn sync_member_phone_from_directory(
     Ok(res.rows_affected() > 0)
 }
 
-/// O telefone do próprio em cada org activa (para o perfil).
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct MemberPhone {
-    pub org_id: Uuid,
-    pub org_name: String,
-    pub phone: Option<String>,
-    pub phone_source: Option<String>,
-}
-
 pub(crate) async fn member_phones_of_user(
     state: &AppState,
     user_id: Uuid,
 ) -> Result<Vec<MemberPhone>, ApiError> {
-    Ok(sqlx::query_as::<_, MemberPhone>(
+    let rows: Vec<(Uuid, String, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT m.org_id, o.name AS org_name, m.phone_e164 AS phone, m.phone_source
          FROM org_members m JOIN organizations o ON o.id = m.org_id
          WHERE m.user_id = $1 AND m.archived_at IS NULL ORDER BY o.name",
     )
     .bind(user_id)
     .fetch_all(&state.db)
-    .await?)
+    .await?;
+    let phone = |(org_id, org_name, phone, phone_source)| MemberPhone {
+        org_id,
+        org_name,
+        phone,
+        phone_source,
+    };
+    Ok(rows.into_iter().map(phone).collect())
 }
 
 // ---------- SSO Config (admin) ----------

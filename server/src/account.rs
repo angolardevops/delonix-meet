@@ -479,7 +479,7 @@ pub async fn update_profile(
             &state,
             m.org_id,
             auth.user_id,
-            crate::org::PhoneWrite::Manual(p),
+            delonix_meet_domain::telephony::sms_contacts::PhoneWrite::Manual(p),
         )
         .await?;
     }

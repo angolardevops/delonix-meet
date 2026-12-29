@@ -33,15 +33,26 @@ use crate::{
     sms_smpp::SmppLink,
     AppState,
 };
-use delonix_meet_application::sms_gateways::SmsGatewayService;
-use delonix_meet_domain::telephony::sms_gateways::{
-    GatewayToken, GatewayTokens, OperatorLink, ONLINE_WINDOW_SECS,
+use delonix_meet_application::{sms_contacts::SmsContactService, sms_gateways::SmsGatewayService};
+use delonix_meet_core::DomainError;
+pub use delonix_meet_domain::telephony::sms_contacts::{
+    normalize_msisdn, phone_from_directory, DirectoryField, DirectoryPhone, SendPolicy,
+};
+use delonix_meet_domain::telephony::{
+    sms_contacts::{MemberPhone, MemberPhones, PhoneWrite},
+    sms_gateways::{GatewayToken, GatewayTokens, OperatorLink, ONLINE_WINDOW_SECS},
 };
 use delonix_meet_facade::sms_gateways::{
     CreateGatewayReq, CreatedGateway, DeviceInfo, GatewayInfo, OperatorInfo, PutRouteReq,
     RouteInfo, SmsChannel, SmsGateways, SmsOverview, SmsTotals,
 };
-use delonix_meet_store::telephony::sms_gateways::PgSmsGateways;
+use delonix_meet_facade::{
+    sms_contacts::{
+        PhoneReq, PhoneResp, PolicyBody, SmsContacts, SmsPreferences, SmsPreferencesReq,
+    },
+    Caller,
+};
+use delonix_meet_store::telephony::{sms_contacts::PgSmsSettings, sms_gateways::PgSmsGateways};
 
 /// Intervalo de relatório pedido ao agente.
 const AGENT_POLL_SECS: u64 = 5;
@@ -100,93 +111,6 @@ impl Operator {
     }
 }
 
-/// Normaliza um número móvel angolano para E.164. Aceita `923 000 000`,
-/// `+244 923-000-000`, `00244923000000`. Outros países ficam de fora nesta fase.
-pub fn normalize_msisdn(input: &str) -> Result<String, ApiError> {
-    let compact: String = input
-        .chars()
-        .filter(|c| !matches!(c, ' ' | '-' | '.' | '(' | ')'))
-        .collect();
-    let digits = if let Some(rest) = compact.strip_prefix('+') {
-        rest.to_string()
-    } else if let Some(rest) = compact.strip_prefix("00") {
-        rest.to_string()
-    } else if compact.len() == 9 {
-        format!("244{compact}")
-    } else {
-        compact
-    };
-    let national = digits.strip_prefix("244").unwrap_or("");
-    if national.len() == 9
-        && national.starts_with('9')
-        && national.bytes().all(|b| b.is_ascii_digit())
-    {
-        Ok(format!("+{digits}"))
-    } else {
-        Err(ApiError::Unprocessable(
-            "nesta fase só números móveis angolanos: +244 9XX XXX XXX".into(),
-        ))
-    }
-}
-
-/// Um valor de telefone vindo do directório (Odoo). O Odoo manda `false` num
-/// campo vazio, e um integrador antigo nem manda o campo — são coisas
-/// diferentes: `Absent` não mexe no número, `Empty` apaga o que veio do Odoo.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DirectoryField {
-    Absent,
-    Empty,
-    Value(String),
-}
-
-impl DirectoryField {
-    pub fn from_json(v: Option<&serde_json::Value>) -> DirectoryField {
-        match v {
-            None | Some(serde_json::Value::Null) => DirectoryField::Absent,
-            Some(serde_json::Value::String(s)) if !s.trim().is_empty() => {
-                DirectoryField::Value(s.trim().to_string())
-            }
-            Some(_) => DirectoryField::Empty,
-        }
-    }
-}
-
-/// O que a sincronização faz ao telefone de um membro.
-#[derive(Debug, PartialEq, Eq)]
-pub enum DirectoryPhone {
-    /// O directório não disse nada: não se toca.
-    Untouched,
-    /// Grava (ou apaga, com `None`) — sujeito à regra `manual` de `org.rs`.
-    Set(Option<String>),
-    /// Havia número(s), nenhum utilizável (ex.: fora de Angola). Não se grava
-    /// e não se apaga; sai no relatório.
-    Rejected(String),
-}
-
-/// Telemóvel primeiro (`mobile_phone`), depois o de serviço (`work_phone`): é o
-/// que recebe SMS. A validação é a do envio — não se guarda o que não se envia.
-pub fn phone_from_directory(mobile: &DirectoryField, work: &DirectoryField) -> DirectoryPhone {
-    if matches!(
-        (mobile, work),
-        (DirectoryField::Absent, DirectoryField::Absent)
-    ) {
-        return DirectoryPhone::Untouched;
-    }
-    let mut rejected = None;
-    for field in [mobile, work] {
-        if let DirectoryField::Value(raw) = field {
-            match normalize_msisdn(raw) {
-                Ok(e164) => return DirectoryPhone::Set(Some(e164)),
-                Err(e) => rejected = rejected.or(Some(e.to_string())),
-            }
-        }
-    }
-    match rejected {
-        Some(reason) => DirectoryPhone::Rejected(reason),
-        None => DirectoryPhone::Set(None),
-    }
-}
-
 /// Operador de um número já normalizado.
 pub fn operator_for(e164: &str) -> Option<Operator> {
     let national = e164.strip_prefix("+244")?;
@@ -237,6 +161,31 @@ fn gateways(state: &AppState) -> SmsGatewayService<PgSmsGateways, Tokens, AuditT
         gateways: PgSmsGateways { db: db.clone() },
         tokens: Tokens,
         operators: operator_links(state),
+        audit: AuditTrail::new(db.clone()),
+    }
+}
+
+/// A pertença à organização decide-se em `org.rs`, e o telefone vive nela.
+struct Phones<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl MemberPhones for Phones<'_> {
+    async fn write(&self, org: Uuid, user: Uuid, write: PhoneWrite) -> Result<bool, DomainError> {
+        let written = crate::org::set_member_phone(self.0, org, user, write).await;
+        written.map_err(crate::sessions::to_domain)
+    }
+
+    async fn of_user(&self, user: Uuid) -> Result<Vec<MemberPhone>, DomainError> {
+        let phones = crate::org::member_phones_of_user(self.0, user).await;
+        phones.map_err(crate::sessions::to_domain)
+    }
+}
+
+fn contacts(state: &AppState) -> SmsContactService<PgSmsSettings, Phones<'_>, AuditTrail> {
+    let db = &state.db;
+    SmsContactService {
+        settings: PgSmsSettings { db: db.clone() },
+        phones: Phones(state),
         audit: AuditTrail::new(db.clone()),
     }
 }
@@ -293,7 +242,7 @@ fn gateways(state: &AppState) -> SmsGatewayService<PgSmsGateways, Tokens, AuditT
         PhoneResp,
         SmsPreferences,
         SmsPreferencesReq,
-        crate::org::MemberPhone
+        delonix_meet_facade::sms_contacts::MemberPhone
     ))
 )]
 pub struct ApiDoc;
@@ -510,6 +459,19 @@ async fn caller_role(state: &AppState, org_id: Uuid, user_id: Uuid) -> Result<Ro
     }
 }
 
+/// Um membro activo desta org; outro qualquer é `404`.
+async fn sms_member(state: &AppState, org_id: Uuid, user_id: Uuid) -> Result<Caller, ApiError> {
+    caller_role(state, org_id, user_id).await?;
+    Ok(Caller::verified(user_id, org_id))
+}
+
+async fn sms_admin(state: &AppState, org_id: Uuid, user_id: Uuid) -> Result<Caller, ApiError> {
+    if caller_role(state, org_id, user_id).await? != Role::Admin {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(Caller::verified(user_id, org_id))
+}
+
 /// Admin vê as mensagens da org; um membro vê só as que ELE enviou, com o
 /// número mascarado — é assim que acompanha o estado do SMS que mandou.
 #[utoipa::path(
@@ -613,24 +575,6 @@ fn auto_route() -> String {
 pub enum Role {
     Admin,
     Member,
-}
-
-/// Política da org para SMS a contactos (`organizations.sms_send_policy`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SendPolicy {
-    Admins,
-    Members,
-}
-
-impl SendPolicy {
-    pub fn parse(s: &str) -> SendPolicy {
-        // Fail-closed: um valor que não se reconhece é o mais restritivo.
-        if s == "members" {
-            SendPolicy::Members
-        } else {
-            SendPolicy::Admins
-        }
-    }
 }
 
 /// A quem se envia, decidido pela forma do pedido.
@@ -1112,12 +1056,6 @@ pub(crate) async fn find_by_idempotency_key(
 //  Política da org: quem envia SMS a contactos
 // ============================================================
 
-#[derive(Serialize, Deserialize, utoipa::ToSchema)]
-pub struct PolicyBody {
-    /// `admins` | `members`.
-    send_policy: String,
-}
-
 /// `GET /api/orgs/{org_id}/sms/policy` — qualquer membro lê (a UI decide se
 /// mostra «Enviar SMS»); só o admin muda.
 #[utoipa::path(
@@ -1135,13 +1073,8 @@ pub async fn get_policy(
     auth: AuthUser,
     Path(org_id): Path<Uuid>,
 ) -> Result<Json<PolicyBody>, ApiError> {
-    caller_role(&state, org_id, auth.user_id).await?;
-    let send_policy: String =
-        sqlx::query_scalar("SELECT sms_send_policy FROM organizations WHERE id = $1")
-            .bind(org_id)
-            .fetch_one(&state.db)
-            .await?;
-    Ok(Json(PolicyBody { send_policy }))
+    let caller = sms_member(&state, org_id, auth.user_id).await?;
+    Ok(Json(contacts(&state).policy(&caller).await?))
 }
 
 /// `PUT /api/orgs/{org_id}/sms/policy` `{send_policy}` — singleton, só admin.
@@ -1166,53 +1099,13 @@ pub async fn put_policy(
     Path(org_id): Path<Uuid>,
     Json(req): Json<PolicyBody>,
 ) -> Result<Json<PolicyBody>, ApiError> {
-    if caller_role(&state, org_id, auth.user_id).await? != Role::Admin {
-        return Err(ApiError::Forbidden);
-    }
-    let policy = req.send_policy.trim();
-    if !matches!(policy, "admins" | "members") {
-        return Err(ApiError::BadRequest(
-            "send_policy tem de ser admins ou members".into(),
-        ));
-    }
-    sqlx::query("UPDATE organizations SET sms_send_policy = $1 WHERE id = $2")
-        .bind(policy)
-        .bind(org_id)
-        .execute(&state.db)
-        .await?;
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "sms.policy_updated",
-        policy,
-    )
-    .await;
-    Ok(Json(PolicyBody {
-        send_policy: policy.to_string(),
-    }))
+    let caller = sms_admin(&state, org_id, auth.user_id).await?;
+    Ok(Json(contacts(&state).set_policy(&caller, req).await?))
 }
 
 // ============================================================
 //  Telefone do membro e consentimento
 // ============================================================
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct PhoneReq {
-    /// Número (qualquer forma que `normalize_msisdn` aceite) ou `null` para apagar.
-    #[serde(default)]
-    phone: Option<String>,
-    /// `true` apaga e devolve o campo à sincronização do directório.
-    #[serde(default)]
-    follow_directory: bool,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct PhoneResp {
-    user_id: Uuid,
-    phone: Option<String>,
-    phone_source: Option<&'static str>,
-}
 
 /// `PUT /api/orgs/{org_id}/members/{user_id}/phone` — o próprio ou um admin.
 /// A validação é a mesma do envio (`normalize_msisdn`): não se guarda um número
@@ -1236,72 +1129,16 @@ pub async fn put_member_phone(
     Path((org_id, user_id)): Path<(Uuid, Uuid)>,
     Json(req): Json<PhoneReq>,
 ) -> Result<Json<PhoneResp>, ApiError> {
-    let role = caller_role(&state, org_id, auth.user_id).await?;
-    if role != Role::Admin && user_id != auth.user_id {
-        return Err(ApiError::Forbidden);
-    }
-    let write = match (req.follow_directory, req.phone.as_deref().map(str::trim)) {
-        (true, Some(p)) if !p.is_empty() => {
-            return Err(ApiError::BadRequest(
-                "follow_directory apaga o número: não o envies com `phone`".into(),
-            ))
-        }
-        (true, _) => crate::org::PhoneWrite::FollowDirectory,
-        (false, None) | (false, Some("")) => crate::org::PhoneWrite::Manual(None),
-        (false, Some(p)) => crate::org::PhoneWrite::Manual(Some(normalize_msisdn(p)?)),
+    let changed = if user_id == auth.user_id {
+        let caller = sms_member(&state, org_id, auth.user_id).await?;
+        contacts(&state).set_own_phone(&caller, req).await?
+    } else {
+        let caller = sms_admin(&state, org_id, auth.user_id).await?;
+        contacts(&state)
+            .set_member_phone(&caller, user_id, req)
+            .await?
     };
-    let resp = match &write {
-        crate::org::PhoneWrite::Manual(p) => PhoneResp {
-            user_id,
-            phone: p.clone(),
-            phone_source: Some("manual"),
-        },
-        crate::org::PhoneWrite::FollowDirectory => PhoneResp {
-            user_id,
-            phone: None,
-            phone_source: None,
-        },
-    };
-    if !crate::org::set_member_phone(&state, org_id, user_id, write).await? {
-        return Err(ApiError::NotFound);
-    }
-    // Sem o número: a trilha é imutável e o número é dado pessoal.
-    crate::audit::log(
-        &state.db,
-        Some(org_id),
-        auth.user_id,
-        "member.phone_updated",
-        &user_id.to_string(),
-    )
-    .await;
-    Ok(Json(resp))
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct SmsPreferences {
-    contact_opt_out: bool,
-    meeting_opt_out: bool,
-    /// O telefone do próprio em cada org activa (editável pela rota acima).
-    phones: Vec<crate::org::MemberPhone>,
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct SmsPreferencesReq {
-    contact_opt_out: Option<bool>,
-    meeting_opt_out: Option<bool>,
-}
-
-async fn load_preferences(state: &AppState, user_id: Uuid) -> Result<SmsPreferences, ApiError> {
-    let (contact_opt_out, meeting_opt_out): (bool, bool) =
-        sqlx::query_as("SELECT sms_contact_opt_out, sms_meeting_opt_out FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_one(&state.db)
-            .await?;
-    Ok(SmsPreferences {
-        contact_opt_out,
-        meeting_opt_out,
-        phones: crate::org::member_phones_of_user(state, user_id).await?,
-    })
+    Ok(Json(changed))
 }
 
 /// `GET /api/users/me/sms-preferences`
@@ -1317,7 +1154,7 @@ pub async fn get_preferences(
     State(state): State<Arc<AppState>>,
     auth: AuthUser,
 ) -> Result<Json<SmsPreferences>, ApiError> {
-    Ok(Json(load_preferences(&state, auth.user_id).await?))
+    Ok(Json(contacts(&state).preferences(auth.user_id).await?))
 }
 
 /// `PUT /api/users/me/sms-preferences` — o consentimento é da PESSOA, vale em
@@ -1336,17 +1173,10 @@ pub async fn put_preferences(
     auth: AuthUser,
     Json(req): Json<SmsPreferencesReq>,
 ) -> Result<Json<SmsPreferences>, ApiError> {
-    sqlx::query(
-        "UPDATE users SET sms_contact_opt_out = COALESCE($2, sms_contact_opt_out),
-                          sms_meeting_opt_out = COALESCE($3, sms_meeting_opt_out)
-         WHERE id = $1",
-    )
-    .bind(auth.user_id)
-    .bind(req.contact_opt_out)
-    .bind(req.meeting_opt_out)
-    .execute(&state.db)
-    .await?;
-    Ok(Json(load_preferences(&state, auth.user_id).await?))
+    let changed = contacts(&state)
+        .change_preferences(auth.user_id, req)
+        .await?;
+    Ok(Json(changed))
 }
 
 // ============================================================
@@ -1831,28 +1661,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_angolan_mobile_numbers() {
-        for input in [
-            "923 000 000",
-            "+244 923-000-000",
-            "00244923000000",
-            "244923000000",
-            "(+244) 923.000.000",
-        ] {
-            assert_eq!(normalize_msisdn(input).unwrap(), "+244923000000", "{input}");
-        }
-        for bad in [
-            "+351912345678",
-            "222 000 000",
-            "92300000",
-            "+24492300000x",
-            "",
-        ] {
-            assert!(normalize_msisdn(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
     fn numbering_plan_maps_prefixes_to_operators() {
         assert_eq!(operator_for("+244923000000"), Some(Operator::Unitel));
         assert_eq!(operator_for("+244941000000"), Some(Operator::Unitel));
@@ -1944,14 +1752,6 @@ mod tests {
         assert!(may_send(&contact, Role::Admin, SendPolicy::Admins));
     }
 
-    #[test]
-    fn unknown_policy_fails_closed() {
-        assert_eq!(SendPolicy::parse("members"), SendPolicy::Members);
-        for p in ["admins", "", "MEMBERS", "everyone"] {
-            assert_eq!(SendPolicy::parse(p), SendPolicy::Admins, "{p}");
-        }
-    }
-
     fn recipient(
         phone: Option<&str>,
         contact_out: bool,
@@ -2040,58 +1840,6 @@ mod tests {
             lim.check(&format!("{org}:{rui}")),
             "o colega não paga pela Ana"
         );
-    }
-
-    #[test]
-    fn directory_phone_rules() {
-        use DirectoryField::*;
-        // Integrador antigo: sem campos → não se toca no número.
-        assert_eq!(
-            phone_from_directory(&Absent, &Absent),
-            DirectoryPhone::Untouched
-        );
-        // O Odoo manda `false`: apaga o que veio do Odoo.
-        assert_eq!(
-            phone_from_directory(&Empty, &Empty),
-            DirectoryPhone::Set(None)
-        );
-        assert_eq!(
-            phone_from_directory(&Empty, &Absent),
-            DirectoryPhone::Set(None)
-        );
-        // Telemóvel primeiro, serviço depois.
-        assert_eq!(
-            phone_from_directory(
-                &Value("923 111 222".into()),
-                &Value("+244 944 000 000".into())
-            ),
-            DirectoryPhone::Set(Some("+244923111222".into()))
-        );
-        assert_eq!(
-            phone_from_directory(
-                &Value("+351 912 345 678".into()),
-                &Value("944000000".into())
-            ),
-            DirectoryPhone::Set(Some("+244944000000".into()))
-        );
-        // Só números que o encaminhamento não serve: nem grava nem apaga.
-        assert!(matches!(
-            phone_from_directory(&Value("+351 912 345 678".into()), &Empty),
-            DirectoryPhone::Rejected(_)
-        ));
-        assert_eq!(
-            DirectoryField::from_json(Some(&serde_json::json!(false))),
-            Empty
-        );
-        assert_eq!(
-            DirectoryField::from_json(Some(&serde_json::json!(""))),
-            Empty
-        );
-        assert_eq!(
-            DirectoryField::from_json(Some(&serde_json::Value::Null)),
-            Absent
-        );
-        assert_eq!(DirectoryField::from_json(None), Absent);
     }
 
     #[test]
