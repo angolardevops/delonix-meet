@@ -34,6 +34,7 @@ pub mod extension;
 pub mod extension_device;
 pub mod extension_pin;
 pub mod extension_provisioning;
+pub mod extension_registry;
 pub mod freeswitch_cdr;
 pub mod money;
 pub mod number;

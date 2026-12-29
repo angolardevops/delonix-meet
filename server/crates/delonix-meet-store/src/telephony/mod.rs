@@ -2,6 +2,7 @@
 
 pub mod call_log;
 pub mod cdr;
+pub mod extension_registry;
 pub mod pricing;
 pub mod routing;
 pub mod sip_account;
