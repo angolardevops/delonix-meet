@@ -1,6 +1,6 @@
 /**
  * Contador de SMS da consola — espelho, em TypeScript, da regra ÚNICA do
- * servidor (`server/src/sms_codec.rs`) e do corpo que ele monta
+ * servidor (`server/crates/delonix-meet-domain/src/telephony/sms_codec.rs`) e do corpo que ele monta
  * (`sms::contact_body`). Não decide nada: o servidor volta a codificar e
  * recusa acima de `SMS_MAX_SEGMENTS`. Serve para quem escreve saber, ANTES de
  * enviar, que um «ç» passa a mensagem a UCS-2 e cada parte a 67 caracteres.

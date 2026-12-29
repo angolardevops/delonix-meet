@@ -50,7 +50,7 @@ Africell, para mostrar a ferramenta a estes operadores»
   candidatos com AT ou `mmcli`, reporta o inventário a cada 5 s, pede mensagens e envia.
   **Liga-se para fora**: não abre portas, funciona atrás de NAT.
 - **`server/src/sms.rs`** — fila, encaminhamento, gestão e as duas superfícies HTTP.
-- **`server/src/sms_codec.rs`** — GSM 03.38 / UCS-2, segmentação e PDU SMS-SUBMIT
+- **`server/crates/delonix-meet-domain/src/telephony/sms_codec.rs`** — GSM 03.38 / UCS-2, segmentação e PDU SMS-SUBMIT
   (`sms_smpp.rs` usa as mesmas partes). **É o único sítio nosso que codifica SMS**: no
   transporte `at_serial` o agente escreve os PDUs feitos. No transporte `modemmanager`
   quem codifica e divide é o ModemManager, a partir do texto — e o número de partes
