@@ -223,9 +223,10 @@ mod tests {
     async fn a_former_member_or_a_foreign_number_changes_nothing() {
         let desk = Desk::default();
         let svc = service(&desk);
-        let gone = svc.set_member_phone(&ana(), GONE, number("923000111"));
+        let ana = ana();
+        let gone = svc.set_member_phone(&ana, GONE, number("923000111"));
         assert!(gone.await.is_err());
-        let foreign = svc.set_own_phone(&ana(), number("+351912345678"));
+        let foreign = svc.set_own_phone(&ana, number("+351912345678"));
         assert!(foreign.await.is_err());
         assert!(desk.written.lock().unwrap().is_empty());
         assert!(svc.audit.entries().is_empty());
