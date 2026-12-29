@@ -14,9 +14,11 @@
 /// propósito: as sete filas que junta atravessam cinco dos oito.
 pub mod jobs;
 
+pub mod conferencing;
 pub mod content;
 pub mod identity;
 pub mod integration;
+pub mod legal_hold;
 pub mod operations;
 pub mod organization;
 pub mod scheduling;

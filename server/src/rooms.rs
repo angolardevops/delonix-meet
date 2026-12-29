@@ -5,10 +5,12 @@ use axum::{
 };
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use delonix_meet_core::{
-    page::{Page, PageRequest},
-    DomainError,
-};
+use delonix_meet_application::rooms::{to_dto, RoomsService};
+use delonix_meet_core::{page::PageRequest, DomainError};
+use delonix_meet_domain::conferencing::room::{NewRoom, RoomRepository, RoomRights};
+use delonix_meet_facade::rooms::Rooms;
+pub use delonix_meet_facade::rooms::{CreateRoomReq, PatchRoomReq, Room, RoomEntrance, RoomPage};
+use delonix_meet_store::conferencing::rooms::PgRooms;
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -21,38 +23,9 @@ use crate::{
     auth::{sign_jwt, AuthUser, Claims},
     entry::RoomCaller,
     error::ApiError,
+    seiva_ports::AuditTrail,
     AppState,
 };
-
-/// Sala de conferência. O `code` (`abc-defg-hij`) é a credencial de acesso
-/// por link, estilo Meet.
-#[derive(Debug, Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct Room {
-    pub id: Uuid,
-    pub code: String,
-    pub name: String,
-    pub owner_id: Uuid,
-    /// `mesh` | `sfu`.
-    pub topology: String,
-    pub waiting_room: bool,
-    pub e2ee: bool,
-    /// `normal` (por defeito), `training` (só este permite salas de grupo),
-    /// `broadcast` ou `hybrid`. Passa a `recordings.kind` das gravações da sala.
-    pub format: String,
-    /// A sala aceita convidados SEM conta (`POST /api/rooms/{code}/guest-join`).
-    /// Mesmo aceitando, um convidado passa SEMPRE pela sala de espera.
-    pub allow_guests: bool,
-    pub created_at: DateTime<Utc>,
-}
-
-/// Lista de colunas que cobre **todos** os campos de `Room` — usar sempre que
-/// se hidrata `Room` (`SELECT`, `INSERT ... RETURNING`). O `FromRow` derivado
-/// faz `try_get` por campo: uma coluna em falta é um erro de RUNTIME, não de
-/// compilação. Esta lista estava copiada à mão em NOVE sítios (sete neste
-/// ficheiro, mais um em `apikeys.rs` e um em `recordings.rs`) — o mesmo padrão
-/// que partiu `meetings::start`/`ics` na migração 0022 (ver ADR-0004, Fase 3).
-pub const ROOM_COLUMNS: &str =
-    "id, code, name, owner_id, topology, waiting_room, e2ee, format, allow_guests, created_at";
 
 /// Documentação OpenAPI das rotas deste módulo (`openapi.rs` junta-as).
 #[derive(utoipa::OpenApi)]
@@ -100,29 +73,6 @@ pub fn generate_room_code() -> String {
     format!("{}-{}-{}", part(3), part(4), part(3))
 }
 
-#[derive(Deserialize, utoipa::ToSchema)]
-pub struct CreateRoomReq {
-    /// 1–100 caracteres (depois de `trim`).
-    pub name: String,
-    /// `mesh` | `sfu` (omissão `sfu`).
-    #[serde(default)]
-    pub topology: Option<String>,
-    #[serde(default)]
-    pub waiting_room: bool,
-    /// Encriptação ponta-a-ponta do media (a chave nunca passa pelo servidor).
-    #[serde(default)]
-    pub e2ee: bool,
-    /// 'normal' (por defeito), 'training' (ativa salas de grupo), 'broadcast' ou 'hybrid'.
-    #[serde(default)]
-    pub format: Option<String>,
-    /// Aceitar convidados sem conta. Ausente = sim (ver migração 0075).
-    #[serde(default)]
-    pub allow_guests: Option<bool>,
-}
-
-/// Formatos de sala aceites.
-pub const ROOM_FORMATS: &[&str] = &["normal", "training", "broadcast", "hybrid"];
-
 pub(crate) use delonix_meet_domain::scheduling::session_options::room_format as room_format_for_meeting;
 
 /// O que o gravador do servidor tem de cumprir nesta sala (migração 0059).
@@ -152,28 +102,15 @@ pub async fn insert_room(
     e2ee: bool,
     format: &str,
 ) -> Result<Room, ApiError> {
-    for _ in 0..5 {
-        let code = generate_room_code();
-        let res: Result<Room, sqlx::Error> = sqlx::query_as(&format!(
-            "INSERT INTO rooms (code, name, owner_id, topology, waiting_room, e2ee, format) VALUES ($1, $2, $3, $4, $5, $6, $7)
-             RETURNING {ROOM_COLUMNS}"
-        ))
-        .bind(&code)
-        .bind(name)
-        .bind(owner_id)
-        .bind(topology)
-        .bind(waiting_room)
-        .bind(e2ee)
-        .bind(format)
-        .fetch_one(db)
-        .await;
-        match res {
-            Ok(room) => return Ok(room),
-            Err(sqlx::Error::Database(dbe)) if dbe.is_unique_violation() => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(ApiError::internal("could not allocate room code"))
+    let new = NewRoom {
+        owner_id,
+        name: name.into(),
+        topology: topology.into(),
+        waiting_room,
+        e2ee,
+        format: format.into(),
+    };
+    Ok(to_dto(rooms(db).insert(&new).await?))
 }
 
 /// As opções de sessão de uma reunião passam à sala dela (R184): sala de
@@ -205,61 +142,13 @@ pub(crate) async fn apply_session_options(
 // `is_personal = true`. As regras de forma estão em
 // `delonix_meet_domain::conferencing::personal_room`.
 
-/// Quantas vezes se tenta um código novo quando o sorteado já existe.
-const CODE_ATTEMPTS: usize = 5;
-
-async fn find_personal_room(db: &sqlx::PgPool, owner_id: Uuid) -> Result<Option<Room>, ApiError> {
-    Ok(sqlx::query_as(&format!(
-        "SELECT {ROOM_COLUMNS} FROM rooms WHERE owner_id = $1 AND is_personal"
-    ))
-    .bind(owner_id)
-    .fetch_optional(db)
-    .await?)
-}
-
-/// A sala pessoal de `owner_id`, criada na primeira chamada.
-///
-/// Idempotente sob concorrência. O árbitro é o índice único parcial
-/// `rooms_personal_owner_uidx` (migração 0047): dois pedidos simultâneos tentam
-/// ambos inserir, um ganha, e o outro não insere nada (`ON CONFLICT DO
-/// NOTHING`) e lê a linha do vencedor. Uma colisão de CÓDIGO é outro índice, e
-/// repete com um código novo — como `insert_room`.
 pub(crate) async fn ensure_personal_room(
     db: &sqlx::PgPool,
     owner_id: Uuid,
     default_name: &str,
 ) -> Result<Room, ApiError> {
-    use delonix_meet_domain::conferencing::personal_room as rules;
-    if let Some(room) = find_personal_room(db, owner_id).await? {
-        return Ok(room);
-    }
-    for _ in 0..CODE_ATTEMPTS {
-        let res: Result<Option<Room>, sqlx::Error> = sqlx::query_as(&format!(
-            "INSERT INTO rooms (code, name, owner_id, topology, waiting_room, e2ee, format, is_personal)
-             VALUES ($1, $2, $3, $4, $5, false, 'normal', true)
-             ON CONFLICT (owner_id) WHERE is_personal DO NOTHING
-             RETURNING {ROOM_COLUMNS}"
-        ))
-        .bind(generate_room_code())
-        .bind(default_name)
-        .bind(owner_id)
-        .bind(rules::DEFAULT_TOPOLOGY)
-        .bind(rules::DEFAULT_WAITING_ROOM)
-        .fetch_optional(db)
-        .await;
-        match res {
-            Ok(Some(room)) => return Ok(room),
-            // Outro pedido criou-a entre a leitura e a escrita.
-            Ok(None) => {
-                return find_personal_room(db, owner_id)
-                    .await?
-                    .ok_or_else(|| ApiError::internal("sala pessoal desapareceu a meio"))
-            }
-            Err(sqlx::Error::Database(dbe)) if dbe.is_unique_violation() => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(ApiError::internal("could not allocate room code"))
+    let room = rooms(db).ensure_personal(owner_id, default_name).await?;
+    Ok(to_dto(room))
 }
 
 /// Altera nome e/ou sala de espera da sala pessoal (que tem de existir).
@@ -269,48 +158,18 @@ pub(crate) async fn update_personal_room(
     name: Option<&str>,
     waiting_room: Option<bool>,
 ) -> Result<Room, ApiError> {
-    sqlx::query_as(&format!(
-        "UPDATE rooms SET name = COALESCE($2, name), waiting_room = COALESCE($3, waiting_room)
-          WHERE owner_id = $1 AND is_personal RETURNING {ROOM_COLUMNS}"
-    ))
-    .bind(owner_id)
-    .bind(name)
-    .bind(waiting_room)
-    .fetch_optional(db)
-    .await?
-    .ok_or(ApiError::NotFound)
+    let rooms = rooms(db);
+    let changed = rooms.change_personal(owner_id, name, waiting_room).await?;
+    changed.map(to_dto).ok_or(ApiError::NotFound)
 }
 
-/// Dá um código novo à sala pessoal (que tem de existir). O antigo deixa de
-/// existir no mesmo `UPDATE`: `GET /api/rooms/{antigo}` passa a `404`.
+/// Dá um código novo à sala pessoal (que tem de existir). O antigo passa a `404`.
 pub(crate) async fn rotate_personal_room_code(
     db: &sqlx::PgPool,
     owner_id: Uuid,
 ) -> Result<Room, ApiError> {
-    for _ in 0..CODE_ATTEMPTS {
-        let res: Result<Option<Room>, sqlx::Error> = sqlx::query_as(&format!(
-            "UPDATE rooms SET code = $2 WHERE owner_id = $1 AND is_personal RETURNING {ROOM_COLUMNS}"
-        ))
-        .bind(owner_id)
-        .bind(generate_room_code())
-        .fetch_optional(db)
-        .await;
-        match res {
-            Ok(Some(room)) => return Ok(room),
-            Ok(None) => return Err(ApiError::NotFound),
-            Err(sqlx::Error::Database(dbe)) if dbe.is_unique_violation() => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Err(ApiError::internal("could not allocate room code"))
-}
-
-/// Uma página de salas, no formato de listagem do ADR-0004 §4.
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct RoomPage {
-    pub items: Vec<Room>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_token: Option<String>,
+    let rotated = rooms(db).rotate_personal_code(owner_id).await?;
+    rotated.map(to_dto).ok_or(ApiError::NotFound)
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -321,13 +180,29 @@ pub struct ListRoomsQuery {
     pub page_token: Option<String>,
 }
 
-/// O cursor é `(created_at, id)` — a ordem é descendente, por isso compara-se
-/// com `<`. O `id` desempata duas salas criadas no mesmo instante, que é o que
-/// acontece quando se importam várias de uma vez.
-#[derive(Serialize, Deserialize)]
-struct RoomCursor {
-    at: DateTime<Utc>,
-    id: Uuid,
+fn rooms(db: &sqlx::PgPool) -> PgRooms {
+    PgRooms {
+        db: db.clone(),
+        new_code: generate_room_code,
+    }
+}
+
+struct Rights<'a>(&'a AppState);
+
+#[async_trait::async_trait]
+impl RoomRights for Rights<'_> {
+    async fn ensure_may_create(&self, user_id: Uuid) -> Result<(), DomainError> {
+        let checked = crate::org::require_session_create(self.0, user_id, None).await;
+        checked.map_err(crate::sessions::to_domain)
+    }
+}
+
+fn service(state: &AppState) -> RoomsService<PgRooms, Rights<'_>, AuditTrail> {
+    RoomsService {
+        rooms: rooms(&state.db),
+        rights: Rights(state),
+        audit: AuditTrail::new(state.db.clone()),
+    }
 }
 
 /// As salas de que a pessoa autenticada é DONA, da mais recente para a mais
@@ -356,29 +231,7 @@ pub async fn list_my_rooms(
         page_size: q.page_size,
         page_token: q.page_token,
     };
-    let size = page.size();
-    let cursor: Option<RoomCursor> = page.cursor()?;
-    let rows: Vec<Room> = sqlx::query_as(&format!(
-        "SELECT {ROOM_COLUMNS} FROM rooms
-          WHERE owner_id = $1
-            AND ($2::timestamptz IS NULL OR (created_at, id) < ($2, $3))
-          ORDER BY created_at DESC, id DESC
-          LIMIT $4"
-    ))
-    .bind(auth.user_id)
-    .bind(cursor.as_ref().map(|c| c.at))
-    .bind(cursor.as_ref().map(|c| c.id).unwrap_or_default())
-    .bind(size as i64 + 1)
-    .fetch_all(&state.db)
-    .await?;
-    let p = Page::from_overfetch(rows, size, |r: &Room| RoomCursor {
-        at: r.created_at,
-        id: r.id,
-    });
-    Ok(Json(RoomPage {
-        items: p.items,
-        next_page_token: p.next_page_token,
-    }))
+    Ok(Json(service(&state).mine(auth.user_id, page).await?))
 }
 
 /// Apaga uma sala. Só o DONO, e só quando não leva nada por à frente.
@@ -413,97 +266,8 @@ pub async fn delete_room(
     auth: AuthUser,
     Path(code): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let code = code.to_lowercase();
-    let room = find_room(&state.db, &code)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    // `403`, não `404`: o código da sala é a credencial e qualquer sessão que o
-    // conheça já lê os metadados em `get_room` — esconder a existência aqui não
-    // esconderia nada. É a mesma escolha do `patch_room`.
-    if room.owner_id != auth.user_id {
-        return Err(ApiError::Forbidden);
-    }
-    if e_pessoal(&state.db, room.id).await? {
-        return Err(DomainError::conflict(
-            "room.personal_cannot_be_deleted",
-            "a sala pessoal é do sistema e não se apaga",
-        )
-        .into());
-    }
-    if tem_gravacoes(&state.db, room.id).await? {
-        return Err(DomainError::conflict(
-            "room.has_recordings",
-            "a sala tem gravações: apaga-as primeiro, ou o ficheiro fica sem dono",
-        )
-        .into());
-    }
-    if tem_reuniao_futura(&state.db, &code).await? {
-        return Err(DomainError::conflict(
-            "room.has_scheduled_meeting",
-            "a sala está marcada numa reunião que ainda não aconteceu",
-        )
-        .into());
-    }
-    // A sala de um ESTÚDIO não se apaga por aqui: o `studios_room_id_fkey` é
-    // ON DELETE CASCADE, e apagá-la levava atrás, em silêncio, o estúdio, os
-    // códigos de emparelhamento e TODAS as câmaras emparelhadas. Aconteceu a
-    // 2026-10-14 numa arrumação de salas: cinco salas apagadas, dois estúdios
-    // desaparecidos, e nada na auditoria a dizer porquê.
-    if tem_estudio(&state.db, room.id).await? {
-        return Err(DomainError::conflict(
-            "room.has_studio",
-            "a sala é de um estúdio: apaga o estúdio primeiro — apagá-la levaria as câmaras emparelhadas",
-        )
-        .into());
-    }
-    sqlx::query("DELETE FROM rooms WHERE id = $1")
-        .bind(room.id)
-        .execute(&state.db)
-        .await?;
-    crate::audit::log(&state.db, None, auth.user_id, "room.deleted", &code).await;
+    service(&state).delete(auth.user_id, &code).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// `is_personal` não está em `ROOM_COLUMNS` (a sala pessoal é um detalhe do
-/// servidor, não do contrato), por isso pergunta-se à coluna.
-async fn e_pessoal(db: &sqlx::PgPool, room_id: Uuid) -> Result<bool, ApiError> {
-    Ok(
-        sqlx::query_scalar::<_, bool>("SELECT is_personal FROM rooms WHERE id = $1")
-            .bind(room_id)
-            .fetch_one(db)
-            .await?,
-    )
-}
-
-async fn tem_estudio(db: &sqlx::PgPool, room_id: Uuid) -> Result<bool, ApiError> {
-    Ok(
-        sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM studios WHERE room_id = $1)")
-            .bind(room_id)
-            .fetch_one(db)
-            .await?,
-    )
-}
-
-async fn tem_gravacoes(db: &sqlx::PgPool, room_id: Uuid) -> Result<bool, ApiError> {
-    Ok(
-        sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS (SELECT 1 FROM recordings WHERE room_id = $1)",
-        )
-        .bind(room_id)
-        .fetch_one(db)
-        .await?,
-    )
-}
-
-/// `meetings.room_code` é TEXTO sem chave estrangeira — a agenda não impede o
-/// apagar por si, por isso pergunta-se.
-async fn tem_reuniao_futura(db: &sqlx::PgPool, code: &str) -> Result<bool, ApiError> {
-    Ok(sqlx::query_scalar::<_, bool>(
-        "SELECT EXISTS (SELECT 1 FROM meetings WHERE room_code = $1 AND starts_at > now())",
-    )
-    .bind(code)
-    .fetch_one(db)
-    .await?)
 }
 
 /// Cria uma sala; o autenticado fica dono.
@@ -522,60 +286,7 @@ pub async fn create_room(
     auth: AuthUser,
     Json(req): Json<CreateRoomReq>,
 ) -> Result<Json<Room>, ApiError> {
-    let name = req.name.trim();
-    if name.is_empty() || name.len() > 100 {
-        return Err(ApiError::BadRequest("room name must be 1-100 chars".into()));
-    }
-    let topology = req.topology.as_deref().unwrap_or("sfu");
-    if !matches!(topology, "mesh" | "sfu") {
-        return Err(ApiError::BadRequest(
-            "topology must be 'mesh' or 'sfu'".into(),
-        ));
-    }
-    let format = req.format.as_deref().unwrap_or("normal");
-    if !ROOM_FORMATS.contains(&format) {
-        return Err(ApiError::BadRequest(
-            "format must be 'normal', 'training', 'broadcast' or 'hybrid'".into(),
-        ));
-    }
-    // `sessions.create` (ADR-0008 §1): o poder de criar, avaliado sobre o dono.
-    crate::org::require_session_create(&state, auth.user_id, None).await?;
-    let room = insert_room(
-        &state.db,
-        auth.user_id,
-        name,
-        topology,
-        req.waiting_room,
-        req.e2ee,
-        format,
-    )
-    .await?;
-    let room = match req.allow_guests {
-        Some(allow) if allow != room.allow_guests => {
-            set_allow_guests(&state.db, room.id, allow).await?
-        }
-        _ => room,
-    };
-    Ok(Json(room))
-}
-
-/// Liga/desliga a entrada de convidados sem conta. Devolve a sala actualizada.
-async fn set_allow_guests(db: &sqlx::PgPool, room_id: Uuid, allow: bool) -> Result<Room, ApiError> {
-    Ok(sqlx::query_as(&format!(
-        "UPDATE rooms SET allow_guests = $1 WHERE id = $2 RETURNING {ROOM_COLUMNS}"
-    ))
-    .bind(allow)
-    .bind(room_id)
-    .fetch_one(db)
-    .await?)
-}
-
-#[derive(Deserialize, utoipa::ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct PatchRoomReq {
-    /// Único campo alterável hoje. `deny_unknown_fields`: um campo que o
-    /// cliente escreve e o servidor ignora é pior do que um que não existe.
-    pub allow_guests: bool,
+    Ok(Json(service(&state).create(auth.user_id, req).await?))
 }
 
 /// Liga ou desliga a entrada de convidados sem conta. Só o DONO da sala: um
@@ -600,34 +311,22 @@ pub async fn patch_room(
     Path(code): Path<String>,
     Json(req): Json<PatchRoomReq>,
 ) -> Result<Json<Room>, ApiError> {
-    let room = find_room(&state.db, &code)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-    if room.owner_id != auth.user_id {
-        return Err(ApiError::Forbidden);
-    }
-    let room = set_allow_guests(&state.db, room.id, req.allow_guests).await?;
-    Ok(Json(room))
+    let changed = service(&state).change(auth.user_id, &code, req).await?;
+    Ok(Json(changed))
 }
 
 /// A sala com este código, se existir. O código é normalizado para minúsculas.
 pub(crate) async fn find_room(db: &sqlx::PgPool, code: &str) -> Result<Option<Room>, ApiError> {
-    Ok(
-        sqlx::query_as(&format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE code = $1"))
-            .bind(code.to_lowercase())
-            .fetch_optional(db)
-            .await?,
-    )
+    Ok(rooms(db).by_code(code).await?.map(to_dto))
+}
+
+async fn room_with(db: &sqlx::PgPool, code: &str) -> Result<Room, ApiError> {
+    find_room(db, code).await?.ok_or(ApiError::NotFound)
 }
 
 /// A sala com este id (o de um token ou de um bilhete, nunca do cliente).
 pub(crate) async fn room_by_id(db: &sqlx::PgPool, id: Uuid) -> Result<Option<Room>, ApiError> {
-    Ok(
-        sqlx::query_as(&format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE id = $1"))
-            .bind(id)
-            .fetch_optional(db)
-            .await?,
-    )
+    Ok(rooms(db).by_id(id).await?.map(to_dto))
 }
 
 /// Metadados de uma sala. O código é a credencial: qualquer sessão válida que
@@ -648,35 +347,11 @@ pub async fn get_room(
     auth: AuthUser,
     Path(code): Path<String>,
 ) -> Result<Json<Room>, ApiError> {
-    let room: Room = sqlx::query_as(&format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE code = $1"))
-        .bind(code.to_lowercase())
-        .fetch_one(&state.db)
-        .await?;
     // O código da sala é a credencial (capability, estilo Meet): quem o conhece
     // pode ver os metadados e pedir para entrar. O controlo de acesso à REUNIÃO
     // ao vivo faz-se no join_room (não-membros vão para a sala de espera).
     let _ = auth;
-    Ok(Json(room))
-}
-
-/// O que a porta de uma sala mostra a quem chega com o link e ainda não tem
-/// sessão nenhuma.
-#[derive(Debug, Serialize, utoipa::ToSchema)]
-pub struct RoomEntrance {
-    pub code: String,
-    /// Nome da sala — que numa sala de reunião é o título da reunião.
-    pub name: String,
-    pub allow_guests: bool,
-    pub waiting_room: bool,
-    pub e2ee: bool,
-    /// Hora marcada, quando a sala pertence a uma reunião agendada. `null`
-    /// numa sala ad-hoc, que não tem hora nenhuma e está sempre aberta.
-    pub starts_at: Option<DateTime<Utc>>,
-    pub duration_min: Option<i32>,
-    /// `true` quando se pode entrar já: sala ad-hoc, anfitrião já arrancou, ou
-    /// a hora marcada chegou. `false` é o que faz o cliente mostrar a contagem
-    /// em vez da sala.
-    pub open: bool,
+    Ok(Json(service(&state).show(&code).await?))
 }
 
 /// A porta de uma sala, ANTES de qualquer sessão: é o que um ecrã de espera
@@ -714,42 +389,7 @@ pub async fn room_entrance(
         .map_err(|_| ApiError::RateLimited {
             retry_after_secs: 60,
         })?;
-    let room = find_room(&state.db, &code)
-        .await?
-        .ok_or(ApiError::NotFound)?;
-
-    // A reunião desta sala, se houver. Numa série, as ocorrências partilham o
-    // código: interessa a que ainda não acabou — a próxima.
-    let agendada: Option<(DateTime<Utc>, i32, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "SELECT starts_at, duration_min, started_at FROM meetings
-          WHERE room_code = $1
-            AND starts_at + make_interval(mins => duration_min) > now()
-          ORDER BY starts_at ASC LIMIT 1",
-    )
-    .bind(&room.code)
-    .fetch_optional(&state.db)
-    .await?;
-
-    let (starts_at, duration_min, open) = match agendada {
-        // Sala ad-hoc (ou reunião cuja última ocorrência já passou): sempre aberta.
-        None => (None, None, true),
-        Some((starts_at, duration_min, started_at)) => (
-            Some(starts_at),
-            Some(duration_min),
-            started_at.is_some() || Utc::now() >= starts_at,
-        ),
-    };
-
-    Ok(Json(RoomEntrance {
-        code: room.code,
-        name: room.name,
-        allow_guests: room.allow_guests,
-        waiting_room: room.waiting_room,
-        e2ee: room.e2ee,
-        starts_at,
-        duration_min,
-        open,
-    }))
+    Ok(Json(service(&state).entrance(&code).await?))
 }
 
 /// Resultado da verificação de acesso a uma sala.
@@ -889,10 +529,7 @@ pub async fn join_room(
     auth: AuthUser,
     Path(code): Path<String>,
 ) -> Result<Json<JoinRoomResp>, ApiError> {
-    let room: Room = sqlx::query_as(&format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE code = $1"))
-        .bind(code.to_lowercase())
-        .fetch_one(&state.db)
-        .await?;
+    let room = room_with(&state.db, &code).await?;
     enter(&state, auth.user_id, auth.session_id, false, room)
         .await
         .map(Json)
@@ -1102,11 +739,7 @@ pub async fn room_chat(
     caller: RoomCaller,
     Path(code): Path<String>,
 ) -> Result<Json<Vec<ChatMessage>>, ApiError> {
-    let room: Room = sqlx::query_as(&format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE code = $1"))
-        .bind(&code)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let room = room_with(&state.db, &code).await?;
     caller.ensure_room(room.id)?;
 
     if !can_access_room(&state, caller.user_id, &room).await? {
@@ -1165,11 +798,7 @@ pub async fn room_waiting(
     caller: RoomCaller,
     Path(code): Path<String>,
 ) -> Result<Json<Vec<crate::signaling::WaitingView>>, ApiError> {
-    let room: Room = sqlx::query_as(&format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE code = $1"))
-        .bind(code.to_lowercase())
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let room = room_with(&state.db, &code).await?;
     caller.ensure_room(room.id)?;
     let access = room_access(&state, caller.user_id, &room).await?;
     let em_sala = state.hub.user_admits(room.id, caller.user_id);
@@ -1224,11 +853,7 @@ pub async fn invite_to_room(
     Path(code): Path<String>,
     Json(req): Json<InviteReq>,
 ) -> Result<Json<InviteResp>, ApiError> {
-    let room: Room = sqlx::query_as(&format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE code = $1"))
-        .bind(&code)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let room = room_with(&state.db, &code).await?;
 
     if !can_access_room(&state, auth.user_id, &room).await? {
         return Err(ApiError::Forbidden);
@@ -1405,11 +1030,7 @@ pub async fn post_timings(
     Path(code): Path<String>,
     Json(t): Json<TimingsReq>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let room: Room = sqlx::query_as(&format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE code = $1"))
-        .bind(&code)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let room = room_with(&state.db, &code).await?;
     caller.ensure_room(room.id)?;
     if !can_access_room(&state, caller.user_id, &room).await? {
         return Err(ApiError::Forbidden);
@@ -1474,11 +1095,7 @@ pub async fn post_qos(
     Path(code): Path<String>,
     Json(s): Json<QosSample>,
 ) -> Result<axum::http::StatusCode, ApiError> {
-    let room: Room = sqlx::query_as(&format!("SELECT {ROOM_COLUMNS} FROM rooms WHERE code = $1"))
-        .bind(&code)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    let room = room_with(&state.db, &code).await?;
     caller.ensure_room(room.id)?;
 
     if !can_access_room(&state, caller.user_id, &room).await? {

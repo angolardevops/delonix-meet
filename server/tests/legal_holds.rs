@@ -227,6 +227,52 @@ async fn apagar_uma_sala_retida_e_recusado_com_razao(db: sqlx::PgPool) {
     assert!(r.is_err(), "o gatilho tinha de recusar o DELETE directo");
 }
 
+/// Cancelar pela API uma reunião cuja sala está retida: a reunião sai, a sala
+/// fica, e quem integra sabe-o — em vez de um erro sobre uma reunião que já
+/// tinha sido cancelada.
+#[sqlx::test(migrations = "./migrations")]
+async fn cancelar_pela_api_uma_reuniao_com_a_sala_retida_deixa_a_sala(db: sqlx::PgPool) {
+    let app = TestApp::spawn(db).await;
+    let a = app.new_org("tribunal.ao").await;
+    let (_, key) = app.api_key(&a).await;
+    let auth = format!("Bearer {key}");
+    let headers = [("Authorization", auth.as_str())];
+    let starts = (chrono::Utc::now() + chrono::Duration::hours(2)).to_rfc3339();
+    let created = app
+        .raw(
+            reqwest::Method::POST,
+            "/api/v1/meetings",
+            &headers,
+            Some(json!({"title": "Audiência", "starts_at": starts, "host_email": a.email})),
+        )
+        .await;
+    assert_eq!(created.status, 200, "{}", created.text);
+    let meeting = created.json();
+    let id = meeting["id"].as_str().unwrap();
+    let (st, _) = abre(
+        &app,
+        &a,
+        json!({"name": "Ordem", "reason": "Despacho", "scope": "org"}),
+    )
+    .await;
+    assert_eq!(st, 201);
+
+    let path = format!("/api/v1/meetings/{id}");
+    let gone = app
+        .raw(reqwest::Method::DELETE, &path, &headers, None)
+        .await;
+    assert_eq!(gone.status, 200, "{}", gone.text);
+    assert_eq!(gone.json()["room_deleted"], false, "{}", gone.text);
+    let rooms: i64 = sqlx::query_scalar("SELECT count(*) FROM rooms WHERE owner_id = $1::uuid")
+        .bind(&a.user_id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert_eq!(rooms, 1, "a sala retida foi apagada");
+    let again = app.raw(reqwest::Method::GET, &path, &headers, None).await;
+    assert_eq!(again.status, 404, "a reunião devia ter sido cancelada");
+}
+
 /// Quem pode, e sobre o quê: a capacidade, a fronteira entre organizações, e as
 /// validações. Um hold levantado não se levanta duas vezes.
 #[sqlx::test(migrations = "./migrations")]

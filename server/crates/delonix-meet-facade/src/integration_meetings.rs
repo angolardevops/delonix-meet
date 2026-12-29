@@ -119,8 +119,8 @@ pub struct SkippedInvitee {
 pub struct DeleteMeetingResp {
     /// Sempre `true`.
     pub ok: bool,
-    /// `false` quando a sala foi mantida por ter gravações (ou a reunião não
-    /// tinha sala).
+    /// `false` quando a sala foi mantida (tem gravações, ou está retida por ordem
+    /// legal) ou a reunião não tinha sala.
     pub room_deleted: bool,
 }
 
