@@ -46,5 +46,6 @@ pub mod routing;
 pub mod sip_account;
 pub mod sms_contacts;
 pub mod sms_gateways;
+pub mod sms_messages;
 pub mod trunk;
 pub mod trunk_config;

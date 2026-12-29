@@ -20,7 +20,6 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
@@ -33,7 +32,11 @@ use crate::{
     sms_smpp::SmppLink,
     AppState,
 };
-use delonix_meet_application::{sms_contacts::SmsContactService, sms_gateways::SmsGatewayService};
+use delonix_meet_application::{
+    sms_contacts::SmsContactService,
+    sms_gateways::SmsGatewayService,
+    sms_messages::{message_dto, SmsMessageService},
+};
 use delonix_meet_core::DomainError;
 pub use delonix_meet_domain::telephony::sms_contacts::{
     normalize_msisdn, phone_from_directory, DirectoryField, DirectoryPhone, SendPolicy,
@@ -41,6 +44,7 @@ pub use delonix_meet_domain::telephony::sms_contacts::{
 use delonix_meet_domain::telephony::{
     sms_contacts::{MemberPhone, MemberPhones, PhoneWrite},
     sms_gateways::{GatewayToken, GatewayTokens, OperatorLink, ONLINE_WINDOW_SECS},
+    sms_messages::{NewSms, SmsMessage, SmsMessageRepository},
 };
 use delonix_meet_facade::sms_gateways::{
     CreateGatewayReq, CreatedGateway, DeviceInfo, GatewayInfo, OperatorInfo, PutRouteReq,
@@ -50,9 +54,12 @@ use delonix_meet_facade::{
     sms_contacts::{
         PhoneReq, PhoneResp, PolicyBody, SmsContacts, SmsPreferences, SmsPreferencesReq,
     },
+    sms_messages::{Message, MessagePage, PageQuery, SmsMessages},
     Caller,
 };
-use delonix_meet_store::telephony::{sms_contacts::PgSmsSettings, sms_gateways::PgSmsGateways};
+use delonix_meet_store::telephony::{
+    sms_contacts::PgSmsSettings, sms_gateways::PgSmsGateways, sms_messages::PgSmsMessages,
+};
 
 /// Intervalo de relatório pedido ao agente.
 const AGENT_POLL_SECS: u64 = 5;
@@ -386,68 +393,12 @@ pub async fn put_route(
 //  Consola — mensagens
 // ============================================================
 
-#[derive(Serialize, sqlx::FromRow, utoipa::ToSchema)]
-pub struct Message {
-    id: Uuid,
-    #[sqlx(rename = "to_e164")]
-    to: String,
-    body: String,
-    encoding: String,
-    segments: i32,
-    route: String,
-    operator: Option<String>,
-    device_id: Option<Uuid>,
-    status: String,
-    error: Option<String>,
-    provider_ref: Option<String>,
-    created_at: DateTime<Utc>,
-    sent_at: Option<DateTime<Utc>>,
-    /// `direct` (admin, número escrito) | `contact` | `meeting_invite` | `meeting_reminder`.
-    purpose: String,
-    /// O contacto resolvido no servidor; `null` no modo `to`.
-    recipient_user_id: Option<Uuid>,
-    meeting_id: Option<Uuid>,
-    created_by: Option<Uuid>,
-}
-
-impl Message {
-    /// A vista de quem NÃO é admin: o número do destinatário é dado pessoal que
-    /// o membro não escreveu e não tem de conhecer.
-    fn for_member(mut self) -> Self {
-        self.to = mask_msisdn(&self.to);
-        self
+fn messages(state: &AppState) -> SmsMessageService<PgSmsMessages> {
+    SmsMessageService {
+        messages: PgSmsMessages {
+            db: state.db.clone(),
+        },
     }
-}
-
-/// `+244923111222` → `+244*******22`. Mantém o país e os dois últimos dígitos,
-/// o suficiente para distinguir duas mensagens sem revelar o número.
-pub fn mask_msisdn(e164: &str) -> String {
-    let (cc, rest) = match e164.strip_prefix("+244") {
-        Some(r) => ("+244", r),
-        None => ("", e164),
-    };
-    let n = rest.chars().count();
-    let keep = if n > 4 { 2 } else { 0 };
-    let tail: String = rest.chars().skip(n - keep).collect();
-    format!("{cc}{}{tail}", "*".repeat(n - keep))
-}
-
-const MESSAGE_COLUMNS: &str = "id, to_e164, body, encoding, segments, route, operator, device_id,
-     status, error, provider_ref, created_at, sent_at, purpose, recipient_user_id, meeting_id,
-     created_by";
-
-#[derive(Deserialize, utoipa::IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct PageQuery {
-    page_size: Option<i64>,
-}
-
-#[derive(Serialize, utoipa::ToSchema)]
-pub struct MessagePage {
-    items: Vec<Message>,
-    /// Sempre `null` por agora: só se servem as mais recentes. O campo existe
-    /// para o contrato não mudar quando o cursor chegar.
-    next_page_token: Option<String>,
 }
 
 /// Papel de quem pede nesta org; um não-membro é `404` (não se confirma a org).
@@ -493,31 +444,13 @@ pub async fn list_messages(
     Query(q): Query<PageQuery>,
 ) -> Result<Json<MessagePage>, ApiError> {
     let role = caller_role(&state, org_id, auth.user_id).await?;
-    let page_size = q.page_size.unwrap_or(50);
-    if !(1..=100).contains(&page_size) {
-        return Err(ApiError::BadRequest(
-            "page_size tem de estar entre 1 e 100".into(),
-        ));
-    }
-    let items = sqlx::query_as::<_, Message>(&format!(
-        "SELECT {MESSAGE_COLUMNS} FROM sms_message
-         WHERE org_id = $1 AND ($3 OR created_by = $4)
-         ORDER BY created_at DESC LIMIT $2"
-    ))
-    .bind(org_id)
-    .bind(page_size)
-    .bind(role == Role::Admin)
-    .bind(auth.user_id)
-    .fetch_all(&state.db)
-    .await?;
-    let items = match role {
-        Role::Admin => items,
-        Role::Member => items.into_iter().map(Message::for_member).collect(),
+    let caller = Caller::verified(auth.user_id, org_id);
+    let messages = messages(&state);
+    let page = match role {
+        Role::Admin => messages.all(&caller, q).await?,
+        Role::Member => messages.mine(&caller, q).await?,
     };
-    Ok(Json(MessagePage {
-        items,
-        next_page_token: None,
-    }))
+    Ok(Json(page))
 }
 
 #[utoipa::path(
@@ -537,21 +470,13 @@ pub async fn get_message(
     Path((org_id, message_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Message>, ApiError> {
     let role = caller_role(&state, org_id, auth.user_id).await?;
-    let m = sqlx::query_as::<_, Message>(&format!(
-        "SELECT {MESSAGE_COLUMNS} FROM sms_message
-         WHERE id = $1 AND org_id = $2 AND ($3 OR created_by = $4)"
-    ))
-    .bind(message_id)
-    .bind(org_id)
-    .bind(role == Role::Admin)
-    .bind(auth.user_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or(ApiError::NotFound)?;
-    Ok(Json(match role {
-        Role::Admin => m,
-        Role::Member => m.for_member(),
-    }))
+    let caller = Caller::verified(auth.user_id, org_id);
+    let messages = messages(&state);
+    let message = match role {
+        Role::Admin => messages.any(&caller, message_id).await?,
+        Role::Member => messages.one_of_mine(&caller, message_id).await?,
+    };
+    Ok(Json(message))
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -798,30 +723,23 @@ pub(crate) async fn insert(
     state: &AppState,
     origin: &Origin,
     p: &Planned,
-) -> Result<Option<Message>, ApiError> {
-    Ok(sqlx::query_as::<_, Message>(&format!(
-        "INSERT INTO sms_message
-             (org_id, created_by, to_e164, body, encoding, segments, route, operator, device_id,
-              idempotency_key, purpose, recipient_user_id, meeting_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-         ON CONFLICT (org_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
-         RETURNING {MESSAGE_COLUMNS}"
-    ))
-    .bind(origin.org_id)
-    .bind(origin.created_by)
-    .bind(&p.to)
-    .bind(&p.body)
-    .bind(p.encoding)
-    .bind(p.segments)
-    .bind(p.route)
-    .bind(p.operator.map(Operator::as_str))
-    .bind(p.device_id)
-    .bind(origin.idempotency_key.as_deref())
-    .bind(origin.purpose.as_str())
-    .bind(origin.recipient_user_id)
-    .bind(origin.meeting_id)
-    .fetch_optional(&state.db)
-    .await?)
+) -> Result<Option<SmsMessage>, ApiError> {
+    let new = NewSms {
+        org_id: origin.org_id,
+        created_by: origin.created_by,
+        to: p.to.clone(),
+        body: p.body.clone(),
+        encoding: p.encoding,
+        segments: p.segments,
+        route: p.route,
+        operator: p.operator.map(Operator::as_str),
+        device_id: p.device_id,
+        idempotency_key: origin.idempotency_key.clone(),
+        purpose: origin.purpose.as_str(),
+        recipient_user_id: origin.recipient_user_id,
+        meeting_id: origin.meeting_id,
+    };
+    Ok(messages(state).messages.enqueue(&new).await?)
 }
 
 /// `POST /api/orgs/{org_id}/sms/messages` — dois modos:
@@ -879,9 +797,9 @@ pub async fn send_message(
             "Idempotency-Key com mais de 128 caracteres".into(),
         ));
     }
-    let view = |m: Message| match role {
-        Role::Admin => m,
-        Role::Member => m.for_member(),
+    let view = |m: SmsMessage| match role {
+        Role::Admin => message_dto(m),
+        Role::Member => message_dto(m.for_member()),
     };
     // Uma repetição com a mesma chave devolve a mesma mensagem e não gasta quota.
     // A chave é da org: um membro que acerte na chave de OUTRA pessoa não lê a
@@ -1030,7 +948,7 @@ pub(crate) async fn enqueue(
     Ok(queued(&message))
 }
 
-fn queued(m: &Message) -> delonix_meet_domain::telephony::ports::SmsQueued {
+fn queued(m: &SmsMessage) -> delonix_meet_domain::telephony::ports::SmsQueued {
     delonix_meet_domain::telephony::ports::SmsQueued {
         message_id: m.id,
         status: m.status.clone(),
@@ -1042,14 +960,11 @@ pub(crate) async fn find_by_idempotency_key(
     state: &AppState,
     org_id: Uuid,
     key: &str,
-) -> Result<Option<Message>, ApiError> {
-    Ok(sqlx::query_as::<_, Message>(&format!(
-        "SELECT {MESSAGE_COLUMNS} FROM sms_message WHERE org_id = $1 AND idempotency_key = $2"
-    ))
-    .bind(org_id)
-    .bind(key)
-    .fetch_optional(&state.db)
-    .await?)
+) -> Result<Option<SmsMessage>, ApiError> {
+    Ok(messages(state)
+        .messages
+        .by_idempotency_key(org_id, key)
+        .await?)
 }
 
 // ============================================================
@@ -1804,13 +1719,6 @@ mod tests {
         assert!(
             matches!(&e, ApiError::Unprocessable(m) if m.starts_with("sms.recipient_no_phone:"))
         );
-    }
-
-    #[test]
-    fn member_view_masks_the_number() {
-        assert_eq!(mask_msisdn("+244923111222"), "+244*******22");
-        assert!(!mask_msisdn("+244923111222").contains("923111"));
-        assert_eq!(mask_msisdn(""), "");
     }
 
     #[test]

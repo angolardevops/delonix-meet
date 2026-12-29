@@ -77,6 +77,7 @@ pub mod session_tokens;
 pub mod sign_in;
 pub mod sms_contacts;
 pub mod sms_gateways;
+pub mod sms_messages;
 pub mod sso;
 pub mod sso_settings;
 pub mod stats;
